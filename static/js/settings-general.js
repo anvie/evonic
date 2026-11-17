@@ -225,7 +225,12 @@ window.settingsGeneral = {
             });
         });
         document.getElementById("evonet-join-regenerate").addEventListener("click", async () => {
-            if (!confirm("Regenerate the join token? Scripts using the old token will stop working. Workplaces that already joined are not affected.")) return;
+            if (!(await showConfirm({
+                title: "Regenerate Join Token",
+                message: "Regenerate the join token? Scripts using the old token will stop working. Workplaces that already joined are not affected.",
+                confirmText: "Regenerate",
+                danger: true,
+            }))) return;
             try {
                 const data = await apiPost("/api/settings/evonet-join/regenerate", {});
                 if (!data || !data.success) throw new Error((data && data.error) || "Failed to regenerate");
