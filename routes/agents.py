@@ -1385,6 +1385,8 @@ def api_channel_debug_listen(agent_id, channel_id):
 
     event_stream.on('whatsapp_inbound', handler)
 
+    db.close()
+
     def generate():
         yield (
             'event: connected\n'
