@@ -2022,6 +2022,8 @@ def api_shared_channel_debug_listen():
 
     event_stream.on('whatsapp_inbound', handler)
 
+    db.close()
+
     def generate():
         # Send initial connected event so the client knows it's live
         yield (
