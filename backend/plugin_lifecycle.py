@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Callable, Tuple
 from concurrent.futures import ThreadPoolExecutor
 
+from backend.model_chain_vars import check_model_list, normalize_chains, parse_model_list, read_legacy_chain
 from backend.plugin_sdk import PluginSDK
 from backend.version import minimum_version_error
 from backend.zip_validator import copytree_ignore
@@ -942,9 +943,16 @@ class PluginManager:
                         config[v['name']] = float(stored) if '.' in stored else int(stored)
                     except ValueError:
                         pass
+                elif var_type == 'model_list':
+                    try:
+                        config[v['name']] = parse_model_list(stored)
+                    except (ValueError, TypeError):
+                        config[v['name']] = []
                 else:
                     config[v['name']] = stored
 
+        read_legacy_chain(variables, config,
+                          lambda name: db.get_setting(f'plugin_config:{plugin_id}:{name}') is not None)
         return config
 
     def set_plugin_config(self, plugin_id: str, values: Dict[str, Any]) -> Dict[str, Any]:
@@ -969,6 +977,8 @@ class PluginManager:
                     clean[name] = float(val) if '.' in str(val) else int(val)
                 elif var_type == 'boolean':
                     clean[name] = bool(val)
+                elif var_type == 'model_list':
+                    clean[name] = check_model_list(val, var_def)
                 else:
                     clean[name] = str(val)
             except (ValueError, TypeError):
@@ -979,9 +989,12 @@ class PluginManager:
             if json_error:
                 return {'error': json_error}
 
+        normalize_chains(variables, clean)
+
         from models.db import db
         for name, val in clean.items():
-            db.set_setting(f'plugin_config:{plugin_id}:{name}', str(val))
+            db.set_setting(f'plugin_config:{plugin_id}:{name}',
+                           json.dumps(val) if isinstance(val, list) else str(val))
 
         self.reload_plugin(plugin_id)
         return {'success': True, 'config': self.get_plugin_config(plugin_id)}
