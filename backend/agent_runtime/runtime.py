@@ -1308,6 +1308,16 @@ class AgentRuntime:
         from backend.tools.lib.process_tracker import process_tracker
         process_tracker.kill(session_id)
 
+        # Kill the model call itself too when it runs as a detached CLI job: setting the stop flag only
+        # takes effect after that call returns, and a long turn would keep the session busy meanwhile.
+        try:
+            from backend.provider import claude_cli_jobs
+            stopped = claude_cli_jobs.cancel_for_session(session_id)
+            if stopped:
+                _logger.info("Stopped %d detached CLI job(s) for session %s", stopped, session_id)
+        except Exception:
+            _logger.exception("Failed to stop detached CLI jobs for %s", session_id)
+
         # Also stop detached tmux/screen/nohup jobs owned by this session.
         try:
             from backend.agent_runtime.background_jobs import background_jobs
@@ -1319,6 +1329,19 @@ class AgentRuntime:
             )
         except Exception:
             _logger.exception("Failed to stop detached background jobs for %s", session_id)
+
+    def cancel_cli_jobs(self, agent_id: str, session_id: str | None = None) -> int:
+        """Kill the detached CLI model calls running for an agent (or one of its sessions).
+
+        A caller outside the turn (a plugin's /stop) has no stop event for the session it wants to
+        end, or the session row is already gone; this reaches the running call anyway.
+        """
+        try:
+            from backend.provider import claude_cli_jobs
+            return claude_cli_jobs.cancel_for_agent(agent_id, session_id=session_id)
+        except Exception:  # noqa: BLE001 - stopping is best effort
+            _logger.exception("Failed to stop detached CLI jobs for agent %s", agent_id)
+            return 0
 
     def is_stop_requested(self, session_id: str) -> bool:
         """True if /stop was signalled for this session and not yet consumed.

@@ -320,6 +320,12 @@ def _convert_multimodal_to_claude(messages: List[Dict[str, Any]]) -> List[Dict[s
 llm_cancel_event: "contextvars.ContextVar[Optional[threading.Event]]" = contextvars.ContextVar(
     "llm_cancel_event", default=None)
 
+# Set next to it: which agent and chat session this call is for.  Providers that run the model in a
+# detached process (provider/claude_cli_jobs.py) record it with the job, so /stop can find and kill
+# the job that belongs to the session instead of waiting for its timeout.
+llm_call_context: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar(
+    "llm_call_context", default=None)
+
 
 def _abort_stream_on_cancel(response: Any, cancel_event: threading.Event,
                             finished: threading.Event) -> None:
@@ -885,6 +891,7 @@ class LLMClient:
         tools: Optional[List[Dict[str, Any]]] = None,
         log_file: Optional[str] = None,
         tool_choice: Optional[str] = None,
+        stream_callback: Optional[Callable[[str, str], None]] = None,
     ) -> Dict[str, Any]:
         """Run the completion through the official ``claude -p`` CLI."""
         from backend.provider.claude_cli import send_request
@@ -897,6 +904,7 @@ class LLMClient:
             thinking=bool(self.thinking),
             thinking_budget=self.thinking_budget,
             timeout=self.timeout,
+            stream_callback=stream_callback,
         )
         duration_ms = result.get("duration_ms", 0)
 
@@ -1130,7 +1138,7 @@ class LLMClient:
         provider_messages = _normalize_system_messages(messages)
         if self.api_format == "claude_cli":
             return self._claude_cli_chat_completion(
-                provider_messages, tools, log_file, tool_choice)
+                provider_messages, tools, log_file, tool_choice, stream_callback)
 
         # The persisted versioned adapter is authoritative. Legacy api_format is
         # retained only as a compatibility alias while existing records migrate.

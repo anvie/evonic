@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 DEFAULT_TIMEOUT = 300
 STATUS_TTL = 30
@@ -66,6 +66,13 @@ CHILD_ENV = {
 _EFFORT_STEPS = ((2_048, "low"), (8_192, "medium"), (24_576, "high"), (65_536, "xhigh"))
 _VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
+# Progress marker: the CLI redacts thinking text (thinking_delta arrives empty and
+# only `estimated_tokens` moves), so the live row gets a small tick while the model
+# deliberates instead of sitting silent for minutes.
+THINKING_TICK_SECONDS = 5.0
+THINKING_TICK = "\u00b7"
+
+_reaped = False
 _status_lock = threading.Lock()
 _status_cache: Dict[str, Any] = {"at": 0.0, "value": None}
 _workdir: Optional[str] = None
@@ -289,21 +296,44 @@ def _fail(error_type: str, detail: str, duration_ms: int) -> Dict[str, Any]:
             "duration_ms": duration_ms}
 
 
-def send_request(
-    model: str,
-    messages: List[Dict[str, Any]],
-    tools: Optional[List[Dict[str, Any]]] = None,
-    tool_choice: Optional[str] = None,
-    thinking: bool = False,
-    thinking_budget: int = 0,
-    timeout: Optional[int] = None,
-) -> Dict[str, Any]:
-    """Run one completion. Returns ``{success, response}`` in OpenAI chat shape."""
-    start = time.time()
-    binary = claude_binary()
-    if not binary:
-        return _fail("connection_error", get_status()["error"], 0)
+def _setting(key: str, default: str) -> str:
+    raw = os.environ.get("EVONIC_" + key.upper())
+    if raw is None:
+        try:
+            from models.db import db
+            raw = db.get_setting(key, default)
+        except Exception:  # noqa: BLE001 - a missing DB must not break the provider
+            raw = default
+    return str(default if raw is None else raw)
 
+
+def _setting_int(key: str, default: int) -> int:
+    try:
+        return int(_setting(key, str(default)).strip())
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def transport_name() -> str:
+    """``tmux`` (default) or ``subprocess`` (fallback, used by unit tests)."""
+    choice = (_setting("claude_cli_transport", "tmux") or "tmux").strip().lower()
+    if choice not in ("tmux", "subprocess"):
+        choice = "tmux"
+    if choice == "tmux":
+        try:
+            from backend.provider import claude_cli_jobs
+            if not claude_cli_jobs.tmux_available():
+                return "subprocess"
+        except Exception:  # noqa: BLE001
+            return "subprocess"
+    return choice
+
+
+def _build_command(binary: str, model: str, messages: List[Dict[str, Any]],
+                   tools: Optional[List[Dict[str, Any]]], tool_choice: Optional[str],
+                   thinking: bool, thinking_budget: int) -> tuple:
+    """Return ``(argv, stdin_text)``. Session persistence stays on, so a call can
+    be resumed with ``--resume <session_id>`` after an idle timeout."""
     system_parts = [_content_text(m.get("content")) for m in messages if m.get("role") == "system"]
     system_prompt = "\n\n".join(p for p in system_parts if p) or "You are a helpful assistant."
     if tools:
@@ -312,8 +342,8 @@ def send_request(
     transcript = _format_transcript([m for m in messages if m.get("role") != "system"], images)
 
     cmd = [
-        binary, "-p", "--model", model, "--output-format", "json",
-        "--tools", "", "--no-session-persistence", "--disable-slash-commands",
+        binary, "-p", "--model", model, "--output-format", "stream-json", "--verbose",
+        "--include-partial-messages", "--tools", "", "--disable-slash-commands",
         "--setting-sources", "", "--strict-mcp-config",
     ]
     cmd += ["--effort", resolve_effort(thinking, thinking_budget)]
@@ -330,29 +360,141 @@ def send_request(
     if images:
         # Plain-text stdin cannot carry images; stream-json input can.
         cmd += ["--input-format", "stream-json", "--verbose"]
-        cmd[cmd.index("--output-format") + 1] = "stream-json"
         stdin_text = json.dumps({"type": "user", "message": {
             "role": "user", "content": _stream_content(stdin_text, images)}}) + "\n"
+    return cmd, stdin_text
 
+
+def _consume_event(event: Dict[str, Any], state: Dict[str, Any],
+                   stream_callback: Optional[Callable[[str, str], None]]) -> bool:
+    """Fold one stream-json event into ``state``. Returns True on the final result."""
+    kind = event.get("type")
+    if kind == "system":
+        subtype = event.get("subtype")
+        if subtype == "init":
+            state["session_id"] = event.get("session_id") or state.get("session_id")
+        elif subtype == "thinking_tokens":
+            tokens = event.get("estimated_tokens")
+            if isinstance(tokens, int):
+                state["thinking_tokens"] = tokens
+            now = time.time()
+            if stream_callback and now - state.get("tick", 0.0) >= THINKING_TICK_SECONDS:
+                state["tick"] = now
+                state["ticked"] = True
+                stream_callback("thinking", THINKING_TICK)
+        return False
+    if kind == "stream_event":
+        inner = event.get("event") or {}
+        if inner.get("type") == "content_block_delta":
+            delta = inner.get("delta") or {}
+            if delta.get("type") == "thinking_delta" and stream_callback:
+                text = delta.get("thinking") or ""
+                if text:
+                    state["real_text"] = True
+                    stream_callback("thinking", text)
+        return False
+    if kind == "result":
+        state["result"] = event
+        return True
+    return False
+
+
+def _run_subprocess(cmd: List[str], stdin_text: str, wall: int,
+                    stream_callback: Optional[Callable[[str, str], None]] = None) -> Dict[str, Any]:
+    state: Dict[str, Any] = {"session_id": None, "result": None}
     try:
         proc = subprocess.run(
-            cmd, input=stdin_text, capture_output=True, text=True,
-            timeout=timeout or DEFAULT_TIMEOUT, cwd=_neutral_cwd(),
-            env={**os.environ, **CHILD_ENV})
+            cmd, input=stdin_text, capture_output=True, text=True, timeout=wall,
+            cwd=_neutral_cwd(), env={**os.environ, **CHILD_ENV})
     except subprocess.TimeoutExpired:
-        return _fail("timeout_error", "claude -p timed out", int((time.time() - start) * 1000))
+        return {"data": None, "timed_out": True, "cancelled": False,
+                "stderr": "", "stdout": "", "session_id": None}
     except OSError as exc:
-        return _fail("connection_error", str(exc), int((time.time() - start) * 1000))
+        return {"data": None, "timed_out": False, "cancelled": False,
+                "stderr": str(exc), "stdout": "", "session_id": None, "error": "connection_error"}
+    for line in (proc.stdout or "").splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict):
+            _consume_event(event, state, stream_callback)
+    return {"data": state["result"], "timed_out": False, "cancelled": False,
+            "stderr": proc.stderr or "", "stdout": proc.stdout or "",
+            "session_id": state["session_id"]}
 
-    duration_ms = int((time.time() - start) * 1000)
+
+def _reap_once() -> None:
+    """Drop tmux sessions and job dirs left over by an earlier process."""
+    global _reaped
+    if _reaped:
+        return
+    _reaped = True
     try:
-        data = _final_result(proc.stdout) if images else json.loads(proc.stdout)
-    except (json.JSONDecodeError, TypeError):
-        detail = (proc.stderr or proc.stdout or "empty output").strip()[:500]
-        return _fail(_classify_error(detail), detail, duration_ms)
+        from backend.provider import claude_cli_jobs as jobs
+        jobs.reap(wall_timeout=_setting_int("claude_cli_wall_timeout", 1800))
+    except Exception:  # noqa: BLE001 - housekeeping must never break a call
+        pass
 
-    if data.get("is_error") or proc.returncode != 0:
-        detail = str(data.get("result") or proc.stderr or "claude -p failed")[:500]
+
+def _run_once(cmd: List[str], stdin_text: str, *, model: str, idle: int, wall: int,
+              stream_callback: Optional[Callable[[str, str], None]]) -> Dict[str, Any]:
+    if transport_name() == "subprocess":
+        return _run_subprocess(cmd, stdin_text, wall, stream_callback)
+
+    from backend.provider import claude_cli_jobs as jobs
+
+    state: Dict[str, Any] = {"session_id": None, "result": None}
+
+    def on_event(event: Dict[str, Any]) -> bool:
+        return _consume_event(event, state, stream_callback)
+
+    # Who the job belongs to, so /stop can kill it instead of waiting for the model to finish
+    # (agent_runtime.request_stop -> claude_cli_jobs.cancel_for_session).
+    meta: Dict[str, Any] = {}
+    try:
+        from backend.llm_client import llm_call_context
+        ctx = llm_call_context.get() or {}
+        meta = {k: ctx[k] for k in ('agent_id', 'session_id') if ctx.get(k)}
+    except Exception:  # noqa: BLE001 - binding is best effort, never a reason to fail the call
+        meta = {}
+
+    try:
+        job = jobs.new_job(argv=cmd, stdin_text=stdin_text, env=dict(CHILD_ENV), model=model, meta=meta)
+        jobs.start(job, cwd=_neutral_cwd())
+    except OSError as exc:  # tmux missing or broken: run it inline instead
+        outcome = _run_subprocess(cmd, stdin_text, wall, stream_callback)
+        outcome.setdefault("stderr", "")
+        outcome["stderr"] = outcome["stderr"] or str(exc)
+        return outcome
+
+    cancel_event = None
+    try:
+        from backend.llm_client import llm_cancel_event
+        cancel_event = llm_cancel_event.get()
+    except Exception:  # noqa: BLE001
+        cancel_event = None
+
+    outcome = jobs.run(
+        job, on_event=on_event, idle_timeout=idle, wall_timeout=wall,
+        is_cancelled=(lambda: bool(cancel_event.is_set())) if cancel_event is not None else None)
+    if outcome.get("timed_out") or outcome.get("cancelled"):
+        _log.info("claude-cli job %s stopped after %.0fs (thinking %s tokens, session %s)",
+                  job["id"], outcome["duration_ms"] / 1000.0,
+                  state.get("thinking_tokens"), state.get("session_id"))
+    if state.get("ticked") and not state.get("real_text") and stream_callback:
+        # The only thing the live row received was progress ticks; clear it so a
+        # row of dots does not linger after the call.
+        stream_callback("reset", "")
+    outcome["data"] = state["result"]
+    outcome["session_id"] = state["session_id"]
+    return outcome
+
+
+def _response_from(data: Dict[str, Any], model: str, tools: Optional[List[Dict[str, Any]]],
+                   duration_ms: int) -> Dict[str, Any]:
+    if data.get("is_error"):
+        detail = str(data.get("result") or "claude -p failed")[:500]
         error_type = "rate_limit_error" if data.get("api_error_status") == 429 else _classify_error(detail)
         return _fail(error_type, detail, duration_ms)
 
@@ -404,3 +546,64 @@ def send_request(
         },
         "duration_ms": duration_ms,
     }
+
+
+# Sent when a killed call is retried with --resume: the CLI already has the
+# system prompt and the original turn in its session, so only a nudge is needed.
+_RESUME_PROMPT = "[user]\nYour previous attempt was interrupted before it finished. Continue and give the final reply now.\n"
+
+
+def send_request(
+    model: str,
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]] = None,
+    tool_choice: Optional[str] = None,
+    thinking: bool = False,
+    thinking_budget: int = 0,
+    timeout: Optional[int] = None,
+    stream_callback: Optional[Callable[[str, str], None]] = None,
+) -> Dict[str, Any]:
+    """Run one completion. Returns ``{success, response}`` in OpenAI chat shape.
+
+    The call runs detached in tmux and is bounded by an *idle* timeout (no event
+    at all) plus a safety wall clock, so a model that deliberates for many minutes
+    is not killed mid-thought. If it is killed anyway, the call is retried once
+    with ``--resume <session_id>`` so the loaded context is not thrown away.
+    """
+    start = time.time()
+    binary = claude_binary()
+    if not binary:
+        return _fail("connection_error", get_status()["error"], 0)
+    _reap_once()
+
+    cmd, stdin_text = _build_command(binary, model, messages, tools, tool_choice,
+                                     thinking, thinking_budget)
+    idle = _setting_int("claude_cli_idle_timeout", 120)
+    wall = max(int(timeout or 0), _setting_int("claude_cli_wall_timeout", 1800))
+    retries = max(0, _setting_int("claude_cli_resume_retries", 1))
+
+    attempt = 0
+    session_id: Optional[str] = None
+    while True:
+        run_cmd, run_stdin = cmd, stdin_text
+        if attempt and session_id:
+            run_cmd = cmd + ["--resume", session_id]
+            run_stdin = _RESUME_PROMPT
+        outcome = _run_once(run_cmd, run_stdin, model=model, idle=idle, wall=wall,
+                            stream_callback=stream_callback)
+        session_id = outcome.get("session_id") or session_id
+        duration_ms = int((time.time() - start) * 1000)
+
+        if outcome.get("cancelled"):
+            return _fail("cancelled", "Claude CLI call cancelled", duration_ms)
+        if outcome.get("data") is not None:
+            return _response_from(outcome["data"], model, tools, duration_ms)
+        if outcome.get("error") == "connection_error":
+            return _fail("connection_error", outcome.get("stderr") or "claude -p failed", duration_ms)
+        if outcome.get("timed_out") and session_id and attempt < retries:
+            attempt += 1
+            continue
+        if outcome.get("timed_out"):
+            return _fail("timeout_error", "claude -p timed out", duration_ms)
+        detail = (outcome.get("stderr") or outcome.get("stdout") or "empty output").strip()[:500]
+        return _fail(_classify_error(detail), detail, duration_ms)

@@ -4,7 +4,16 @@ import json
 import subprocess
 from unittest.mock import patch
 
+import pytest
+
 from backend.provider import claude_cli
+
+
+@pytest.fixture(autouse=True)
+def _force_subprocess_transport(monkeypatch):
+    """Unit tests drive the inline transport; tmux is exercised separately."""
+    monkeypatch.setattr(claude_cli, "transport_name", lambda: "subprocess")
+    monkeypatch.setattr(claude_cli, "_setting_int", lambda key, default: int(default))
 
 TOOLS = [{"type": "function", "function": {
     "name": "get_weather", "description": "Weather",
@@ -12,7 +21,9 @@ TOOLS = [{"type": "function", "function": {
 
 
 def _proc(payload, returncode=0, stderr=""):
-    return subprocess.CompletedProcess([], returncode, stdout=json.dumps(payload), stderr=stderr)
+    # The provider reads ``--output-format stream-json``: one event per line.
+    return subprocess.CompletedProcess([], returncode, stdout=json.dumps({"type": "result", **payload}) + "\n",
+                                       stderr=stderr)
 
 
 def _run(payload, messages=None, **kwargs):
@@ -35,8 +46,12 @@ def test_plain_completion_disables_builtin_tools_and_maps_usage():
         "prompt_tokens": 612, "completion_tokens": 5, "total_tokens": 617,
         "prompt_tokens_details": {"cached_tokens": 10}}
     assert cmd[cmd.index("--tools") + 1] == ""
-    for flag in ("--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands"):
+    for flag in ("--strict-mcp-config", "--disable-slash-commands"):
         assert flag in cmd
+    # Session persistence stays on: a killed call is retried with --resume.
+    assert "--no-session-persistence" not in cmd
+    assert cmd[cmd.index("--output-format") + 1] == "stream-json"
+    assert "--include-partial-messages" in cmd
     assert cmd[cmd.index("--system-prompt") + 1] == "Be brief."
     assert "--json-schema" not in cmd
     assert "[user]\nhi" in run.call_args.kwargs["input"]
@@ -169,3 +184,79 @@ def test_each_image_sits_where_it_was_mentioned_and_old_ones_are_dropped():
     for i, block in enumerate(blocks):
         if block["type"] == "image":
             assert blocks[i - 1]["text"].rstrip().endswith("shown below]")
+
+
+def test_thinking_deltas_reach_the_stream_callback():
+    thinking = json.dumps({"type": "stream_event", "event": {
+        "type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "menimbang"}}})
+    result = json.dumps({"type": "result", "result": "ok", "usage": {}})
+    proc = subprocess.CompletedProcess([], 0, stdout=thinking + "\n" + result + "\n", stderr="")
+    seen = []
+    with patch.object(claude_cli, "claude_binary", return_value="/usr/bin/claude"), \
+         patch("backend.provider.claude_cli.subprocess.run", return_value=proc):
+        out = claude_cli.send_request("claude-sonnet-5-5", [{"role": "user", "content": "x"}],
+                                      stream_callback=lambda kind, text: seen.append((kind, text)))
+    assert out["success"]
+    assert seen == [("thinking", "menimbang")]
+
+
+def test_llm_client_passes_the_stream_callback_to_the_cli():
+    from backend.llm_client import LLMClient
+
+    client = LLMClient(model_config={"model_name": "claude-sonnet-5-5", "api_format": "claude_cli",
+                                     "provider": "claude-code", "base_url": ""})
+    fake = {"success": True, "duration_ms": 1, "response": {
+        "choices": [{"message": {"role": "assistant", "content": "yo"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2,
+                  "prompt_tokens_details": {"cached_tokens": 0}}}}
+    callback = lambda kind, text: None
+    with patch("backend.provider.claude_cli.send_request", return_value=fake) as send:
+        client.chat_completion([{"role": "user", "content": "hi"}], stream_callback=callback)
+    assert send.call_args.kwargs["stream_callback"] is callback
+
+
+def test_timeout_is_retried_once_with_resume():
+    calls = []
+
+    def fake_run_once(cmd, stdin_text, **kwargs):
+        calls.append((cmd, stdin_text))
+        if len(calls) == 1:
+            return {"data": None, "timed_out": True, "cancelled": False,
+                    "stderr": "", "stdout": "", "session_id": "sess-9"}
+        return {"data": {"type": "result", "result": "ok", "usage": {}}, "timed_out": False,
+                "cancelled": False, "stderr": "", "stdout": "", "session_id": "sess-9"}
+
+    with patch.object(claude_cli, "claude_binary", return_value="/usr/bin/claude"), \
+         patch.object(claude_cli, "_run_once", side_effect=fake_run_once):
+        result = claude_cli.send_request("claude-sonnet-5-5", [{"role": "user", "content": "x"}])
+
+    assert result["success"]
+    assert len(calls) == 2
+    resumed_cmd, resumed_stdin = calls[1]
+    assert resumed_cmd[resumed_cmd.index("--resume") + 1] == "sess-9"
+    assert resumed_stdin == claude_cli._RESUME_PROMPT
+
+
+def test_a_cancelled_call_is_not_retried():
+    def fake_run_once(cmd, stdin_text, **kwargs):
+        return {"data": None, "timed_out": False, "cancelled": True,
+                "stderr": "", "stdout": "", "session_id": "sess-1"}
+
+    with patch.object(claude_cli, "claude_binary", return_value="/usr/bin/claude"), \
+         patch.object(claude_cli, "_run_once", side_effect=fake_run_once) as run_once:
+        result = claude_cli.send_request("claude-sonnet-5-5", [{"role": "user", "content": "x"}])
+
+    assert result["error_type"] == "cancelled"
+    assert run_once.call_count == 1
+
+
+def test_timeout_without_a_session_id_reports_timeout_error():
+    def fake_run_once(cmd, stdin_text, **kwargs):
+        return {"data": None, "timed_out": True, "cancelled": False,
+                "stderr": "", "stdout": "", "session_id": None}
+
+    with patch.object(claude_cli, "claude_binary", return_value="/usr/bin/claude"), \
+         patch.object(claude_cli, "_run_once", side_effect=fake_run_once):
+        result = claude_cli.send_request("claude-sonnet-5-5", [{"role": "user", "content": "x"}])
+
+    assert result["error_type"] == "timeout_error"

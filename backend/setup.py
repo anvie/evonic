@@ -329,6 +329,11 @@ _DEFAULT_SETTINGS = [
     ("max_concurrent_llm_per_agent", "1"),
     ("max_concurrent_llm_per_model", "0"),
     ("max_concurrent_llm_global", "1"),
+    # --- Claude Code CLI (subscription) transport ---
+    ("claude_cli_transport", "tmux"),
+    ("claude_cli_idle_timeout", "120"),
+    ("claude_cli_wall_timeout", "1800"),
+    ("claude_cli_resume_retries", "1"),
     ("agent_queue_workers", str(config.AGENT_QUEUE_WORKERS)),
     ("max_tool_iterations", str(config.AGENT_MAX_TOOL_ITERATIONS)),
     ("max_goal_nudges", str(config.AGENT_MAX_GOAL_NUDGES)),

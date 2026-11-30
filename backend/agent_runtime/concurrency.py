@@ -5,7 +5,9 @@ ConcurrencyGate: resizable semaphore using Condition+counter.
 ConcurrencyManager: per-agent and per-model gates.
 """
 import logging
+import os
 import threading
+import time
 from contextlib import contextmanager
 from typing import Dict, Optional
 
@@ -15,6 +17,23 @@ _logger = logging.getLogger(__name__)
 # contention on a busy model clears far faster; a true parent↔child cycle
 # never clears).
 _WAIT_WARN_SECONDS = 30.0
+
+# Hard cap on how long a turn may queue for a gate slot before it gives up.
+# A true parent↔child self-deadlock never clears on its own, so an unbounded
+# wait parks one thread per arriving turn forever; those threads then compete
+# for the GIL and slow down *every* HTTP request in the process. 0 = unbounded.
+_GATE_WAIT_TIMEOUT_SECONDS = float(
+    os.getenv("EVONIC_GATE_WAIT_TIMEOUT", "1800") or 0
+)
+
+
+class ConcurrencyWaitTimeout(RuntimeError):
+    """Raised when a turn cannot obtain its gate slot within the wait cap.
+
+    The waiting turn aborts (the worker logs it and moves on) instead of
+    queueing forever behind a deadlocked holder. Nothing is held on failure:
+    no permit is leaked, so other turns keep flowing.
+    """
 
 
 # Thread-local handle to the model-gate held by the current turn on this thread.
@@ -63,7 +82,13 @@ class ConcurrencyGate:
         self._max = max_concurrent
         self._name = name
 
-    def acquire(self) -> None:
+    def acquire(self, timeout: Optional[float] = None) -> None:
+        """Take a slot, waiting at most `timeout` seconds (None = forever).
+
+        Raises ConcurrencyWaitTimeout when the cap is hit, so a stuck holder
+        cannot turn the queue into an unbounded thread pile-up.
+        """
+        deadline = time.monotonic() + timeout if timeout and timeout > 0 else None
         with self._condition:
             if self._max > 0 and self._active >= self._max:
                 # Watchdog: a wait longer than this almost always means a
@@ -71,21 +96,38 @@ class ConcurrencyGate:
                 # contention — log it so the wait chain is visible.
                 _waited = 0.0
                 while self._max > 0 and self._active >= self._max:
-                    got = self._condition.wait(timeout=_WAIT_WARN_SECONDS)
-                    if not got:
-                        _waited += _WAIT_WARN_SECONDS
-                        _logger.warning(
-                            "ConcurrencyGate '%s' still WAITING after %.0fs "
-                            "(active=%d/%d) — possible deadlock (a holder blocked "
-                            "on something that needs this gate?)",
-                            self._name, _waited, self._active, self._max)
+                    slice_ = _WAIT_WARN_SECONDS
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise ConcurrencyWaitTimeout(
+                                f"gate '{self._name}' wait exceeded {timeout:.1f}s "
+                                f"(active={self._active}/{self._max}, "
+                                f"waited {_waited:.0f}s)")
+                        slice_ = min(slice_, remaining)
+                    got = self._condition.wait(timeout=slice_)
+                    if got:
+                        continue
+                    _waited += slice_
+                    _logger.warning(
+                        "ConcurrencyGate '%s' still WAITING after %.0fs "
+                        "(active=%d/%d) — possible deadlock (a holder blocked "
+                        "on something that needs this gate?)",
+                        self._name, _waited, self._active, self._max)
             self._active += 1
 
     def release(self) -> None:
         #_logger.info("[LOCK] release(name=%s) - RELEASING (active=%d/%d)",
         #             self._name, self._active, self._max)
         with self._condition:
-            self._active -= 1
+            if self._active <= 0:
+                # Never let a double release underflow the counter: a negative
+                # _active makes the gate look permanently free and silently
+                # defeats the concurrency limit.
+                _logger.error("ConcurrencyGate '%s' release without a held slot",
+                              self._name)
+            else:
+                self._active -= 1
             self._condition.notify()
         #_logger.info("[LOCK] release(name=%s) - RELEASED (active=%d/%d)",
         #             self._name, self._active, self._max)
@@ -214,10 +256,10 @@ class ConcurrencyManager:
         agent_gate = self._get_agent_gate(agent_id)
         model_gate = self._get_model_gate(model_id) if model_id else None
 
-        agent_gate.acquire()
+        agent_gate.acquire(timeout=_GATE_WAIT_TIMEOUT_SECONDS)
         try:
             if model_gate is not None:
-                model_gate.acquire()
+                model_gate.acquire(timeout=_GATE_WAIT_TIMEOUT_SECONDS)
             # Expose the held gate so a blocking sub-agent tool on this thread
             # (sync Explore) can pause it via paused_model_gate().
             _prev = getattr(_tls, 'model_gate', None)

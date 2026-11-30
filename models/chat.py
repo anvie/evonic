@@ -17,6 +17,18 @@ MAX_LIMIT = 500
 _SYSTEM_EXTERNAL_USER_IDS = frozenset({'__scheduler__'})
 _SYSTEM_EXTERNAL_USER_PREFIXES = ('__agent__', '__system__')
 
+# Extra prefixes registered at runtime (a plugin's stateless worker agent that its own agent calls
+# and waits for: nobody is waiting on that session, so the restart recovery must leave it alone).
+_EXTRA_NON_HUMAN_PREFIXES: set = set()
+
+
+def register_non_human_prefix(prefix: str) -> None:
+    """Mark external-user-id prefixes whose sessions never wait for a human-visible answer.
+    Idempotent; returns None."""
+    prefix = (prefix or '').strip()
+    if prefix:
+        _EXTRA_NON_HUMAN_PREFIXES.add(prefix)
+
 
 def is_human_facing_external_user_id(external_user_id: str) -> bool:
     """Return True when external_user_id denotes a human user session.
@@ -29,7 +41,8 @@ def is_human_facing_external_user_id(external_user_id: str) -> bool:
         return False
     if euid in _SYSTEM_EXTERNAL_USER_IDS:
         return False
-    return not any(euid.startswith(prefix) for prefix in _SYSTEM_EXTERNAL_USER_PREFIXES)
+    prefixes = _SYSTEM_EXTERNAL_USER_PREFIXES + tuple(_EXTRA_NON_HUMAN_PREFIXES)
+    return not any(euid.startswith(prefix) for prefix in prefixes)
 
 
 def _migrate_session_id(cursor, old_id: str, new_id: str) -> None:

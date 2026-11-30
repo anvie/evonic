@@ -1588,9 +1588,11 @@ def run_tool_loop(agent: Dict[str, Any],
         with llm_lock:
             # Interruptible so /stop doesn't wait for a long generation to finish.
             def _chat_call():
-                # Lets the client sever a streaming request on /stop.
-                from backend.llm_client import llm_cancel_event
+                # Lets the client sever a streaming request on /stop, and lets /stop find the
+                # detached CLI job that belongs to this session (claude_cli_jobs).
+                from backend.llm_client import llm_call_context, llm_cancel_event
                 llm_cancel_event.set(stop_event)
+                llm_call_context.set({'agent_id': agent_id, 'session_id': session_id})
                 return llm.chat_completion(
                     messages=_request.messages,
                     tools=_request.tools,
