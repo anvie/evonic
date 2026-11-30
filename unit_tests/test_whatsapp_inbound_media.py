@@ -19,8 +19,9 @@ def _capture(monkeypatch, tmp_path, **media):
     from backend.agent_runtime import agent_runtime
     from models.db import db
 
+    video_enabled = media.pop('video_enabled', False)
     db.create_agent({'id': 'agent-media', 'name': 'Media Agent'})
-    db.update_agent('agent-media', {'attachments_enabled': True})
+    db.update_agent('agent-media', {'attachments_enabled': True, 'video_enabled': video_enabled})
     channel_id = db.create_channel({
         'agent_id': 'agent-media', 'type': 'whatsapp',
         'name': 'WhatsApp Media', 'config': {'mode': 'open'},
@@ -57,6 +58,20 @@ def test_inbound_audio_reaches_agent_with_attachment_marker(monkeypatch, tmp_pat
 
     assert captured, 'handle_message was never called'
     assert '[Attached: ' in captured['args'][2]
+
+
+@pytest.mark.parametrize('video_enabled', [False, True])
+def test_inbound_video_is_saved_as_attachment_never_inline(monkeypatch, tmp_path, video_enabled):
+    video = {'base64': base64.b64encode(b'\x00\x00\x00\x18ftypmp42 fake video').decode(),
+             'mimetype': 'video/mp4'}
+    captured = _capture(monkeypatch, tmp_path, video=video, video_enabled=video_enabled)
+
+    assert captured, 'handle_message was never called'
+    message = captured['args'][2]
+    assert message.startswith('[Video]')
+    assert '[Attached: ' in message and 'video/mp4' in message
+    assert captured['kwargs'].get('video_url') is None
+    assert list(tmp_path.glob('data/attachments/agent-media/*/*.mp4'))
 
 
 def test_marker_falls_back_to_filename():
