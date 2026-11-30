@@ -12,6 +12,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import threading
+import time
+from typing import Dict, Tuple
 
 _logger = logging.getLogger(__name__)
 
@@ -68,6 +72,100 @@ def path_llm_token_estimate(chatlog, path: dict) -> int:
     except Exception:
         _logger.warning("CMP path LLM token estimate failed", exc_info=True)
         return 0
+
+
+# ── Cached estimates ──────────────────────────────────────────────────────
+# The Session State panel polls its state endpoint, and every poll re-estimated
+# each path of the map by reading the session's chatlog twice (raw transcript
+# plus the LLM-visible view). On a long session that is tens of MB of JSON and
+# millions of tokens through tiktoken per poll, per open panel: it pinned a core
+# and starved the GIL until even /api/health needed seconds to answer a query
+# that costs 2ms.
+#
+# The numbers only feed a badge, so they are served from cache and refreshed in
+# the background. Three rules keep the cost bounded:
+#   * a value computed for an unchanged chatlog (same mtime/size) never expires;
+#   * a chatlog that keeps growing is rescanned at most once per TTL;
+#   * only one scan per key runs at a time — overlapping polls reuse the last
+#     value instead of piling up full-file reads (that herd was the CPU burn).
+_ESTIMATE_TTL_SECONDS = 15.0
+_ESTIMATE_CACHE_MAX = 512
+# key -> (computed_at, signature, (raw_tokens, llm_tokens))
+_estimate_cache: Dict[Tuple[str, str, str], Tuple[float, tuple, Tuple[int, int]]] = {}
+_estimate_pending = set()
+_estimate_lock = threading.Lock()
+
+
+def _estimate_key(chatlog, path: dict) -> Tuple[str, str, str]:
+    return (str(getattr(chatlog, '_path', '') or id(chatlog)),
+            str(path.get('id')),
+            json.dumps(path.get('segments') or [], default=str))
+
+
+def _chatlog_signature(chatlog):
+    '''Cheap fingerprint of the log: it only changes when the file does.'''
+    try:
+        st = os.stat(getattr(chatlog, '_path', ''))
+    except (OSError, TypeError, ValueError):
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _compute_estimates(key, chatlog, path, signature) -> Tuple[int, int]:
+    try:
+        value = (path_token_estimate(chatlog, path),
+                 path_llm_token_estimate(chatlog, path))
+        with _estimate_lock:
+            if len(_estimate_cache) >= _ESTIMATE_CACHE_MAX:
+                for stale in [k for k, (ts, _sig, _v) in _estimate_cache.items()
+                              if time.monotonic() - ts >= _ESTIMATE_TTL_SECONDS]:
+                    _estimate_cache.pop(stale, None)
+                if len(_estimate_cache) >= _ESTIMATE_CACHE_MAX:
+                    _estimate_cache.clear()
+            _estimate_cache[key] = (time.monotonic(), signature, value)
+        return value
+    except Exception:
+        _logger.warning('CMP token estimate failed', exc_info=True)
+        return (0, 0)
+    finally:
+        with _estimate_lock:
+            _estimate_pending.discard(key)
+
+
+def path_token_estimates(chatlog, path: dict) -> Tuple[int, int]:
+    '''``(raw transcript, LLM-visible)`` token estimates for one path.
+
+    Returns immediately with the last known value; a stale value is refreshed by
+    a background thread. Only the very first call for a key (nothing cached yet)
+    pays for the scan inline.
+    '''
+    key = _estimate_key(chatlog, path)
+    signature = _chatlog_signature(chatlog)
+    with _estimate_lock:
+        cached = _estimate_cache.get(key)
+        if cached is not None:
+            computed_at, cached_sig, value = cached
+            unchanged = cached_sig is not None and cached_sig == signature
+            if unchanged or time.monotonic() - computed_at < _ESTIMATE_TTL_SECONDS:
+                return value
+            stale = value
+        else:
+            stale = None
+        busy = key in _estimate_pending
+        if not busy:
+            _estimate_pending.add(key)
+
+    if stale is not None:
+        if not busy:
+            threading.Thread(target=_compute_estimates,
+                             args=(key, chatlog, path, signature),
+                             name='cmp-token-estimate', daemon=True).start()
+        return stale
+
+    if busy:
+        # Someone else is already computing the first value for this key.
+        return (0, 0)
+    return _compute_estimates(key, chatlog, path, signature)
 
 
 def card_token_estimate(path: dict) -> int:
