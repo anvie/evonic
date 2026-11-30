@@ -57,6 +57,10 @@ def effective_output_tokens(max_tokens, thinking, enable_thinking, thinking_budg
 
 _LLM_ERROR_MESSAGES = {
     "api_error": "The LLM API is temporarily unavailable.",
+    "request_shape_error": (
+        "The model rejected the request as malformed for tool calling. "
+        "This is a deterministic request-shape problem, not a temporary outage."
+    ),
     "rate_limit_error": "API rate limit exceeded. Please wait and try again.",
     "auth_error": "API authentication failed. Check your API key.",
     "timeout_error": "Request timed out. The service may be slow or unavailable.",
@@ -132,6 +136,49 @@ def _format_llm_error(error_type: str, context: Optional[Dict[str, Any]] = None)
         if context.get("session_id"):
             user_msg += f" (Session: {context['session_id']})"
     return user_msg
+
+
+# ── Request-shape failures (deterministic, not an outage) ─────────────────────
+# A 400/422 whose body says the *request itself* is malformed (bad role, bad
+# schema, a missing provider-required field such as Google's ``thought_signature``
+# on replayed functionCall parts) is not transient: replaying the identical
+# request regenerates the identical rejection, and the conversation shape stays
+# broken on the next turn too. Retrying wastes a round trip and silently
+# degrading to a fallback hides the real defect (Kanban #933).
+_REQUEST_SHAPE_STATUS_CODES = frozenset((400, 422))
+
+# Markers are matched case-insensitively against the raw error body. Keep them
+# specific to *request validation* wording: a 400 that merely carries an HTTP
+# status but describes auth/quota/model availability must stay ``api_error``.
+_REQUEST_SHAPE_MARKERS = (
+    "thought_signature",
+    "functioncall",
+    "invalid_request_error",
+    "invalid request",
+    "invalid role",
+    "unsupported role",
+    "invalid schema",
+    "schema validation",
+    "missing required parameter",
+    "invalid value for",
+    "request contains an invalid argument",
+)
+
+
+def is_request_shape_error(status_code: int, body_text: Optional[str]) -> bool:
+    """True when a non-200 response describes a malformed request, not an outage.
+
+    Args:
+        status_code: HTTP status returned by the provider.
+        body_text: Raw response body (or its leading portion).
+
+    Returns:
+        ``True`` for a 400/422 whose body names a request-shape violation.
+    """
+    if status_code not in _REQUEST_SHAPE_STATUS_CODES:
+        return False
+    text = (body_text or "").lower()
+    return any(marker in text for marker in _REQUEST_SHAPE_MARKERS)
 
 
 def _parse_sse_error_frame(raw_text: str) -> Optional[Dict[str, str]]:
@@ -1600,17 +1647,31 @@ class LLMClient:
                     return last_error_result
 
                 if response.status_code != 200:
+                    _raw_body = response.text or ""
                     error_msg = (
-                        f"LLM API error: {response.status_code} - {response.text[:200]}"
+                        f"LLM API error: {response.status_code} - {_raw_body[:200]}"
                     )
+                    # Distinguish a deterministic request-shape rejection from a
+                    # transient API failure. The caller (agent loop) must not
+                    # persist a fallback for the former, because the primary's
+                    # request will be valid again on the next turn (Kanban #933).
+                    _err_type = (
+                        "request_shape_error"
+                        if is_request_shape_error(response.status_code, _raw_body)
+                        else "api_error"
+                    )
+                    if _err_type == "request_shape_error":
+                        _logger.warning(
+                            "LLM request rejected as malformed (%s): %s",
+                            response.status_code, _raw_body[:300])
                     log_api_call(
                         messages, None, duration_ms, error=error_msg, log_file=log_file
                     )
                     return {
-                        "response": {"error": _format_llm_error("api_error")},
+                        "response": {"error": _format_llm_error(_err_type)},
                         "duration_ms": duration_ms,
                         "success": False,
-                        "error_type": "api_error",
+                        "error_type": _err_type,
                         "error_detail": error_msg,
                     }
 

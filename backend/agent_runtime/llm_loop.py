@@ -1010,13 +1010,35 @@ def run_tool_loop(agent: Dict[str, Any],
 
                 _primary_ok = False
                 if _primary_config:
+                    # The probe must be representative. A tool-less "Ping"
+                    # succeeds on a model that cannot serve this agent's
+                    # tool-using turns at all, so the flag was cleared every
+                    # turn and the agent flapped back to the primary only to
+                    # fail on the first tool iteration (Kanban #933). One tiny
+                    # tool keeps the probe cheap while making "primary works"
+                    # mean "primary works *with tools*".
+                    _probe_tools = [{
+                        'type': 'function',
+                        'function': {
+                            'name': 'probe',
+                            'description': (
+                                'Availability probe. Do not call it; answer with plain text.'
+                            ),
+                            'parameters': {'type': 'object', 'properties': {}},
+                        },
+                    }]
                     try:
                         _probe_llm = LLMClient(model_config=_primary_config)
+                        # Single attempt: the probe is a health check, not the
+                        # user's request. The default retry ladder would stall
+                        # the whole turn behind exponential backoff whenever the
+                        # primary is down; the per-model timeout still applies.
+                        _probe_llm.max_retries = 0
                         with llm_lock:
                             _probe = _probe_llm.chat_completion(
                                 messages=[{'role': 'user', 'content': 'Ping'}],
-                                tools=None, temperature=0.0,
-                                enable_thinking=False, max_tokens=10,
+                                tools=_probe_tools, temperature=0.0,
+                                enable_thinking=False, max_tokens=16,
                             )
                         if _probe.get('success'):
                             # Primary is healthy -- clear flag, use primary
@@ -1028,6 +1050,16 @@ def run_tool_loop(agent: Dict[str, Any],
                             _logger.info(
                                 "%s primary model recovered -- cleared fallback flag",
                                 agent_id)
+                        elif _probe.get('error_type') == 'request_shape_error':
+                            # Deterministic: the primary rejects tool-shaped
+                            # requests. Clearing the flag would flap straight
+                            # back into the same rejection, so keep it and say
+                            # why loudly instead of pretending the primary is
+                            # healthy.
+                            _logger.warning(
+                                "%s primary rejects tool-shaped requests [request_shape_error] "
+                                "— keeping the fallback flag; request shape must be fixed first: %s",
+                                agent_id, _probe.get('error_detail', ''))
                     except Exception:
                         pass
 
@@ -1954,6 +1986,23 @@ def run_tool_loop(agent: Dict[str, Any],
                 _logger.warning(
                     "Primary model failed [%s] for agent %s — attempting fallback model %s (%s)",
                     error_type, agent_id, _fallback_model.get('name'), _fallback_model.get('model_name'))
+                # A request-shape rejection is deterministic and applies to the
+                # primary only (e.g. Google requires thought_signature on
+                # replayed functionCall parts, other providers do not). Saying
+                # "switching to fallback" would imply a transient outage; say
+                # what actually happened so the user is not left believing the
+                # primary works (Kanban #933).
+                if error_type == 'request_shape_error':
+                    _fallback_user_message = (
+                        'The primary model cannot handle tool calls with this request shape '
+                        'and rejected the request. The fallback model is serving this turn only; '
+                        'the primary model will be retried next turn.')
+                elif _using_global_fallback:
+                    _fallback_user_message = (
+                        'Default model failed. Switching to its fallback model...')
+                else:
+                    _fallback_user_message = (
+                        'Primary model failed. Switching to fallback model...')
                 event_stream.emit('llm_fallback', {
                     'agent_id': agent_id, 'session_id': session_id,
                     'external_user_id': external_user_id, 'channel_id': channel_id,
@@ -1961,9 +2010,11 @@ def run_tool_loop(agent: Dict[str, Any],
                     'fallback_model': _fallback_model.get('name'),
                     'restored_from_state': False,
                     'global_default_fallback': _using_global_fallback,
-                    'user_message': ('Default model failed. Switching to its fallback model...'
-                                     if _using_global_fallback else
-                                     'Primary model failed. Switching to fallback model...'),
+                    # ``reason`` lets consumers tell an outage failover from a
+                    # deterministic request-shape failover without parsing text.
+                    'reason': ('request_shape_error'
+                               if error_type == 'request_shape_error' else 'primary_failure'),
+                    'user_message': _fallback_user_message,
                 })
                 try:
                     _fallback_config = _build_model_config(_fallback_model)
@@ -2078,18 +2129,31 @@ def run_tool_loop(agent: Dict[str, Any],
                             # Persist the fallback model ID to agent_state (per-agent and global-default
                             # fallbacks alike) so Agent State, /model and /state report the model in use.
                             # The next turn probes the primary and clears this once it recovers.
-                            try:
-                                _as_raw = db.get_agent_state(agent_id)
-                                _as = json.loads(_as_raw) if _as_raw else {}
-                                _as['active_fallback_model_id'] = _fallback_model.get('id')
-                                db.upsert_agent_state(json.dumps(_as), agent_id=agent_id)
+                            #
+                            # EXCEPTION: a request-shape rejection is deterministic and
+                            # belongs to the *conversation shape sent to the primary*, not
+                            # to a dead primary. Persisting would advertise the fallback
+                            # (Agent State UI, /model) while the defect is still unfixed, so
+                            # keep this turn's failover only and retry the primary next turn
+                            # (Kanban #933).
+                            if error_type == 'request_shape_error':
                                 _logger.info(
-                                    "Persisted fallback model %s to agent_state for agent %s",
+                                    "Not persisting fallback model %s for agent %s — primary rejected the "
+                                    "request shape [request_shape_error]; the fallback serves this turn only",
                                     _fallback_model.get('model_name'), agent_id)
-                            except Exception as _ase:
-                                _logger.warning(
-                                    "Failed to persist fallback to agent_state for agent %s: %s",
-                                    agent_id, _ase)
+                            else:
+                                try:
+                                    _as_raw = db.get_agent_state(agent_id)
+                                    _as = json.loads(_as_raw) if _as_raw else {}
+                                    _as['active_fallback_model_id'] = _fallback_model.get('id')
+                                    db.upsert_agent_state(json.dumps(_as), agent_id=agent_id)
+                                    _logger.info(
+                                        "Persisted fallback model %s to agent_state for agent %s",
+                                        _fallback_model.get('model_name'), agent_id)
+                                except Exception as _ase:
+                                    _logger.warning(
+                                        "Failed to persist fallback to agent_state for agent %s: %s",
+                                        agent_id, _ase)
                         break
                     else:
                         _fb_err = _fallback_result.get('error_type', 'unknown')

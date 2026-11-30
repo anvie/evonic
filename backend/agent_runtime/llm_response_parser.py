@@ -30,12 +30,23 @@ _REASONING_EXHAUSTED_MESSAGE = (
     "problem, not a context-length problem. Retry the request; if it keeps "
     "happening, raise max_tokens or lower the thinking budget for this model."
 )
+# A 400/422 rejected because the request itself was malformed (bad role, bad
+# schema, a missing provider-required field such as Google's thought_signature on
+# replayed functionCall parts). Deterministic: replaying the same conversation
+# regenerates the same rejection, so it must never read as "try again later"
+# (Kanban #933).
+_REQUEST_SHAPE_MESSAGE = (
+    "The model rejected the request as malformed for tool calling. This is not a "
+    "temporary outage: the conversation shape has to be fixed before the primary "
+    "model can handle tool calls again."
+)
 
 # Structural mapping first: a structured ``error_type`` from the client wins over
 # any substring guess.  Unknown/other types fall through to the heuristics below.
 _STRUCTURAL_ERROR_MESSAGES = {
     "generation_timeout": _REASONING_EXHAUSTED_MESSAGE,
     "context_length_error": _CONTEXT_LENGTH_MESSAGE,
+    "request_shape_error": _REQUEST_SHAPE_MESSAGE,
 }
 
 # Unambiguous markers of the client's reasoning-exhaustion detail, used only when
