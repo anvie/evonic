@@ -20,6 +20,11 @@ for _name in (os.environ.get("EVONIC_LOG_QUIET", "").split(",") + ["httpx", "tel
         logging.getLogger(_name).setLevel(logging.ERROR)
 _log = logging.getLogger(__name__)
 
+# Stack dumps without ptrace: `kill -USR1 <pid>` writes every thread's Python
+# stack to stderr (the PM2 error log) and keeps the server running.
+from backend.diagnostics import install_signal_handler
+install_signal_handler()
+
 # Raise the soft open-file limit. macOS shells default to 256, but every agent
 # whose chat.db has been touched keeps a persistent WAL connection (2-3 FDs),
 # so a busy instance exhausts 256 and fails with "Too many open files".

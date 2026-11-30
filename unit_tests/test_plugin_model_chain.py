@@ -92,7 +92,6 @@ def test_the_plugin_page_loads_the_chain_component_and_mounts_it_for_model_chain
     client = app.test_client()
     with client.session_transaction() as session:
         session["authenticated"] = True
-    html = client.get("/plugins/videra_app").get_data(as_text=True) if client.get("/plugins/videra_app").status_code == 200 \
-        else client.get("/plugins/agentapi").get_data(as_text=True)
+    html = client.get("/plugins/agentapi").get_data(as_text=True)
     assert "js/model-chain.js" in html and "css/model-chain.css" in html
     assert "data-model-chain" in html and "mountModelChains" in html

@@ -41,6 +41,8 @@ _DISPLAY_TYPES = frozenset({'user', 'thinking', 'tool_call', 'tool_output', 'int
 _SUMMARY_COUNT_TYPES = frozenset({'user', 'final', 'intermediate'})
 
 _CHUNK = 8192  # bytes to read per reverse-scan chunk
+# Above this size a session is not held parsed in memory (see _indexed_entries).
+_INDEX_MAX_BYTES = 512 * 1024 * 1024
 
 
 def _now_ms() -> int:
@@ -89,6 +91,13 @@ class ChatLog:
         self._path = os.path.join(sessions_dir, f'{filename}.jsonl')
         self._lock = threading.Lock()
         self._fh = None
+        # Parsed-entry cache (see _indexed_entries). Read paths used to re-read
+        # and re-parse the whole file on every call; a long session therefore
+        # cost hundreds of ms per call and dozens of calls per UI poll.
+        self._idx_lock = threading.Lock()
+        self._idx_entries: Optional[list] = None
+        self._idx_offset = 0
+        self._idx_sig = None
 
     def __enter__(self):
         self.open()
@@ -183,6 +192,75 @@ class ChatLog:
             return None
 
     # ------------------------------------------------------------------
+    # Parsed-entry index
+    # ------------------------------------------------------------------
+
+    def _indexed_entries(self) -> Optional[list]:
+        '''Parsed entries for the current file state, or None if not indexable.
+
+        The log is append-only, so the index is extended incrementally: only the
+        bytes appended since the last read are parsed. Rewrites/truncations
+        (``clear``) reset it. Returned dicts are shared read-only views — callers
+        must not mutate them.
+        '''
+        try:
+            st = os.stat(self._path)
+        except OSError:
+            return None
+        if st.st_size > _INDEX_MAX_BYTES:
+            return None                      # too big to hold parsed in memory
+        sig = (st.st_mtime_ns, st.st_size)
+        with self._idx_lock:
+            if self._idx_sig == sig and self._idx_entries is not None:
+                return self._idx_entries
+            entries = self._idx_entries if self._idx_entries is not None else []
+            offset = self._idx_offset
+            if offset > st.st_size:          # truncated or rewritten
+                entries, offset = [], 0
+            if offset < st.st_size:
+                try:
+                    with open(self._path, 'rb') as f:
+                        f.seek(offset)
+                        data = f.read()
+                except OSError:
+                    return None
+                lines = data.split(b'\n')
+                tail = lines.pop()           # bytes after the last newline (partial line)
+                for line in lines:
+                    if not line.strip():
+                        continue
+                    entry = self._parse(line.strip().decode('utf-8', 'replace'))
+                    if entry is not None:
+                        entries.append(entry)
+                offset += len(data) - len(tail)
+            self._idx_entries = entries
+            self._idx_offset = offset
+            self._idx_sig = sig
+            return entries
+
+    def _iter_entries_forward(self):
+        '''Yield parsed entries oldest first (from the index when available).'''
+        entries = self._indexed_entries()
+        if entries is None:
+            for raw in self._iter_lines_forward():
+                entry = self._parse(raw)
+                if entry is not None:
+                    yield entry
+            return
+        yield from list(entries)
+
+    def _iter_entries_reverse(self):
+        '''Yield parsed entries newest first (from the index when available).'''
+        entries = self._indexed_entries()
+        if entries is None:
+            for raw in self._iter_lines_reverse():
+                entry = self._parse(raw)
+                if entry is not None:
+                    yield entry
+            return
+        yield from reversed(list(entries))
+
+    # ------------------------------------------------------------------
     # Public read API
     # ------------------------------------------------------------------
 
@@ -193,10 +271,7 @@ class ChatLog:
         """
         limit = max(1, min(limit, 500))
         collected = []
-        for raw in self._iter_lines_reverse():
-            entry = self._parse(raw)
-            if entry is None:
-                continue
+        for entry in self._iter_entries_reverse():
             ts = entry.get('ts', 0)
             if to_ts is not None and ts >= to_ts:
                 continue
@@ -226,10 +301,7 @@ class ChatLog:
         in_turn = False  # True while scanning backward through a turn_end…turn_begin block
         has_more = False
 
-        for raw in self._iter_lines_reverse():
-            entry = self._parse(raw)
-            if entry is None:
-                continue
+        for entry in self._iter_entries_reverse():
             ts = entry.get('ts', 0)
             if to_ts is not None and ts >= to_ts:
                 continue
@@ -273,10 +345,7 @@ class ChatLog:
         not the entire history. This is O(new_entries) instead of O(all_entries).
         """
         results = []
-        for raw in self._iter_lines_reverse():
-            entry = self._parse(raw)
-            if entry is None:
-                continue
+        for entry in self._iter_entries_reverse():
             ts = entry.get('ts', 0)
             if ts <= after_ts:
                 break  # entries are chronological — everything before this is older
@@ -289,10 +358,7 @@ class ChatLog:
     def get_entries_between_ts(self, after_ts: int, up_to_ts: int) -> List[dict]:
         """Return entries with after_ts < ts <= up_to_ts, ascending."""
         results = []
-        for raw in self._iter_lines_forward():
-            entry = self._parse(raw)
-            if entry is None:
-                continue
+        for entry in self._iter_entries_forward():
             ts = entry.get('ts', 0)
             if ts <= after_ts:
                 continue
@@ -305,10 +371,7 @@ class ChatLog:
     def get_all_for_session(self, types: Optional[frozenset] = None) -> List[dict]:
         """Return all entries (oldest first), optionally filtered by type."""
         results = []
-        for raw in self._iter_lines_forward():
-            entry = self._parse(raw)
-            if entry is None:
-                continue
+        for entry in self._iter_entries_forward():
             if types is not None and entry.get('type') not in types:
                 continue
             results.append(entry)
@@ -317,10 +380,7 @@ class ChatLog:
     def count_entries(self, types: Optional[frozenset] = None) -> int:
         """Count entries, optionally filtered by type."""
         n = 0
-        for raw in self._iter_lines_forward():
-            entry = self._parse(raw)
-            if entry is None:
-                continue
+        for entry in self._iter_entries_forward():
             if types is not None and entry.get('type') not in types:
                 continue
             n += 1
@@ -328,10 +388,7 @@ class ChatLog:
 
     def get_last_entry(self, types: Optional[frozenset] = None) -> Optional[dict]:
         """Return the most recent entry, optionally filtered by type."""
-        for raw in self._iter_lines_reverse():
-            entry = self._parse(raw)
-            if entry is None:
-                continue
+        for entry in self._iter_entries_reverse():
             if types is not None and entry.get('type') not in types:
                 continue
             return entry
@@ -356,10 +413,7 @@ class ChatLog:
 
         if after_ts is not None:
             # Forward scan from after_ts
-            for raw in self._iter_lines_forward():
-                entry = self._parse(raw)
-                if entry is None:
-                    continue
+            for entry in self._iter_entries_forward():
                 if entry.get('ts', 0) <= after_ts:
                     continue
                 if entry.get('type') in _LLM_CONTEXT_TYPES:
@@ -372,10 +426,7 @@ class ChatLog:
             # collected so tool-heavy turns don't inflate the count.
             collected = []
             semantic_count = 0
-            for raw in self._iter_lines_reverse():
-                entry = self._parse(raw)
-                if entry is None:
-                    continue
+            for entry in self._iter_entries_reverse():
                 if entry.get('type') in _LLM_CONTEXT_TYPES:
                     collected.append(entry)
                     if entry.get('type') in _SUMMARY_COUNT_TYPES:
@@ -399,10 +450,7 @@ class ChatLog:
         raw_entries: List[dict] = []
 
         if after_ts is not None:
-            for raw in self._iter_lines_forward():
-                entry = self._parse(raw)
-                if entry is None:
-                    continue
+            for entry in self._iter_entries_forward():
                 if entry.get('ts', 0) <= after_ts:
                     continue
                 if entry.get('type') in _LLM_CONTEXT_TYPES:
@@ -410,10 +458,7 @@ class ChatLog:
         else:
             collected = []
             semantic_count = 0
-            for raw in self._iter_lines_reverse():
-                entry = self._parse(raw)
-                if entry is None:
-                    continue
+            for entry in self._iter_entries_reverse():
                 if entry.get('type') in _LLM_CONTEXT_TYPES:
                     collected.append(entry)
                     if entry.get('type') in _SUMMARY_COUNT_TYPES:
@@ -457,9 +502,8 @@ class ChatLog:
             groups.append((_norm(extra_segs), extra_tail, False))
 
         collected = [{'open': [], 'closed': []} for _ in groups]
-        for raw in self._iter_lines_forward():
-            entry = self._parse(raw)
-            if entry is None or entry.get('type') not in _LLM_CONTEXT_TYPES:
+        for entry in self._iter_entries_forward():
+            if entry.get('type') not in _LLM_CONTEXT_TYPES:
                 continue
             ts = entry.get('ts', 0)
             if after_ts is not None and ts <= after_ts:

@@ -84,6 +84,20 @@ def admin_health():
     })
 
 
+@health_bp.route('/api/admin/threads')
+def admin_threads():
+    """Every thread's Python stack — the in-process answer to py-spy.
+
+    A server that answers a trivial query in seconds is usually GIL-starved by
+    a few spinning threads; the stack of each of them says which loop it is.
+    """
+    if not session.get('authenticated'):
+        return jsonify({'error': 'Authentication required'}), 401
+    from backend.diagnostics import thread_stacks
+    stacks = thread_stacks()
+    return jsonify({'thread_count': len(stacks), 'threads': stacks})
+
+
 @health_bp.route('/api/system/alerts')
 def system_alerts():
     if not session.get('authenticated'):
