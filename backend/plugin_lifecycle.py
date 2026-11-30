@@ -777,6 +777,24 @@ class PluginManager:
         except (json.JSONDecodeError, IOError):
             return None
 
+    def _installed_manifest(self, plugin_id: str) -> Optional[Dict[str, Any]]:
+        """Manifest of an existing installation, or None when nothing is installed.
+
+        A directory without a readable ``plugin.json`` is not an installation:
+        an interrupted install, or a working tree left behind by a branch
+        switch, can leave an empty shell behind. Such a leftover must not make
+        the next install fail with "already installed" — the caller replaces it.
+        """
+        manifest = self._read_manifest(plugin_id)
+        if manifest is None:
+            leftover = os.path.join(PLUGINS_DIR, plugin_id)
+            if os.path.isdir(leftover):
+                _logger.warning(
+                    "Replacing leftover plugin directory without a readable manifest: %s",
+                    leftover,
+                )
+        return manifest
+
     # ── Install / Uninstall ──
 
     def install_plugin(self, zip_path: str, force: bool = False) -> Dict[str, Any]:
@@ -811,7 +829,7 @@ class PluginManager:
             plugin_src = os.path.dirname(manifest_path)
             plugin_dest = os.path.join(PLUGINS_DIR, plugin_id)
 
-            if os.path.exists(plugin_dest) and not force:
+            if self._installed_manifest(plugin_id) and not force:
                 return {'error': f'Plugin "{plugin_id}" is already installed. Uninstall it first or use force to overwrite.'}
 
             if os.path.exists(plugin_dest):
@@ -845,7 +863,7 @@ class PluginManager:
         dest_norm = os.path.normpath(os.path.abspath(plugin_dest))
 
         if source_norm != dest_norm:
-            if os.path.exists(plugin_dest) and not force:
+            if self._installed_manifest(plugin_id) and not force:
                 return {'error': f'Plugin "{plugin_id}" is already installed. Uninstall it first or use force to overwrite.'}
             if os.path.exists(plugin_dest):
                 shutil.rmtree(plugin_dest)
