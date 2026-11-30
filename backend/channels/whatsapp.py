@@ -2,6 +2,7 @@
 
 import base64
 import logging
+import mimetypes
 import os
 import re
 import secrets
@@ -1031,10 +1032,11 @@ class WhatsAppChannel(BaseChannel):
             text = re.sub(r'@\d+', '', text).strip()
 
         image_url = None
-        video_url = None
         image_bytes = None  # decoded original bytes, persisted as attachment below
         audio_bytes = None  # decoded original bytes, persisted as attachment below
         audio_mime = None
+        video_bytes = None  # decoded original bytes, persisted as attachment below
+        video_mime = None
         document = _decode_document_payload(document_data)
 
         if image_data:
@@ -1071,15 +1073,14 @@ class WhatsAppChannel(BaseChannel):
                 text = '[Audio]'
 
         if video_data:
-            if agent and agent.get('video_enabled'):
-                try:
-                    raw = base64.b64decode(video_data['base64'])
-                    mime = video_data.get('mimetype', 'video/mp4')
-                    b64 = base64.b64encode(raw).decode('utf-8')
-                    video_url = f"data:{mime};base64,{b64}"
-                except Exception as e:
-                    _logger.error("WhatsApp video conversion failed: %s", e)
-            elif not text:
+            # Video is attachment-only — agents watch it via the describe_video
+            # tool instead of inline multimodal input, which providers reject.
+            try:
+                video_bytes = base64.b64decode(video_data['base64'])
+                video_mime = video_data.get('mimetype') or 'video/mp4'
+            except Exception as e:
+                _logger.error("WhatsApp video decode failed: %s", e)
+            if not text:
                 text = '[Video]'
 
         if document and not text:
@@ -1093,7 +1094,7 @@ class WhatsAppChannel(BaseChannel):
         if location_data and not text:
             text = _format_location_text(location_data)
 
-        if not text and not image_url and not video_url and not quoted_context:
+        if not text and not image_url and not quoted_context:
             _logger.info("WhatsApp message dropped (no usable content): sender=%s", sender)
             return
 
@@ -1136,6 +1137,11 @@ class WhatsAppChannel(BaseChannel):
             attachment_info = self._save_audio_attachment(
                 session_id, sender, audio_bytes, audio_mime or 'audio/ogg',
                 agent_id=agent_id)
+        elif video_bytes:
+            attachment_info = self._save_document_attachment(
+                session_id, sender, video_bytes, video_mime,
+                f"video{mimetypes.guess_extension(video_mime.split(';')[0].strip()) or '.mp4'}",
+                agent_id=agent_id, file_type='video')
         elif document:
             attachment_info = self._save_document_attachment(
                 session_id, sender, document['bytes'], document['mime_type'],
@@ -1179,7 +1185,7 @@ class WhatsAppChannel(BaseChannel):
             inbound_metadata["attachment_info"] = attachment_info
         result = agent_runtime.handle_message(
             agent_id, session_user_id, final_text, self.channel_id,
-            image_url=image_url, video_url=video_url,
+            image_url=image_url,
             metadata=inbound_metadata,
         )
         if result.get('buffered'):
@@ -1330,7 +1336,8 @@ class WhatsAppChannel(BaseChannel):
     def _save_document_attachment(self, session_id: str, external_user_id: str,
                                   document_bytes: bytes, mime_type: str,
                                   original_filename: str,
-                                  agent_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+                                  agent_id: Optional[str] = None,
+                                  file_type: str = 'document') -> Optional[Dict[str, Any]]:
         """Persist a validated inbound WhatsApp document as an Evonic attachment."""
         from models.db import db
         agent_id = agent_id or self.agent_id
@@ -1363,7 +1370,7 @@ class WhatsAppChannel(BaseChannel):
                 channel_type='whatsapp',
                 original_filename=safe_name,
                 mime_type=mime_type,
-                file_type='document',
+                file_type=file_type,
                 size_bytes=len(document_bytes),
             )
             _logger.info("WhatsApp document saved as attachment %s (%d bytes): %s",
