@@ -681,7 +681,7 @@
       "label": "ElevenLabs Default Voice",
       "type": "string",
       "default": "o5s6XRBkPSTD4syv6mZg",
-      "description": "Voice ID used when the agent does not pick one. Agents may pick any voice in this list, this default, or an \"Other Allowed Voice\". Library voices require a paid ElevenLabs plan.",
+      "description": "Voice ID used when the agent does not pick one. Agents may pick any voice in this list, this default, or an \"Other Allowed Voice\". Leave \"Other Allowed Voices\" empty to let agents use every voice in the ElevenLabs account. Library voices require a paid ElevenLabs plan.",
       "provider": "elevenlabs",
       "options": [
         {
@@ -737,7 +737,7 @@
       "label": "Other Allowed Voices",
       "type": "string",
       "default": "",
-      "description": "Comma-separated extra ElevenLabs voice IDs agents may use, beyond the voices in the dropdown. Agents cannot use any other voice.",
+      "description": "Comma-separated extra ElevenLabs voice IDs agents may use, beyond the voices in the dropdown. Leave empty to allow every voice registered in the ElevenLabs account: agents can then use any well-formed voice ID, and ElevenLabs rejects IDs that do not exist.",
       "provider": "elevenlabs",
       "advanced": true
     },
