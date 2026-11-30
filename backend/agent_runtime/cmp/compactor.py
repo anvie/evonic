@@ -15,9 +15,37 @@ import logging
 import os
 import threading
 import time
+from collections import deque
 from typing import Dict, Tuple
 
 _logger = logging.getLogger(__name__)
+
+# ── Per-text token cache ────────────────────────────────────────────────────
+# A path estimate re-encodes the same entries on every rescan, and a session's
+# paths overlap heavily, so the same text is encoded dozens of times per pass.
+# tiktoken is the only expensive part, so memoize it per string content: an
+# append-only chatlog then only pays for the entries it grew by.
+_TOK_CACHE_MAX = 100_000
+_tok_cache: Dict[Tuple[int, int], int] = {}
+_tok_lock = threading.Lock()
+
+
+def _cached_tokens(text: str) -> int:
+    '''``estimate_tokens`` memoized by content (length + per-process hash).'''
+    if not text:
+        return 0
+    key = (len(text), hash(text))
+    with _tok_lock:
+        hit = _tok_cache.get(key)
+    if hit is not None:
+        return hit
+    from backend.llm_usage_events import estimate_tokens
+    value = estimate_tokens(text)
+    with _tok_lock:
+        if len(_tok_cache) >= _TOK_CACHE_MAX:
+            _tok_cache.clear()
+        _tok_cache[key] = value
+    return value
 
 
 def collect_path_entries(chatlog, path: dict) -> list:
@@ -40,13 +68,12 @@ def path_token_estimate(chatlog, path: dict) -> int:
     what it costs / would cost in the context window. Best-effort, 0 on
     failure."""
     try:
-        from backend.llm_usage_events import estimate_tokens
         total = 0
         for entry in collect_path_entries(chatlog, path):
-            total += estimate_tokens(str(entry.get('content') or ''))
+            total += _cached_tokens(str(entry.get('content') or ''))
             params = entry.get('params')
             if params:
-                total += estimate_tokens(json.dumps(params, default=str))
+                total += _cached_tokens(json.dumps(params, default=str))
         return total
     except Exception:
         _logger.warning("CMP path token estimate failed", exc_info=True)
@@ -60,13 +87,12 @@ def path_llm_token_estimate(chatlog, path: dict) -> int:
     and path_token_estimate (the raw transcript) is what compaction saves.
     Best-effort, 0 on failure."""
     try:
-        from backend.llm_usage_events import estimate_tokens
         total = 0
         for msg in chatlog.get_entries_for_llm_segments(
                 path.get('segments') or []):
-            total += estimate_tokens(str(msg.get('content') or ''))
+            total += _cached_tokens(str(msg.get('content') or ''))
             for tc in msg.get('tool_calls') or []:
-                total += estimate_tokens(
+                total += _cached_tokens(
                     str((tc.get('function') or {}).get('arguments') or ''))
         return total
     except Exception:
@@ -93,6 +119,11 @@ _ESTIMATE_CACHE_MAX = 512
 # key -> (computed_at, signature, (raw_tokens, llm_tokens))
 _estimate_cache: Dict[Tuple[str, str, str], Tuple[float, tuple, Tuple[int, int]]] = {}
 _estimate_pending = set()
+_estimate_queued = set()
+_estimate_queue: deque = deque()
+_worker_thread = None
+_worker_lock = threading.Lock()
+_estimate_wake = threading.Event()
 _estimate_lock = threading.Lock()
 
 
@@ -135,9 +166,9 @@ def _compute_estimates(key, chatlog, path, signature) -> Tuple[int, int]:
 def path_token_estimates(chatlog, path: dict) -> Tuple[int, int]:
     '''``(raw transcript, LLM-visible)`` token estimates for one path.
 
-    Returns immediately with the last known value; a stale value is refreshed by
-    a background thread. Only the very first call for a key (nothing cached yet)
-    pays for the scan inline.
+    Never blocks: returns the last known value (or ``(0, 0)`` the first time) and
+    queues a rescan. Only one rescan runs at a time, so overlapping polls reuse
+    the cached value instead of stacking full-log reads.
     '''
     key = _estimate_key(chatlog, path)
     signature = _chatlog_signature(chatlog)
@@ -151,21 +182,40 @@ def path_token_estimates(chatlog, path: dict) -> Tuple[int, int]:
             stale = value
         else:
             stale = None
-        busy = key in _estimate_pending
-        if not busy:
+    _queue_refresh(key, chatlog, path, signature)
+    return stale if stale is not None else (0, 0)
+
+
+def _queue_refresh(key, chatlog, path, signature) -> None:
+    global _worker_thread
+    with _estimate_lock:
+        if key in _estimate_pending or key in _estimate_queued:
+            return
+        _estimate_queued.add(key)
+        _estimate_queue.append((key, chatlog, path, signature))
+    _estimate_wake.set()
+    with _worker_lock:
+        if _worker_thread is not None and _worker_thread.is_alive():
+            return
+        _worker_thread = threading.Thread(target=_estimate_worker,
+                                          name='cmp-token-estimates', daemon=True)
+        _worker_thread.start()
+
+
+def _estimate_worker() -> None:
+    '''One scan at a time: a herd of poll threads was what pinned the core.'''
+    while True:
+        _estimate_wake.wait()
+        with _estimate_lock:
+            if not _estimate_queue:
+                _estimate_wake.clear()
+                continue
+            key, chatlog, path, signature = _estimate_queue.popleft()
+            _estimate_queued.discard(key)
+            if key in _estimate_pending:
+                continue
             _estimate_pending.add(key)
-
-    if stale is not None:
-        if not busy:
-            threading.Thread(target=_compute_estimates,
-                             args=(key, chatlog, path, signature),
-                             name='cmp-token-estimate', daemon=True).start()
-        return stale
-
-    if busy:
-        # Someone else is already computing the first value for this key.
-        return (0, 0)
-    return _compute_estimates(key, chatlog, path, signature)
+        _compute_estimates(key, chatlog, path, signature)
 
 
 def card_token_estimate(path: dict) -> int:

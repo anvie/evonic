@@ -137,3 +137,47 @@ def test_path_llm_token_estimate_reflects_compacted_view():
     assert 0 < actual < raw / 5      # the compaction gap is visible
     # a chatlog without segment support degrades to 0, never raises
     assert path_llm_token_estimate(FakeChatlog([]), path) == 0
+
+
+def test_path_token_estimates_never_blocks_the_request():
+    """The state poll must answer immediately; estimates arrive from the worker.
+
+    A cold key used to scan the whole chatlog inline — on a long session that is
+    seconds per path, times every path in the map, inside the request that the
+    Session State panel polls.
+    """
+    import time
+    from backend.agent_runtime.cmp import compactor
+    from models.chatlog import chatlog_manager
+
+    log = chatlog_manager.get('cmp_est_async_agent', 'sess-async')
+    log.append({'type': 'user', 'ts': 100, 'content': 'halo ' * 50,
+                'session_id': 'sess-async'})
+    log.append({'type': 'final', 'ts': 200, 'content': 'selesai',
+                'session_id': 'sess-async'})
+    path = {'id': 'A1', 'segments': [[0, None]]}
+
+    started = time.monotonic()
+    first = compactor.path_token_estimates(log, path)
+    assert time.monotonic() - started < 1.0
+    assert first == (0, 0)          # cold: badge shows 0, scan is queued
+
+    value = first
+    for _ in range(200):
+        value = compactor.path_token_estimates(log, path)
+        if value != (0, 0):
+            break
+        time.sleep(0.02)
+    assert value == compactor.path_token_estimates(log, path)
+    raw, llm = value
+    assert raw > 0 and llm > 0
+    assert raw >= llm
+
+
+def test_cached_tokens_memoizes_by_content():
+    from backend.agent_runtime.cmp.compactor import _cached_tokens
+    assert _cached_tokens('') == 0
+    a = _cached_tokens('lorem ipsum dolor sit amet')
+    assert a > 0
+    assert _cached_tokens('lorem ipsum dolor sit amet') == a
+    assert _cached_tokens('lorem ipsum dolor sit amet!') != a
