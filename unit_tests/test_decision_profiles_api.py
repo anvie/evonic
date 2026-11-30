@@ -61,7 +61,7 @@ def test_schema_is_created_idempotently_and_profile_round_trips():
     assert created["revision"] == 1
 
     with sqlite3.connect(db.db_path) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM decision_profiles").fetchone()[0] == 3
+        assert conn.execute("SELECT COUNT(*) FROM decision_profiles").fetchone()[0] == 4
 
 
 def test_builtin_agent_profiles_are_seeded_disabled_and_idempotent():
@@ -101,7 +101,8 @@ def test_api_crud_disable_conflict_and_secret_free_model_reference(client):
     stale = client.put("/api/admin/decision-profiles/application.example", json=update)
     assert stale.status_code == 409
     assert stale.get_json()["error"]["code"] == "conflict"
-    assert client.get("/api/admin/decision-profiles?enabled_only=1").get_json()["profiles"] == []
+    enabled = client.get("/api/admin/decision-profiles?enabled_only=1").get_json()["profiles"]
+    assert [profile["profile_key"] for profile in enabled] == ["agent.skill_worthiness"]
 
 
 def test_api_rejects_invalid_values_and_unknown_model_with_actionable_errors(client):
@@ -290,6 +291,14 @@ def test_a_model_deep_in_a_fallback_chain_is_still_referenced():
     assert "application.refs" in db.get_model_references("test/fb-2")["profiles"]
     with db._connect() as conn:
         assert db._model_is_referenced(conn.cursor(), "test/fb-2")
+
+
+def test_skill_worthiness_is_seeded_active_on_the_default_models():
+    db._init_tables()
+    profile = db.get_decision_profile("agent.skill_worthiness")
+    assert profile["enabled"] is True
+    assert profile["mode"] == "enforce"
+    assert profile["primary_model_id"] == ""
 
 
 def test_default_models_chain_round_trips_and_is_validated(client):
