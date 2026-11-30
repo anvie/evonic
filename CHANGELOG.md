@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Bug Fixes
+
+- Text to Speech stops restricting agents to the nine dropdown voices when "Other Allowed Voices" is empty. Any well-formed voice ID is forwarded and ElevenLabs rejects one the account does not own; a populated field keeps the strict list and its error still names the approved voices.
+- A fix inside a Text to Speech provider applies without restarting Evonic. The tool module was reloaded when its own file changed, but the providers package stayed in `sys.modules`, so a change in `elevenlabs.py` kept executing the class imported at startup; the package is now re-checked against its source mtimes on every call, its exports are rebound in place, and a package that fails to import keeps the last working one.
+
 ## [1.8.0] - 2026-11-27
 
 ### Features

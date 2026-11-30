@@ -417,3 +417,37 @@ def test_agent_overrides_are_ignored_unless_allowed(tts_tool, monkeypatch):
     config["allow_agent_overrides"] = True
     free = tts_tool.execute({"id": "lock"}, {"text": "hi", "voice": "Zephyr"})
     assert free["voice"] == "Zephyr" and "warnings" not in free
+
+
+def test_provider_edits_apply_without_a_restart(tts_tool, tmp_path, monkeypatch):
+    """A provider source change must reach a process that already imported it.
+
+    The tool module is reloaded by Evonic when its own file changes, but the
+    providers package is imported once by path.  Without invalidation a fix in
+    elevenlabs.py silently stayed inactive until the whole server restarted.
+    """
+    import os
+    import shutil
+    import time
+
+    live_dir = tts_tool._PROVIDERS_DIR
+    copy_dir = tmp_path / "providers"
+    shutil.copytree(live_dir, copy_dir, ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setattr(tts_tool, "_PROVIDERS_DIR", str(copy_dir))
+    try:
+        first = tts_tool._load_providers(force=True)
+        assert not hasattr(first, "HOT_RELOAD_MARKER")
+
+        package_init = copy_dir / "__init__.py"
+        package_init.write_text(package_init.read_text() + "\nHOT_RELOAD_MARKER = \"refreshed\"\n")
+        os.utime(package_init, (time.time() + 5, time.time() + 5))
+
+        second = tts_tool._load_providers()
+        assert second is not first
+        assert second.HOT_RELOAD_MARKER == "refreshed"
+        # Callers keep using the live package, not the one imported at startup.
+        assert tts_tool.provider_registry is second.provider_registry
+        assert tts_tool.SpeechGenerationError is second.SpeechGenerationError
+    finally:
+        monkeypatch.setattr(tts_tool, "_PROVIDERS_DIR", live_dir)
+        tts_tool._load_providers(force=True)
