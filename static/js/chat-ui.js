@@ -4234,6 +4234,7 @@ function _toggleSysBalloon(sysId) {
 // ── Assign to window for non-module page code ─────────────────────────────────
 
 window.ChatUI = ChatUI;
+window.sanitize = sanitize;
 window.SSEAdapter = SSEAdapter;
 window.PollingAdapter = PollingAdapter;
 window.ReplayAdapter = ReplayAdapter;
