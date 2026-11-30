@@ -414,6 +414,129 @@ def _iter_sse_lines(response: Any):
         yield buf.rstrip(b"\r")
 
 
+# ── Provider extension fields on tool calls ──────────────────────────────────
+# A tool call returned by a provider is not always just {id, type, function}.
+# Thinking models attach provider-specific top-level keys — Google/Gemini sends
+# ``extra_content.google.thought_signature`` — and those fields MUST be replayed
+# verbatim: Gemini rejects the follow-up request with HTTP 400 ("Function call is
+# missing a thought_signature in functionCall parts") when the history ends with
+# a tool result whose functionCall lost its signature (Kanban #932).
+#
+# Keys are wire-level field names; nothing is hardcoded to one provider beyond
+# the ownership map, so a new extension travels end to end without touching the
+# parser.
+_TOOL_CALL_CORE_KEYS = frozenset(("index", "id", "type", "function"))
+
+# Extension key -> provider family that produced (and can validate) it. An
+# extension with no registered owner is preserved: it cannot be attributed, and
+# dropping it would break the provider that emitted it.
+TOOL_CALL_EXTENSION_OWNERS = {
+    "extra_content": "google",
+}
+
+
+def provider_family(provider: Optional[str] = None,
+                    model_name: Optional[str] = None) -> str:
+    """Coarse provider family used to decide tool-call extension ownership.
+
+    Derived from the model name first because a router (OpenRouter, custom
+    gateways) may front a Gemini model behind a non-Google provider id; the
+    model is what actually emits and validates the signature.
+    """
+    name = (model_name or "").lower()
+    if "gemini" in name or "gemma" in name:
+        return "google"
+    prov = (provider or "").lower()
+    if "gemini" in prov or prov in ("google", "google-gemini", "googleai"):
+        return "google"
+    return prov or "unknown"
+
+
+def _merge_extension_value(current: Any, incoming: Any) -> Any:
+    """Merge one streamed extension value into the value assembled so far.
+
+    Streaming may split a value across deltas (dicts piecewise, strings as
+    fragments), and some servers repeat the complete value in later frames.
+    Dicts merge recursively, lists concatenate, strings append unless the
+    incoming frame is identical (a resend) or empty.
+    """
+    if current is None:
+        return incoming
+    if isinstance(current, dict) and isinstance(incoming, dict):
+        merged = dict(current)
+        for key, value in incoming.items():
+            merged[key] = _merge_extension_value(merged.get(key), value)
+        return merged
+    if isinstance(current, list) and isinstance(incoming, list):
+        return current + incoming
+    if isinstance(current, str) and isinstance(incoming, str):
+        if not incoming or incoming == current:
+            return current
+        return current + incoming
+    return incoming
+
+
+def _merge_tool_call_extensions(slot: Dict[str, Any],
+                                delta_tool_call: Dict[str, Any]) -> None:
+    """Carry every non-core tool-call key from a stream delta onto ``slot``."""
+    for key, value in delta_tool_call.items():
+        if key in _TOOL_CALL_CORE_KEYS or value is None:
+            continue
+        slot[key] = _merge_extension_value(slot.get(key), value)
+
+
+def strip_foreign_tool_call_extensions(
+    messages: List[Dict[str, Any]],
+    owner: str,
+) -> List[Dict[str, Any]]:
+    """Drop tool-call extension fields the target provider does not own.
+
+    ``owner`` is the provider family (or raw provider id) of the request target.
+    A tool call tagged with a known-but-foreign extension (e.g. Google's
+    ``extra_content`` replayed to llama.cpp or Cerebras) is rewritten without it,
+    because strict OpenAI-compatible validators may reject the unknown field with
+    HTTP 400 — which is the very fallback path this bug already triggers.
+    Per-message ownership metadata (``tool_call_provider`` / ``provider``) wins
+    over the target when present.
+
+    Messages without extensions are returned unchanged (same objects), so the
+    hot path allocates nothing in the common case.
+    """
+    target = provider_family(owner)
+    result: List[Dict[str, Any]] = []
+    for msg in messages:
+        tool_calls = msg.get("tool_calls")
+        if not tool_calls:
+            result.append(msg)
+            continue
+        declared = msg.get("tool_call_provider") or msg.get("provider")
+        msg_owner = provider_family(str(declared)) if declared else target
+        dropped = []
+        new_calls = []
+        for call in tool_calls:
+            if not isinstance(call, dict):
+                new_calls.append(call)
+                continue
+            kept = {}
+            for key, value in call.items():
+                known_owner = TOOL_CALL_EXTENSION_OWNERS.get(key)
+                if known_owner is not None and known_owner != msg_owner:
+                    dropped.append(key)
+                    continue
+                kept[key] = value
+            new_calls.append(kept)
+        if not dropped:
+            result.append(msg)
+            continue
+        _logger.debug(
+            "Stripping foreign tool-call extension(s) %s for provider family %r",
+            sorted(set(dropped)), target)
+        cleaned = dict(msg)
+        cleaned["tool_calls"] = new_calls
+        result.append(cleaned)
+    return result
+
+
 def _consume_openai_stream(
     response: Any,
     on_delta: Optional[Callable[[str, str], None]] = None,
@@ -518,6 +641,10 @@ def _consume_openai_stream(
                 slot["function"]["name"] += fn["name"]
             if fn.get("arguments"):
                 slot["function"]["arguments"] += fn["arguments"]
+            # Provider extensions (e.g. Google's thought_signature) must be
+            # replayed on the next request, so carry every unknown top-level key
+            # across deltas instead of rebuilding the slot from scratch.
+            _merge_tool_call_extensions(slot, tc)
 
     if not done and finish_reason is None:
         raise requests.exceptions.ConnectionError("LLM stream ended unexpectedly")
@@ -685,6 +812,18 @@ class LLMClient:
     # template and therefore accept llama.cpp/vLLM's ``enable_thinking`` switch.
     _CHAT_TEMPLATE_PROVIDERS = frozenset(
         {"llama.cpp", "llama-cpp", "llamacpp", "vllm"})
+
+    def tool_call_extension_family(self) -> str:
+        """Provider family that owns this client's tool-call extension fields.
+
+        Used to decide which replayed tool-call extensions are safe to send:
+        the target's own are kept verbatim, foreign ones are stripped because
+        strict OpenAI-compatible validators may reject unknown fields.
+        ``getattr`` keeps hand-built/partial clients (tests, dry runs) working.
+        """
+        return provider_family(
+            getattr(self, "provider", None),
+            getattr(self, "_cached_model_name", None) or getattr(self, "model", None))
 
     def supports_thinking_toggle(self) -> bool:
         """Whether this provider can be told to skip chain-of-thought on the wire.
@@ -1159,6 +1298,11 @@ class LLMClient:
             retry count via llm_max_retries setting (DB default: 5).
         """
         provider_messages = _strip_video_parts(_normalize_system_messages(messages))
+        # Replaying another provider's tool-call extension (e.g. Google's
+        # thought_signature onto llama.cpp/Cerebras) can be rejected outright,
+        # so keep only the fields this target owns (Kanban #932).
+        provider_messages = strip_foreign_tool_call_extensions(
+            provider_messages, self.tool_call_extension_family())
         if self.api_format == "claude_cli":
             return self._claude_cli_chat_completion(
                 provider_messages, tools, log_file, tool_choice)

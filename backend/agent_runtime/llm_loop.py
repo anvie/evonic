@@ -2698,11 +2698,14 @@ def run_tool_loop(agent: Dict[str, Any],
         # Sanitize tool_calls before storing in conversation history.
         # If any arguments string is too large or invalid JSON, replace it with a
         # stub — otherwise llama.cpp will choke on it when we send the history back.
+        # The copy is a JSON round-trip, which keeps provider extension fields
+        # (e.g. Google's extra_content.thought_signature) intact; `default=str`
+        # keeps a non-JSON value from raising and losing the whole call.
         _MAX_ARGS_CHARS = MAX_TOOL_RESULT_CHARS  # reuse same ceiling as tool results
         sanitized_tool_calls = []
         for _tc in tool_calls:
             _raw_args = _tc.get('function', {}).get('arguments', '')
-            _tc_copy = json.loads(json.dumps(_tc))  # deep copy via JSON round-trip
+            _tc_copy = json.loads(json.dumps(_tc, default=str))  # deep copy via JSON round-trip
             if len(_raw_args) > _MAX_ARGS_CHARS:
                 _tc_copy['function']['arguments'] = json.dumps(
                     {'__truncated__': True, 'original_length': len(_raw_args),
@@ -2710,9 +2713,13 @@ def run_tool_loop(agent: Dict[str, Any],
                 )
             sanitized_tool_calls.append(_tc_copy)
 
-        # Save the assistant message with tool calls
+        # Save the assistant message with tool calls.
+        # Store the sanitized copy (not the raw list) so what the DB replays on a
+        # later turn is byte-identical to what this turn sends to the provider —
+        # Gemini rejects a replayed functionCall whose extension fields differ
+        # from what it emitted (Kanban #932).
         _tc_meta = {"reasoning_content": reasoning_text} if reasoning_text else None
-        db.add_chat_message(session_id, 'assistant', content, tool_calls=tool_calls, agent_id=db_agent_id, metadata=_tc_meta)
+        db.add_chat_message(session_id, 'assistant', content, tool_calls=sanitized_tool_calls, agent_id=db_agent_id, metadata=_tc_meta)
         # Write intermediate content + individual tool_call entries to chatlog
         if content:
             _im_entry = {'type': 'intermediate', 'session_id': session_id, 'content': content}
