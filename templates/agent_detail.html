@@ -1678,7 +1678,7 @@ html.dark #tab-general { --gs-line: rgb(148 163 184 / .22); --gs-surface: rgb(14
                     {{ toggle_widget(id='agent-video', checked=agent.video_enabled) }}
                     <div>
                         <span class="text-gray-600 dark:text-gray-300 text-sm font-medium">Video Input</span>
-                        <p class="text-xs text-gray-400 mt-0.5">Allow agent to receive and process video messages as multimodal input. Requires a model that supports video (e.g. Gemma 4). Max 20 MB.</p>
+                        <p class="text-xs text-gray-400 mt-0.5">Inline video input is not sent to any model yet, so this has no effect. Videos from channels arrive as attachments (enable Attachments below) and the agent views them with the <code>describe_video</code> tool (needs Vision).</p>
                     </div>
                 </label>
             </div>
