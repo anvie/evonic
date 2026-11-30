@@ -11191,7 +11191,8 @@ let _planEditorOriginal = null;
 let _planEditorTab = 'preview';
 let _planEditorLoading = false;
 
-// Render raw Markdown into the preview pane (uses the globally-loaded `marked`)
+// Render raw Markdown into the preview pane (globally-loaded `marked`, sanitized
+// because plan files can contain arbitrary HTML)
 function renderPlanPreview(md) {
     var preview = document.getElementById('plan-editor-preview');
     if (!preview) return;
@@ -11203,7 +11204,7 @@ function renderPlanPreview(md) {
         preview.innerHTML = '<p class="text-gray-400 dark:text-gray-500 italic">Plan file is empty.</p>';
         return;
     }
-    preview.innerHTML = marked.parse(md);
+    preview.innerHTML = sanitize(marked.parse(md));
 }
 
 // Switch between the rendered "Preview" and raw "Edit" tabs
