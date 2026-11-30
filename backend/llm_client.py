@@ -244,6 +244,37 @@ def strip_thinking_tags(content: str) -> Tuple[str, Optional[str]]:
     return cleaned, thinking_content
 
 
+_VIDEO_OMITTED_NOTE = (
+    "[Video omitted: inline video input is not supported. "
+    "If it was saved as an attachment, use the `describe_video` tool on its path.]"
+)
+
+
+def _strip_video_parts(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Replace inline ``video_url`` parts with a text note.
+
+    No configured model accepts inline video, and providers reject the whole
+    request (HTTP 422) on an unknown content part. History rebuilds can still
+    carry ``video_url`` from older messages, so this is the single guard.
+    Returns ``messages`` itself when nothing needs changing.
+    """
+    def _has_video(msg: Dict[str, Any]) -> bool:
+        content = msg.get("content")
+        return isinstance(content, list) and any(
+            isinstance(p, dict) and p.get("type") == "video_url" for p in content)
+
+    if not any(_has_video(m) for m in messages):
+        return messages
+    return [
+        {**m, "content": [
+            {"type": "text", "text": _VIDEO_OMITTED_NOTE}
+            if isinstance(p, dict) and p.get("type") == "video_url" else p
+            for p in m["content"]]}
+        if _has_video(m) else m
+        for m in messages
+    ]
+
+
 def _convert_multimodal_to_claude(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Convert OpenAI-style multimodal content blocks to Anthropic format.
 
@@ -1127,7 +1158,7 @@ class LLMClient:
             exponential backoff (max 60s between retries). Configurable
             retry count via llm_max_retries setting (DB default: 5).
         """
-        provider_messages = _normalize_system_messages(messages)
+        provider_messages = _strip_video_parts(_normalize_system_messages(messages))
         if self.api_format == "claude_cli":
             return self._claude_cli_chat_completion(
                 provider_messages, tools, log_file, tool_choice)
