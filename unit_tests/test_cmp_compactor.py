@@ -137,3 +137,75 @@ def test_path_llm_token_estimate_reflects_compacted_view():
     assert 0 < actual < raw / 5      # the compaction gap is visible
     # a chatlog without segment support degrades to 0, never raises
     assert path_llm_token_estimate(FakeChatlog([]), path) == 0
+
+
+# ── memoized token estimates (/chat/state re-asks them on every poll) ───────
+
+class CountingChatlog(FakeChatlog):
+    """FakeChatlog backed by a real file so the cache can stat it."""
+
+    def __init__(self, entries, path):
+        super().__init__(entries)
+        self._path = str(path)
+        self.reads = 0
+        self.touch()
+
+    def touch(self):
+        with open(self._path, 'a') as f:
+            f.write('x\n')
+
+    def get_entries_between_ts(self, after_ts, up_to_ts):
+        self.reads += 1
+        return super().get_entries_between_ts(after_ts, up_to_ts)
+
+    def get_entries_after_ts(self, after_ts):
+        self.reads += 1
+        return super().get_entries_after_ts(after_ts)
+
+
+def _clear_estimate_cache():
+    from backend.agent_runtime.cmp import compactor
+    compactor._ESTIMATE_CACHE.clear()
+
+
+def test_closed_segment_estimate_is_not_recomputed(tmp_path):
+    from backend.agent_runtime.cmp.compactor import path_token_estimate
+    _clear_estimate_cache()
+    log = CountingChatlog(ENTRIES, tmp_path / 'closed.jsonl')
+    path = {'id': 'A1', 'segments': [[1000, 1200]]}
+
+    first = path_token_estimate(log, path)
+    log.touch()                      # chatlog grows elsewhere (append-only)
+    second = path_token_estimate(log, path)
+
+    assert first > 0 and second == first
+    assert log.reads == 1
+
+
+def test_open_segment_estimate_refreshes_when_chatlog_grows(tmp_path):
+    from backend.agent_runtime.cmp.compactor import path_token_estimate
+    _clear_estimate_cache()
+    log = CountingChatlog(ENTRIES, tmp_path / 'open.jsonl')
+    path = {'id': 'A1', 'segments': [[1000, None]]}
+
+    before = path_token_estimate(log, path)
+    assert path_token_estimate(log, path) == before
+    assert log.reads == 1            # unchanged file -> served from cache
+
+    log.entries.append({'type': 'user', 'ts': 1300, 'content': 'now add a contact form ' * 20})
+    log.touch()
+    assert path_token_estimate(log, path) > before
+    assert log.reads == 2
+
+
+def test_estimate_cache_drops_entry_when_chatlog_shrinks(tmp_path):
+    from backend.agent_runtime.cmp.compactor import path_token_estimate
+    _clear_estimate_cache()
+    log = CountingChatlog(ENTRIES, tmp_path / 'shrink.jsonl')
+    path = {'id': 'A1', 'segments': [[1000, 1200]]}
+    path_token_estimate(log, path)
+
+    open(log._path, 'w').close()     # ChatLog.clear() truncates the file
+    path_token_estimate(log, path)
+
+    assert log.reads == 2
