@@ -11,7 +11,7 @@
 import { log, installDiagnostic } from './debug.js';
 import { Turn } from './turn.js';
 import { SSEAdapter, PollingAdapter, ReplayAdapter } from './transport.js';
-import { DEFAULT_RENDERERS } from './renderers.js';
+import { DEFAULT_RENDERERS, sanitize } from './renderers.js';
 
 export { SSEAdapter, PollingAdapter, ReplayAdapter };
 
@@ -711,6 +711,7 @@ function _toggleSysBalloon(sysId) {
 // ── Assign to window for non-module page code ─────────────────────────────────
 
 window.ChatUI = ChatUI;
+window.sanitize = sanitize;
 window.SSEAdapter = SSEAdapter;
 window.PollingAdapter = PollingAdapter;
 window.ReplayAdapter = ReplayAdapter;
