@@ -2,6 +2,7 @@
 {% from 'partials/toggle.html' import toggle_widget %}
 
 {% block content %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/ask-user.css') }}?v=3">
 <style>
 footer { display: none; }
 /* Dark mode */
@@ -903,6 +904,7 @@ html.dark #chat-room { border-color: var(--color-gray-700, #364153); background:
 
 <script src="{{ url_for('static', filename='js/chat-ui.js') }}?v=84"></script>
 <script src="{{ url_for('static', filename='js/agent-state.js') }}?v=15"></script>
+<script src="{{ url_for('static', filename='js/ask-user.js') }}?v=5"></script>
 <script>
 let allSessions = [];
 let currentSessionId = null;

@@ -8,7 +8,7 @@ Provides:
                                 plus how any ?known= ids that stopped waiting ended
 - GET  /api/ask_user/pending_agents → which agents are waiting, for the sidebar ring
 
-The card itself is static/js/ask-user.js, loaded by the agent page. The /api/
+The card itself is static/js/ask-user.js, loaded by the agent and sessions pages. The /api/
 routes sit behind the app's session auth and CSRF checks.
 """
 
