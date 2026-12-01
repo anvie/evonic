@@ -172,6 +172,61 @@ let sawReplaced = false;
 const BASE_RECONNECT_MS = 3000;
 const MAX_RECONNECT_MS = 60000;
 
+// WhatsApp enforces a minimum WA Web client revision and rejects older ones with
+// a failure node that Baileys can only surface as statusCode 405 ("unknown").
+// These knobs stop that rejection from turning into an endless 60s retry loop.
+const VERSION_REJECT_THRESHOLD = 5;
+const VERSION_REJECT_BACKOFF_MS = 15 * 60 * 1000;
+const VERSION_CACHE_MS = 30 * 60 * 1000;
+let backoffFloorMs = 0;
+let consecutiveVersionRejects = 0;
+let lastCloseCode = null;
+// Resolved per connect: { version: [major, minor, build], source, isLatest, ts }
+let resolvedVersion = null;
+
+function invalidateWaVersion() {
+    resolvedVersion = null;
+}
+
+// `fetchLatestBaileysVersion` reads the revision pinned in the Baileys repo,
+// which drifts behind the revision WhatsApp Web actually serves. Prefer the live
+// client_revision from web.whatsapp.com/sw.js, then the pinned value, then the
+// version bundled with the installed Baileys release.
+async function resolveWaVersion(baileys) {
+    if (resolvedVersion && Date.now() - resolvedVersion.ts < VERSION_CACHE_MS) {
+        return resolvedVersion;
+    }
+    const sources = [
+        ['wa-web', baileys.fetchLatestWaWebVersion],
+        ['baileys-pinned', baileys.fetchLatestBaileysVersion],
+    ];
+    for (const [source, fetchVersion] of sources) {
+        if (typeof fetchVersion !== 'function') continue;
+        try {
+            const result = await fetchVersion();
+            const version = result?.version;
+            if (!Array.isArray(version) || version.length !== 3
+                || version.some((part) => !Number.isFinite(part))) {
+                console.error('[whatsapp-bridge] Version source %s returned an unusable version', source);
+                continue;
+            }
+            resolvedVersion = {
+                version,
+                source,
+                isLatest: result.isLatest !== false,
+                ts: Date.now(),
+            };
+            if (!resolvedVersion.isLatest) {
+                console.warn('[whatsapp-bridge] Version source %s reported isLatest=false', source);
+            }
+            return resolvedVersion;
+        } catch (e) {
+            console.error('[whatsapp-bridge] Version source %s failed: %s', source, e.message);
+        }
+    }
+    throw new Error('failed to resolve a WhatsApp Web client version');
+}
+
 // Group/sender context caches (in-memory; repopulate after restart)
 const groupMetaCache = new Map(); // groupJid -> { subject, ts }
 const GROUP_META_TTL_MS = 60 * 60 * 1000;
@@ -204,7 +259,10 @@ function pushStatus() {
 function scheduleRestart() {
     if (restartScheduled || isShuttingDown) return;
     restartScheduled = true;
-    const delay = Math.min(BASE_RECONNECT_MS * 2 ** reconnectAttempts, MAX_RECONNECT_MS);
+    const delay = Math.max(
+        backoffFloorMs,
+        Math.min(BASE_RECONNECT_MS * 2 ** reconnectAttempts, MAX_RECONNECT_MS),
+    );
     reconnectAttempts += 1;
     console.log('[whatsapp-bridge] Reconnecting in %dms (attempt %d)', delay, reconnectAttempts);
     reconnectTimer = setTimeout(() => {
@@ -262,7 +320,10 @@ async function startBaileys() {
         }
     };
     saveCredsNow = saveCreds;
-    const { version } = await fetchLatestBaileysVersion();
+    const resolved = await resolveWaVersion(baileys);
+    const { version } = resolved;
+    console.log('[whatsapp-bridge] Using WA Web client version %s (source=%s, isLatest=%s)',
+        version.join('.'), resolved.source, String(resolved.isLatest));
 
     sock = makeWASocket({
         version,
@@ -300,6 +361,8 @@ async function startBaileys() {
             currentQR = null;
             connectionStatus = 'connected';
             reconnectAttempts = 0;
+            backoffFloorMs = 0;
+            consecutiveVersionRejects = 0;
             sawReplaced = false;
             botId = sock.user?.id || '';
             // Baileys v7 sometimes omits lid from sock.user — fall back to creds.
@@ -321,6 +384,7 @@ async function startBaileys() {
             connectionStatus = 'disconnected';
             messageSendReady = false;
             const statusCode = lastDisconnect?.error?.output?.statusCode;
+            lastCloseCode = typeof statusCode === 'number' ? statusCode : null;
             const terminal = statusCode === DisconnectReason.loggedOut
                 || statusCode === DisconnectReason.badSession
                 || statusCode === DisconnectReason.connectionReplaced;
@@ -328,6 +392,29 @@ async function startBaileys() {
                 console.error('[whatsapp-bridge] outbound disconnect handling failed:', e.message);
             });
             if (isShuttingDown) { pushStatus(); return; }
+
+            // 405 is not a Baileys DisconnectReason: WhatsApp sends a failure node
+            // when it refuses the client revision we handshake with. Reconnecting
+            // with the same revision can never succeed, so re-resolve the version
+            // and stop retrying every 60s once the rejection looks structural.
+            if (statusCode === 405) {
+                consecutiveVersionRejects += 1;
+                invalidateWaVersion();
+                if (consecutiveVersionRejects >= VERSION_REJECT_THRESHOLD) {
+                    backoffFloorMs = VERSION_REJECT_BACKOFF_MS;
+                    console.error(
+                        '[whatsapp-bridge] WhatsApp rejected the client revision %d times in a row; '
+                        + 'backing off %sms per attempt. Check for a Baileys update or re-pair the device.',
+                        consecutiveVersionRejects, VERSION_REJECT_BACKOFF_MS);
+                } else {
+                    console.warn(
+                        '[whatsapp-bridge] WhatsApp rejected the client revision (405); '
+                        + 'rejection %d/%d before extended backoff',
+                        consecutiveVersionRejects, VERSION_REJECT_THRESHOLD);
+                }
+            } else if (typeof statusCode === 'number') {
+                consecutiveVersionRejects = 0;
+            }
 
             const reasonName = Object.keys(DisconnectReason)
                 .find((k) => DisconnectReason[k] === statusCode) || 'unknown';
@@ -583,7 +670,13 @@ function postCallback(payload) {
 // ---- REST API ----
 
 app.get('/status', (req, res) => {
-    res.json({ status: connectionStatus });
+    res.json({
+        status: connectionStatus,
+        wa_web_version: resolvedVersion ? resolvedVersion.version.join('.') : null,
+        wa_web_version_source: resolvedVersion ? resolvedVersion.source : null,
+        last_close_code: lastCloseCode,
+        consecutive_version_rejects: consecutiveVersionRejects,
+    });
 });
 
 app.get('/qr', async (req, res) => {
