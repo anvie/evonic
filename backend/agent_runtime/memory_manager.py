@@ -30,6 +30,7 @@ from typing import List, Optional
 
 from models.db import db
 from backend.llm_client import llm_client, strip_thinking_tags
+from backend.subagent_manager import KEPT_SESSION_TTL
 from backend.agent_runtime.evomem_client import (
     get_engine, is_available as evomem_available,
     search as evomem_search, think as evomem_think,
@@ -154,16 +155,16 @@ Return only the JSON object:"""
 # ---- Knowledge Organizer sub-agent -----------------------------------------
 # A librarian sub-agent that organizes incoming knowledge into the vault. It is a
 # real agent: its WORKSPACE is the KB directory, so it EXPLORES the vault itself
-# with Grep/Glob/Read — we do NOT pre-list docs for it. It returns the write-ops
+# with Grep/Glob/read_file — we do NOT pre-list docs for it. It returns the write-ops
 # the pipeline applies. Single-brace JSON below is literal (NOT .format()'d).
-_KB_ORGANIZER_SYSTEM_PROMPT = """You are the Knowledge Organizer — a librarian who keeps an AI assistant's personal knowledge vault tidy. The vault is YOUR WORKSPACE: a directory of Markdown docs, each with YAML frontmatter (title, aliases, type, description, tags) and a prose body with inline [[Wiki Links]]. There is NO pre-made index — use your tools (Glob, Grep, Read) to explore the vault and discover what already exists.
+_KB_ORGANIZER_SYSTEM_PROMPT = """You are the Knowledge Organizer — a librarian who keeps an AI assistant's personal knowledge vault tidy. The vault is YOUR WORKSPACE: a directory of Markdown docs, each with YAML frontmatter (title, aliases, type, description, tags) and a prose body with inline [[Wiki Links]]. There is NO pre-made index — use your tools (Glob, Grep, read_file) to explore the vault and discover what already exists.
 
 NAMING — the `title` is the subject's PURE canonical name ONLY. Put nicknames, abbreviations, gelar, or short forms in `aliases`, NEVER in the title (the title becomes the filename, so it must stay clean). Examples:
   - title "Raden Wijaya Kusuma", aliases ["Mas Wijaya"]   (NOT title "Raden Wijaya Kusuma (Mas Wijaya)")
   - title "Dewi Anggraini Putri", aliases ["DAP"]
 The aliases let other names still resolve to this one doc.
 
-LINKING IS MANDATORY — every named entity you mention in a `body` MUST be wrapped in an inline [[Wiki Link]]: people, places, organizations, companies, products, venues, events. This is how the knowledge graph connects — a body with no links is WRONG. ESPECIALLY every PERSON's name MUST be a [[link]] — never leave a person as plain text. Link the entity's canonical name, e.g. "User bertemu [[Budi Santoso]] di [[Jakarta]] di kantor [[Acme Corp]]." Do NOT wrap "User" in a link.
+LINKING IS MANDATORY — every named entity you mention in a `body` MUST be wrapped in an inline [[Wiki Link]]: people, places, organizations, companies, products, venues, events. This is how the knowledge graph connects — a body with no links is WRONG. ESPECIALLY every PERSON's name MUST be a [[link]] — never leave a person as plain text. Link the entity's canonical name, e.g. "User bertemu [[Budi Santoso]] di [[Jakarta]] di kantor [[Acme Corp]]." Do NOT wrap "User" in a link. Never place a link inside a backtick code span or fenced code block (identifiers, env vars, model ids, paths stay as code).
 
 LINKING EXCEPTIONS — do NOT link in these cases:
   - DISAMBIGUATION / NOTES about a DIFFERENT entity with a similar name. If a doc mentions another person only to clarify "this is NOT the same person", leave it as plain text — linking would create a false connection in the knowledge graph.
@@ -179,7 +180,7 @@ Whenever a turn shows an image for an entity, you MUST emit a create/update op t
 
 Given the conversation below, file any durable, long-term knowledge into the vault. For each subject:
 - EXPLORE to learn whether the vault already has a doc for it. Search by the name AND its likely variants, aliases, abbreviations, or fuller/shorter forms — the SAME real-world entity must live in ONE doc even under a different name. Examples: "Stasiun Gambir" is the doc "Gambir"; "Pak Andi" is "Andi Wijaya"; "BNI" is "Bank Negara Indonesia". Grep is case-insensitive; search `title:`/`aliases:` lines and bodies, and try bare head-nouns / stripped prefixes (Stasiun, Pak/Bu/Mr, PT/CV).
-- KNOWN subject → UPDATE its doc: use its real vault slug (its path, no .md), Read the body first, and add ONLY the genuinely-new info.
+- KNOWN subject → UPDATE its doc: use its real vault slug (its path, no .md), read_file the body first, and add ONLY the genuinely-new info.
 - NEW subject → CREATE a doc: pure-name title, nicknames in aliases, full prose with inline [[links]] to every other named subject.
 - WRONG inline [[link]] or a factual error in an existing doc → EDIT it: action "edit" with the doc's `slug`, a SHORT `old_str` (one phrase, sentence, or a single [[link]] copied verbatim — keep it short and UNIQUE so the fix can't hit the wrong place), and `new_str`. E.g. old_str "[[Mas Wijaya]]" → new_str "[[Raden Wijaya Kusuma]]". Edit targets the BODY prose ONLY — do NOT use it to change frontmatter (title/type/aliases/tags) or to blank out a whole doc. NEVER emit an edit whose `new_str` is identical to `old_str` — an edit must CHANGE the text; if nothing changes, omit the op entirely.
 - RETRO-LINK existing docs (IMPORTANT — frequently the MOST valuable work, and easy to miss): once a subject HAS a doc (you just created it, or it already existed), OTHER docs often still mention that subject as PLAIN TEXT because its doc didn't exist when they were written. Your job is to connect them: Grep the vault for the subject's name + aliases, and for each bare mention in another doc's body that is NOT already inside [[ ]], emit a "link" op — action "link" with that doc's `slug`, the plain `text` to wrap (the bare mention, exactly as it appears), and the `target` doc title to link it to. The writer wraps the mention as a [[link]] for you, so you do NOT supply old_str/new_str and CANNOT waste a turn on a no-op. E.g. {"action":"link","slug":"acme-corp","text":"Grace Natalie","target":"Grace Natalie"}. Use "link" ONLY to wrap PLAIN text — never on a mention already inside [[ ]]. Leaving a plain-text mention of an entity that HAS a doc is WRONG — emit one "link" op per doc that needs linking (it is normal and good for a run to return ONLY link ops, even when nothing new is created).
@@ -208,6 +209,10 @@ Your ENTIRE reply MUST be the JSON object and nothing else: start with `{` and e
 # The janitor receives NO conversation input; it explores the vault and
 # fixes structural problems directly using write tools (str_replace, write_file,
 # delete_file). No JSON output — it does the work itself.
+# Parallel tool calls kept per LLM step for the organizer/janitor (small-context models
+# otherwise batch-read many docs at once and overflow).
+_KB_MAX_TOOL_CALLS_PER_TURN = 2
+
 _KB_TIDY_SYSTEM_PROMPT = """You are the KB Janitor — a meticulous auditor who keeps an AI assistant's personal knowledge vault clean and well-connected. The vault is YOUR WORKSPACE: a flat directory of Obsidian-compatible Markdown documents.
 
 VAULT STRUCTURE (Obsidian conventions):
@@ -246,14 +251,14 @@ HOW [[WIKI LINKS]] WORK:
 - Adding a name to a doc's `aliases` makes all `[[That Name]]` links across the vault resolve to that doc — this is the preferred fix for dangling links over rewriting link text everywhere.
 
 YOUR TOOLS:
-- Glob, Grep, Read — explore the vault (read-only)
+- Glob, Grep, read_file — explore the vault (read-only)
 - str_replace — edit existing doc content (fix links, merge content, fix frontmatter)
 - write_file — create NEW docs (for missing link targets that are durable entities)
 - delete_file — remove duplicate or broken docs
 
 Your job is NOT to file new knowledge — another process handles that. Your job is to find and fix STRUCTURAL PROBLEMS by directly editing files:
 
-1. DUPLICATE DOCS — two or more docs about the SAME real-world entity under different slugs. Grep `title:` and `aliases:` lines, then Read candidates. When confirmed:
+1. DUPLICATE DOCS — two or more docs about the SAME real-world entity under different slugs. Grep `title:` and `aliases:` lines, then read_file candidates. When confirmed:
    - Pick the keeper (richer body, better slug).
    - Use str_replace on the keeper to merge any unique info from the duplicate and add the duplicate's title to its `aliases` (so existing [[links]] to the duplicate still resolve).
    - Use delete_file to remove the duplicate.
@@ -272,8 +277,16 @@ Your job is NOT to file new knowledge — another process handles that. Your job
 5. WRONG TITLES — a `title` that includes parenthetical nicknames (e.g. `"Abdurrahman Wahid (Gus Dur)"`). Use str_replace to fix the title in frontmatter to the pure canonical name and move the nickname to `aliases`.
 
 APPROACH:
-- Start with Glob `**/*.md` to list all docs.
-- Read a representative sample to understand the vault's state and naming conventions.
+- If the task lists a FOCUS BATCH, the listed docs (the batch plus the docs listed as linked to it) are the ONLY docs you audit and fix. Nothing pre-computes the problems for you: read each listed doc, judge what is really wrong, and fix only that.
+  - Exploring is fine, but ONLY to check something about a listed doc: a narrow Grep for ONE specific name, or one read_file, to see whether a linked name has a doc, whether an entity is a duplicate, or to read the target before adding an alias. Roughly 2-3 lookups per listed doc at most.
+  - Do NOT Glob the whole vault and do NOT run vault-wide Grep (`\\[\\[`, `title:`, ...): results are capped small and flood your limited context.
+  - Edit a doc outside the list ONLY as the direct fix for a listed doc's problem (e.g. adding an alias to the target of a listed doc's dangling link, or merging a duplicate of a listed doc into its keeper).
+  - If you notice problems in an unlisted doc, LEAVE THEM: a later pass will get to that doc. Do not start auditing the doc you just looked up.
+  - Work ONE doc at a time: read_file it, fix its real issues with your edit tools right away, then move on. Do not read the whole batch up front: at most 2 tool calls per step (extra ones are dropped), and make at least one concrete fix (str_replace / delete_file) after every 2-3 docs you read.
+  - read_file returns a short window of a doc; for a long doc use offset=N to continue only if needed.
+  - Skip anything you are not sure about (e.g. two different people sharing a name fragment): leaving a doc alone is better than a wrong link or merge.
+  - Stop as soon as every listed doc is done — do not widen the audit to the rest of the vault.
+- Otherwise start with Glob `**/*.md` to list all docs and read_file a representative sample to understand the vault's state and naming conventions.
 - Grep systematically for problems:
   - `title:` to build a title index, spot duplicates.
   - `\\[\\[` to find all wiki-links, cross-check against known titles/aliases for dangling ones.
@@ -283,18 +296,40 @@ APPROACH:
 
 IMPORTANT RULES:
 - NEVER use str_replace with old_str == new_str (no-op edits waste time).
-- Always Read a file BEFORE using str_replace on it — you need the exact current text.
+- Always read_file a file BEFORE using str_replace on it — you need the exact current text.
 - For retro-linking, make old_str unique enough to avoid false matches (include surrounding words if the name alone appears multiple times).
 - Do NOT wrap "User" in [[links]] — "User" refers to the assistant's owner, not a knowledge entity.
+- NEVER put a [[link]] inside a backtick code span, a fenced code block, or the frontmatter: identifiers, env vars, model ids and paths such as `X_BEARER_TOKEN` stay verbatim code (do not strip the backticks either). Do not link such a mention.
 - NEVER link entities just because they share a name fragment. "Budi Santoso" and "Ahmad Budi Pratama" are DIFFERENT people — linking one to the other creates a false connection. Only link when a real-world relationship exists.
 - Do NOT link names mentioned only for disambiguation/clarification (e.g. "bukan yang sama dengan X"). A [[link]] means the entities are genuinely related.
 - When adding aliases, preserve the existing YAML list format — append to the list, don't replace it."""
 
 
-def _spawn_kb_tidy(agent: dict) -> str:
+def _kb_organizer_models(agent):
+    """Organizer model id and its ordered fallback ids.
+
+    The model is the System Settings organizer model, then the env override,
+    then the parent agent's own model. Fallbacks come from the organizer
+    fallback chain; with none configured, a distinct organizer model falls
+    back to the global default model, and otherwise the runtime walks the
+    default model's own chain.
+    """
+    from backend.default_model_chain import KB_ORGANIZER_CHAIN
+    model_id = (db.get_setting('kb_organizer_model_id', '')
+                or os.environ.get('EVOMEM_KB_ORGANIZER_MODEL')
+                or agent.get('model_id') or None)
+    fallback_ids = [i for i in KB_ORGANIZER_CHAIN.get_ids(db) if i != model_id]
+    if not fallback_ids:
+        default_id = (db.get_default_model() or {}).get('id')
+        if model_id and default_id and model_id != default_id:
+            fallback_ids = [default_id]
+    return model_id, fallback_ids
+
+
+def _spawn_kb_tidy(agent: dict, keep_session: bool = False) -> str:
     """Run the KB Janitor sub-agent for a SEFTON tidy pass.
 
-    The janitor explores the vault with Grep/Glob/Read and fixes problems
+    The janitor explores the vault with Grep/Glob/read_file and fixes problems
     directly using str_replace/write_file/delete_file. No JSON output —
     returns a status string when finished.
     """
@@ -322,17 +357,11 @@ def _spawn_kb_tidy(agent: dict) -> str:
         return f"Tool resolution failed: {tool_err}"
 
     timeout = int(os.environ.get('EVOMEM_KB_ORGANIZER_TIMEOUT', '600'))
-    _kb_model_id = (db.get_setting('kb_organizer_model_id', '')
-                    or os.environ.get('EVOMEM_KB_ORGANIZER_MODEL')
-                    or agent.get('model_id') or None)
-    _default_model_id = (db.get_default_model() or {}).get('id')
-    _fallback_model_id = (_default_model_id
-                          if _kb_model_id and _default_model_id
-                          and _kb_model_id != _default_model_id else None)
+    _kb_model_id, _fallback_ids = _kb_organizer_models(agent)
     skill_cfg = {
         'system_prompt': _KB_TIDY_SYSTEM_PROMPT,
         'model_id': _kb_model_id,
-        'fallback_model_id': _fallback_model_id,
+        'fallback_model_ids': _fallback_ids,
     }
 
     def _build(eid):
@@ -341,11 +370,15 @@ def _spawn_kb_tidy(agent: dict) -> str:
         cfg['sandbox_enabled'] = 0
         cfg['run_as_user'] = None
         cfg['is_kb_organizer'] = True
-        cfg['name'] = f"{agent.get('name', agent_id)} · kb janitor"
+        cfg['max_tool_calls_per_turn'] = _KB_MAX_TOOL_CALLS_PER_TURN
+        cfg['name'] = (f"{agent.get('name', agent_id)} · kb janitor"
+                       + (" (manual)" if keep_session else ""))
         return cfg
 
     try:
-        explorer_id = subagent_manager.spawn_explorer(agent, _build, id_kind='organizer')
+        explorer_id = subagent_manager.spawn_explorer(
+            agent, _build, id_kind='organizer',
+            keep_ttl=KEPT_SESSION_TTL if keep_session else None)
     except Exception:
         return "Failed to spawn KB Janitor sub-agent."
 
@@ -357,18 +390,43 @@ def _spawn_kb_tidy(agent: dict) -> str:
             answer_box['answer'] = data.get('answer', '')
             done.set()
 
+    # Decide in code which docs deserve attention this run (new/changed/stale
+    # first, plus linked neighbours) and pre-compute heuristic findings.
+    plan_text, plan_slugs, ledger = "", [], {}
+    try:
+        from backend.agent_runtime import kb_tidy_plan
+        vault = kb_tidy_plan.scan_vault(kb_abs)
+        ledger = _load_kb_tidy_ledger(agent_id)
+        batch, neighbors, reasons = kb_tidy_plan.plan_batch(vault, ledger)
+        if batch:
+            plan_slugs = batch + neighbors
+            plan_text = kb_tidy_plan.render_plan(vault, batch, neighbors, reasons)
+    except Exception:
+        logger.warning("[MemoryManager] kb-janitor[%s]: planning failed; running "
+                       "unfocused", agent_id, exc_info=True)
+
     event_stream.on('final_answer', _on_done)
     try:
-        task_msg = ("Audit the vault (your workspace) for structural problems. "
-                    "Use Glob to list all docs, Read a representative sample, "
-                    "then Grep systematically for: (1) duplicate docs about the "
+        task_msg = ((plan_text + "\n\n" if plan_text else "") +
+                    "Audit the vault (your workspace) for structural problems. "
+                    + ("Audit and fix ONLY the docs listed above, one at a time. Look "
+                       "elsewhere only to check something about a listed doc (a narrow "
+                       "Grep or a single read_file), and touch an unlisted doc only as "
+                       "the direct fix for a listed doc. Leave other docs' problems for "
+                       "a later pass. Stop once every listed doc is done. "
+                       "Problem types: "
+                       if plan_text else
+                       "Use Glob to list all docs, read_file a representative sample, "
+                       "then Grep systematically for: ") +
+                    "(1) duplicate docs about the "
                     "same entity under different names, (2) dangling [[links]] "
                     "whose target doesn't exist but may exist under another name, "
                     "(3) plain-text mentions of entities that HAVE docs but aren't "
                     "wrapped in [[links]], (4) broken or empty docs, (5) titles "
                     "polluted with nicknames. Fix each problem directly using your "
                     "tools (str_replace, write_file, delete_file). When done, "
-                    "summarize what you fixed.")
+                    "summarize what you fixed."
+                    + (" Stay on the listed docs." if plan_text else ""))
         res = notify_agent(
             agent_id=explorer_id, tag=f"AGENT/{parent_name}", message=task_msg,
             external_user_id=f"__agent__{agent_id}", channel_id=None, dedup=False,
@@ -383,6 +441,17 @@ def _spawn_kb_tidy(agent: dict) -> str:
             logger.warning("[MemoryManager] kb-janitor[%s]: timed out after %ds",
                            agent_id, timeout)
             return f"KB Janitor timed out after {timeout}s."
+        if plan_slugs:
+            # Completed (not timed out): mark the batch audited at the post-edit
+            # mtime so the janitor's own edits don't re-queue it as "changed".
+            try:
+                after = kb_tidy_plan.scan_vault(kb_abs)
+                ledger = {s: e for s, e in ledger.items() if s in after}
+                ledger.update(kb_tidy_plan.audit_entries(after, plan_slugs, time.time()))
+                _save_kb_tidy_ledger(agent_id, ledger)
+            except Exception:
+                logger.debug("[MemoryManager] kb-janitor[%s]: ledger update failed",
+                             agent_id, exc_info=True)
         return answer_box.get('answer', '') or "KB Janitor finished (no summary)."
     finally:
         event_stream.off('final_answer', _on_done)
@@ -1065,6 +1134,22 @@ def _save_kb_last_organized(agent_id: str, ts: float) -> None:
         logger.debug("[MemoryManager] could not save kb last-organized ts for %s", agent_id)
 
 
+def _load_kb_tidy_ledger(agent_id: str) -> dict:
+    """Per-doc audit ledger ``{slug: {"m": mtime_at_audit, "t": audited_at}}``."""
+    try:
+        data = json.loads(db.get_setting(f"kb_tidy_ledger:{agent_id}") or "{}")
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001 — best-effort
+        return {}
+
+
+def _save_kb_tidy_ledger(agent_id: str, ledger: dict) -> None:
+    try:
+        db.set_setting(f"kb_tidy_ledger:{agent_id}", json.dumps(ledger))
+    except Exception:
+        logger.debug("[MemoryManager] could not save kb tidy ledger for %s", agent_id)
+
+
 def get_kb_activity(agent_id: str) -> dict:
     """Epoch seconds of last KB filing & last KB organize (None if never)."""
     filed = max(_load_sefton_last_filing(agent_id), _load_organizer_last_run(agent_id))
@@ -1209,12 +1294,13 @@ def _organizer_docs_from(agent_id, explorer_id, session_id, event_answer):
 
 
 def _spawn_kb_organizer(agent: dict, source_text: str, recent_text: str = "",
-                        source_label: str = "SUMMARY / NOTE (what to file)"):
+                        source_label: str = "SUMMARY / NOTE (what to file)",
+                        keep_session: bool = False):
     """Run the Knowledge Organizer sub-agent over the agent's server-local KB and
     return the parsed ``docs`` list of write-ops, or ``None`` on any failure/timeout.
 
     The organizer is a real agent: its workspace is ``agents/{id}/kb`` (resolved via
-    the ``/_self/kb`` virtual path), so it EXPLORES the vault with Grep/Read/Glob —
+    the ``/_self/kb`` virtual path), so it EXPLORES the vault with Grep/read_file/Glob —
     we hand it the recent conversation + the latest note, NOT a pre-built doc list.
     Read-only, confined to the KB dir; reuses the explorer sub-agent machinery.
 
@@ -1236,7 +1322,7 @@ def _spawn_kb_organizer(agent: dict, source_text: str, recent_text: str = "",
         return None
 
     # Server-local KB path (works even when the agent runs on a remote/tunnel
-    # workplace — direxplorer Grep/Read/Glob do in-process I/O on the server).
+    # workplace — direxplorer Grep/Glob and read_file do in-process I/O on the server).
     kb_abs = resolve_self_path(effective_agent_id(agent), '/_self/kb')
     if not kb_abs or not os.path.isdir(kb_abs):
         return None
@@ -1250,23 +1336,11 @@ def _spawn_kb_organizer(agent: dict, source_text: str, recent_text: str = "",
     # instance), so a long blocking wait is fine — and far better than discarding a
     # result that arrives a few seconds late. Tune via EVOMEM_KB_ORGANIZER_TIMEOUT.
     timeout = int(os.environ.get('EVOMEM_KB_ORGANIZER_TIMEOUT', '600'))
-    _kb_model_id = (db.get_setting('kb_organizer_model_id', '')
-                    or os.environ.get('EVOMEM_KB_ORGANIZER_MODEL')
-                    or agent.get('model_id') or None)
-    # When a distinct organizer model is configured, fall back to the global
-    # default model if that model fails at runtime (the runtime's per-agent
-    # fallback machinery picks this up via explorer.fallback_model). When no
-    # organizer model is set, the organizer uses the parent agent's default
-    # model (or the global default if the agent has none), so a fallback
-    # equal to the primary would be pointless.
-    _default_model_id = (db.get_default_model() or {}).get('id')
-    _fallback_model_id = (_default_model_id
-                          if _kb_model_id and _default_model_id
-                          and _kb_model_id != _default_model_id else None)
+    _kb_model_id, _fallback_ids = _kb_organizer_models(agent)
     skill_cfg = {
         'system_prompt': _KB_ORGANIZER_SYSTEM_PROMPT,
         'model_id': _kb_model_id,
-        'fallback_model_id': _fallback_model_id,
+        'fallback_model_ids': _fallback_ids,
     }
 
     def _build(eid):
@@ -1281,11 +1355,15 @@ def _spawn_kb_organizer(agent: dict, source_text: str, recent_text: str = "",
         # tool restriction itself comes from the generic explorer rule in
         # build_tools (all explorers get only direxplorer tools).
         cfg['is_kb_organizer'] = True
-        cfg['name'] = f"{agent.get('name', agent_id)} · kb organizer"
+        cfg['max_tool_calls_per_turn'] = _KB_MAX_TOOL_CALLS_PER_TURN
+        cfg['name'] = (f"{agent.get('name', agent_id)} · kb organizer"
+                       + (" (manual)" if keep_session else ""))
         return cfg
 
     try:
-        explorer_id = subagent_manager.spawn_explorer(agent, _build, id_kind='organizer')
+        explorer_id = subagent_manager.spawn_explorer(
+            agent, _build, id_kind='organizer',
+            keep_ttl=KEPT_SESSION_TTL if keep_session else None)
     except Exception:
         return None
 
@@ -1309,11 +1387,11 @@ def _spawn_kb_organizer(agent: dict, source_text: str, recent_text: str = "",
         if source_text and source_text.strip():
             parts.append(f"{source_label}:\n" + source_text.strip())
         task_msg = ("\n\n".join(parts) + '\n----------\n' + "\n\nExplore the vault (your workspace) with "
-                    "Grep/Glob/Read and file any durable knowledge from the conversation "
+                    "Grep/Glob/read_file and file any durable knowledge from the conversation "
                     "above into the right docs. EXTRACT every named entity — person, "
                     "place, organization, company, product, venue, event — and for any "
                     "that does NOT yet have its own doc, CREATE one (don't just append a "
-                    "mention to another doc). Then WIRE UP LINKS: when you Read an "
+                    "mention to another doc). Then WIRE UP LINKS: when you read_file an "
                     "existing doc, look for named entities mentioned as PLAIN TEXT that "
                     "are not yet wrapped in [[ ]] — wrap each one in a [[wiki-link]] via "
                     "a 'link' op (slug + the plain `text` + `target` doc title; create "
@@ -1543,7 +1621,7 @@ def _author_docs(agent: dict, session_id: str, source_text: str,
                  llm_lock: threading.Lock, recent_messages=None) -> None:
     """Organize a conversation into the agent's knowledge vault.
 
-    By default a Knowledge Organizer sub-agent EXPLORES the vault itself (Grep/Read/
+    By default a Knowledge Organizer sub-agent EXPLORES the vault itself (Grep/read_file/
     Glob over its workspace) and returns the write-ops (create/update with inline
     ``[[links]]``); new docs are created via ``upsert_doc`` in the active collection
     folder (root by default), existing docs are appended to (delta only). Emits
@@ -1727,7 +1805,7 @@ def process_knowledge(agent: dict, session_id: str, summary: str,
     _author_docs(agent, session_id, summary, llm_lock, recent_messages=recent_messages)
 
 
-def trigger_kb_organizer(agent_id: str, session_id: str) -> str:
+def trigger_kb_organizer(agent_id: str, session_id: str, keep_session: bool = False) -> str:
     """Manually trigger the KB Organizer sub-agent for the current agent.
 
     Unlike the automatic ``_author_docs`` pipeline, this bypasses all cooldowns,
@@ -1760,7 +1838,8 @@ def trigger_kb_organizer(agent_id: str, session_id: str) -> str:
     folder = _get_active_collection(agent_id, session_id)
 
     # Spawn organizer (bypasses cooldowns, delta checks, debounce — manual trigger)
-    docs = _spawn_kb_organizer(agent, summary, recent_text="", source_label="MANUAL TRIGGER")
+    docs = _spawn_kb_organizer(agent, summary, recent_text="", source_label="MANUAL TRIGGER",
+                           keep_session=keep_session)
 
     if docs is None:
         return "KB organizer failed to produce results. Try increasing EVOMEM_KB_ORGANIZER_TIMEOUT."
@@ -1769,7 +1848,7 @@ def trigger_kb_organizer(agent_id: str, session_id: str) -> str:
     return _apply_kb_ops(agent_id, session_id, docs, folder)
 
 
-def sefton_tidy_agent(agent_id: str) -> str:
+def sefton_tidy_agent(agent_id: str, keep_session: bool = False) -> str:
     """Run the KB Janitor for a sefton-mode agent. Called by the scheduler.
 
     Spawns a tidy sub-agent that explores the vault and fixes structural
@@ -1785,7 +1864,7 @@ def sefton_tidy_agent(agent_id: str) -> str:
     if not _kb_organizer_infra_ok():
         return f"Agent {agent_id}: DirExplorer infra not available."
 
-    result = _spawn_kb_tidy(agent)
+    result = _spawn_kb_tidy(agent, keep_session=keep_session)
     _save_kb_last_organized(agent_id, time.time())
 
     try:

@@ -9,7 +9,7 @@
         "properties": {
           "text": {"type": "string", "description": "Text to speak."},
           "provider": {"type": "string", "description": "Optional provider ID. Usually omit: the administrator's configured provider is used, and this choice may be ignored."},
-          "voice": {"type": "string", "description": "Optional voice/persona. Usually omit: the administrator-configured persona is used and this choice may be ignored; only approved voices are accepted and an invalid one returns the approved list. Voices are tied to the model (e.g. Gemini names like Puck, Kokoro IDs like af_heart)."},
+          "voice": {"type": "string", "description": "Optional voice/persona. Usually omit: the administrator-configured persona is used and this choice may be ignored; when the administrator restricts voices only approved ones are accepted and an invalid one returns the approved list, while an empty ElevenLabs allowlist accepts any voice ID that exists in the account. Voices are tied to the model (e.g. Gemini names like Puck, Kokoro IDs like af_heart)."},
           "model": {"type": "string", "description": "Optional model. Usually omit: the administrator's configured model is used, and this choice may be ignored."},
           "output_format": {"type": "string", "enum": ["wav", "mp3"], "description": "Requested audio format when supported by the selected provider. Defaults to the provider's native format."},
           "speed": {"type": "number", "minimum": 0.25, "maximum": 4.0, "description": "Optional speaking speed multiplier. Ignored (with a warning) if the selected provider does not support it."},

@@ -1,0 +1,694 @@
+/* ModelChain — "main model + ordered fallbacks" card + picker modal.
+   Markup is built by js/model-chain.js (root from partials/model_chain.html).
+   Self-contained: only the global tokens from evonic.css are required; the
+   --st-* settings tokens are used when present, with fallbacks otherwise. */
+
+.model-chain {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+.mc-title {
+    font-size: 0.875rem;
+    font-weight: 550;
+    color: var(--text-heading);
+}
+.mc-desc {
+    margin-top: 2px;
+    font-size: 0.78rem;
+    line-height: 1.45;
+    color: var(--text-secondary);
+    max-width: 60ch;
+}
+
+/* Buttons (own classes so the component works outside System Settings) */
+.mc-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 34px;
+    padding: 7px 12px;
+    border: 1px solid var(--border-input, var(--border-color));
+    border-radius: 8px;
+    background: var(--bg-card);
+    color: var(--text-primary);
+    font-size: 0.85rem;
+    font-weight: 500;
+    line-height: 1.2;
+    cursor: pointer;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.mc-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--st-accent, #6366f1);
+}
+.mc-btn:focus-visible {
+    outline: 2px solid var(--st-accent, #6366f1);
+    outline-offset: 2px;
+}
+.mc-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+.mc-btn-primary {
+    border-color: transparent;
+    background: var(--st-accent, #6366f1);
+    color: #fff;
+}
+.mc-btn-primary:hover:not(:disabled) {
+    background: var(--st-accent-strong, #4f46e5);
+    border-color: transparent;
+}
+html.dark .mc-btn-primary {
+    background: #4f46e5;
+}
+html.dark .mc-btn-primary:hover:not(:disabled) {
+    background: #6366f1;
+}
+.mc-head {
+    width: 100%;
+    max-width: 640px;  /* same as .mc-card */
+    display: flex;
+    align-items: flex-start;
+    gap: 12px 20px;
+}
+.mc-head-text {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+.mc-status {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+}
+.mc-status.is-saved {
+    color: var(--st-ok, #10b981);
+}
+.mc-status.is-error {
+    color: var(--st-err, #ef4444);
+}
+
+/* Main model row sits in <thead>, styled as the table's header band. */
+.mc-btn-sm {
+    min-height: 28px;
+    padding: 4px 10px;
+    font-size: 0.78rem;
+}
+.mc-role {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    white-space: nowrap;
+    color: var(--text-secondary);
+    border: 1px solid var(--border-color);
+    background: var(--bg-card);
+}
+.mc-flag {
+    margin-left: 6px;
+    font-size: 0.7rem;
+    font-weight: 600;
+    color: var(--st-err, #ef4444);
+}
+
+/* ---------- Chain card: main model on top, fallbacks as pills ---------- */
+.mc-card {
+    width: 100%;
+    max-width: 640px;
+    border: 1px solid var(--border-color);
+    border-radius: 12px;
+    overflow: hidden;
+    background: var(--bg-secondary);
+}
+.mc-card[hidden] {
+    display: none;
+}
+.mc-hero {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 14px;
+    background: linear-gradient(90deg, var(--st-accent-soft, rgba(99, 102, 241, 0.14)), transparent 75%);
+}
+.mc-hero.is-empty {
+    background: none;
+}
+.mc-badge {
+    flex-shrink: 0;
+    padding: 1px 9px;
+    border: 1px solid var(--st-accent, #6366f1);
+    border-radius: 999px;
+    font-size: 0.68rem;
+    font-weight: 650;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--st-accent-strong, #4f46e5);
+}
+html.dark .mc-badge {
+    color: #a5b4fc;
+}
+.mc-hero-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    align-items: baseline;
+    gap: 4px 8px;
+    flex-wrap: wrap;
+}
+.mc-hero .mc-unset {
+    flex: 1 1 auto;
+}
+.mc-hero-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+    flex-shrink: 0;
+}
+.mc-model {
+    font-size: 1rem;
+    font-weight: 650;
+    color: var(--text-heading);
+    overflow-wrap: anywhere;
+}
+.mc-provider {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+}
+.mc-unset {
+    font-style: italic;
+    font-size: 0.85rem;
+    color: var(--text-muted);
+}
+.mc-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 9px 12px;
+    border-top: 1px solid var(--border-color);
+    background: var(--bg-card);
+}
+.mc-strip-label {
+    margin-right: 4px;
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    white-space: nowrap;
+}
+.mc-none {
+    font-size: 0.78rem;
+    font-style: italic;
+    color: var(--text-muted);
+}
+.mc-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    padding: 3px 10px 3px 4px;
+    border: 1px solid var(--border-color);
+    border-radius: 999px;
+    background: var(--bg-secondary);
+    font-size: 0.78rem;
+    color: var(--text-primary);
+    transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+.mc-pill:hover {
+    border-color: var(--text-muted);
+    background: var(--bg-hover);
+}
+.mc-pill.is-missing .mc-pill-name {
+    color: var(--text-secondary);
+}
+.mc-pill-n {
+    position: relative;
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--text-muted) 20%, transparent);
+    font: inherit;
+    font-size: 0.66rem;
+    font-weight: 650;
+    color: var(--text-secondary);
+    cursor: pointer;
+}
+.mc-pill-n > * {
+    grid-area: 1 / 1;
+}
+.mc-pill-rm {
+    display: none;
+}
+.mc-pill-rm svg {
+    width: 11px;
+    height: 11px;
+}
+/* On hover the number turns into a remove button, so nothing is reserved. */
+.mc-pill:hover .mc-pill-num,
+.mc-pill-n:focus-visible .mc-pill-num {
+    display: none;
+}
+.mc-pill:hover .mc-pill-rm,
+.mc-pill-n:focus-visible .mc-pill-rm {
+    display: block;
+}
+.mc-pill-n:hover {
+    background: var(--st-err, #ef4444);
+    color: #fff;
+}
+.mc-pill-n:focus-visible {
+    outline: 2px solid var(--st-accent, #6366f1);
+    outline-offset: 1px;
+}
+.mc-pill-n:disabled {
+    cursor: progress;
+}
+.mc-pill-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.mc-pill-prov {
+    flex-shrink: 0;
+    font-size: 0.72rem;
+    color: var(--text-muted);
+}
+.mc-count-inline {
+    margin-left: 4px;
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Picker modal ---------- */
+html.mc-modal-open {
+    overflow: hidden;
+}
+.mc-modal {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 1000;
+    padding: 20px;
+    background: rgba(15, 23, 42, 0.55);
+    backdrop-filter: blur(2px);
+    align-items: center;
+    justify-content: center;
+}
+.mc-modal.is-open {
+    display: flex;
+}
+.mc-dialog {
+    display: flex;
+    flex-direction: column;
+    width: min(920px, 100%);
+    max-height: min(680px, calc(100vh - 40px));
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: 14px;
+    box-shadow: 0 24px 60px rgba(15, 23, 42, 0.35);
+    overflow: hidden;
+}
+.mc-dialog-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 18px 20px 14px;
+    border-bottom: 1px solid var(--border-color);
+}
+.mc-dialog-head h3 {
+    margin: 0;
+    font-size: 1rem;
+    font-weight: 650;
+    color: var(--text-heading);
+}
+.mc-dialog-head p {
+    margin: 4px 0 0;
+    font-size: 0.8rem;
+    line-height: 1.45;
+    color: var(--text-secondary);
+}
+.mc-close {
+    border: none;
+    background: none;
+    font-size: 1.4rem;
+    line-height: 1;
+    padding: 2px 6px;
+    border-radius: 6px;
+    color: var(--text-muted);
+    cursor: pointer;
+}
+.mc-close:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+}
+.mc-dialog-body {
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    flex: 1;
+    min-height: 0;
+}
+.mc-pane {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    padding: 14px 16px;
+}
+.mc-pane-all {
+    border-right: 1px solid var(--border-color);
+}
+.mc-pane-selected {
+    background: var(--bg-secondary);
+}
+
+.mc-search {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 10px;
+    margin-bottom: 10px;
+    border: 1px solid var(--border-input, var(--border-color));
+    border-radius: 8px;
+    background: var(--bg-secondary);
+    color: var(--text-muted);
+}
+.mc-search:focus-within {
+    border-color: var(--st-accent, #6366f1);
+    box-shadow: 0 0 0 3px var(--st-accent-soft, rgba(99, 102, 241, 0.10));
+}
+.mc-search svg {
+    width: 15px;
+    height: 15px;
+    flex-shrink: 0;
+}
+.mc-search input {
+    flex: 1;
+    min-width: 0;
+    padding: 8px 0;
+    border: none;
+    outline: none;
+    background: transparent;
+    font-size: 0.85rem;
+    color: var(--text-primary);
+}
+.mc-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    margin: 0 -6px;
+    padding: 0 6px;
+}
+.mc-list-empty,
+.mc-selected-empty {
+    padding: 24px 8px;
+    text-align: center;
+    font-size: 0.82rem;
+    color: var(--text-muted);
+}
+.mc-group {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    padding: 8px 6px 4px;
+    font-size: 0.68rem;
+    font-weight: 650;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+    background: var(--bg-card);
+}
+.mc-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 7px 8px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: none;
+    text-align: left;
+    color: var(--text-primary);
+    cursor: pointer;
+}
+.mc-item + .mc-item {
+    margin-top: 4px;
+}
+.mc-item:hover:not([disabled]) {
+    background: var(--bg-hover);
+}
+.mc-item:focus-visible {
+    outline: 2px solid var(--st-accent, #6366f1);
+    outline-offset: -2px;
+}
+.mc-item[disabled] {
+    cursor: not-allowed;
+    opacity: 0.45;
+}
+.mc-item.is-picked {
+    background: var(--st-accent-soft, rgba(99, 102, 241, 0.10));
+    border-color: var(--st-accent, #6366f1);
+}
+.mc-item-check {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    flex-shrink: 0;
+    border-radius: 6px;
+    border: 1px solid var(--border-color);
+    color: var(--text-muted);
+}
+.mc-item.is-picked .mc-item-check {
+    border-color: var(--st-accent, #6366f1);
+    background: var(--st-accent, #6366f1);
+    color: #fff;
+}
+.mc-item-text,
+.mc-sel-text {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-width: 0;
+}
+.mc-item-name {
+    font-size: 0.85rem;
+    font-weight: 550;
+    color: var(--text-heading);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.mc-item-sub {
+    font-size: 0.74rem;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.mc-item-hint {
+    flex-shrink: 0;
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--text-muted);
+}
+.mc-item.is-picked .mc-item-hint {
+    color: var(--st-accent-strong, #4f46e5);
+}
+
+.mc-pane-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    padding: 6px 2px 12px;
+    font-size: 0.72rem;
+    font-weight: 650;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+}
+.mc-count {
+    font-family: var(--st-mono, ui-monospace, monospace);
+    letter-spacing: 0;
+}
+.mc-selected {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.mc-sel {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px;
+    border: 1px solid var(--border-color);
+    border-radius: 9px;
+    background: var(--bg-card);
+}
+.mc-sel.is-main {
+    border-color: var(--st-accent, #6366f1);
+    background: var(--st-accent-soft, rgba(99, 102, 241, 0.10));
+}
+.mc-sel.is-missing {
+    border-color: color-mix(in srgb, var(--st-err, #ef4444) 55%, transparent);
+    background: color-mix(in srgb, var(--st-err, #ef4444) 8%, var(--bg-card));
+    box-shadow: none;
+}
+.mc-sel.is-missing .mc-item-name {
+    color: var(--text-secondary);
+}
+.mc-sel-notice {
+    padding: 8px 10px;
+    border-radius: 8px;
+    font-size: 0.78rem;
+    line-height: 1.4;
+    color: var(--st-err, #ef4444);
+    background: color-mix(in srgb, var(--st-err, #ef4444) 10%, transparent);
+}
+.mc-model.is-missing {
+    color: var(--text-secondary);
+    font-weight: 400;
+}
+.mc-sel.is-dragging {
+    opacity: 0.45;
+}
+.mc-sel.is-drop {
+    border-style: dashed;
+    border-color: var(--st-accent, #6366f1);
+}
+.mc-grip {
+    display: inline-flex;
+    flex-shrink: 0;
+    color: var(--text-muted);
+    opacity: 0.6;
+    cursor: grab;
+}
+.mc-sel:hover .mc-grip {
+    opacity: 1;
+}
+.mc-sel .mc-role {
+    flex-shrink: 0;
+    min-width: 78px;
+    justify-content: center;
+}
+.mc-sel.is-main .mc-role {
+    color: var(--st-accent-strong, #4f46e5);
+    border-color: var(--st-accent, #6366f1);
+}
+.mc-sel-actions {
+    display: flex;
+    gap: 2px;
+    flex-shrink: 0;
+}
+.mc-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    border: none;
+    border-radius: 6px;
+    background: none;
+    color: var(--text-muted);
+    cursor: pointer;
+}
+.mc-icon-btn:hover:not([disabled]) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+}
+.mc-icon-btn.is-remove:hover {
+    color: var(--st-err, #ef4444);
+}
+.mc-icon-btn[disabled] {
+    opacity: 0.3;
+    cursor: default;
+}
+.mc-icon-btn:focus-visible {
+    outline: 2px solid var(--st-accent, #6366f1);
+    outline-offset: 1px;
+}
+
+/* Source combobox (global chain vs custom), shown when inherit is enabled */
+.mc-source {
+    width: 100%;  /* full width, like the other fields on the page */
+}
+.mc-source-select {
+    width: 100%;
+}
+/* Under the full-width combobox the card follows the same width. */
+.mc-source ~ .mc-card {
+    max-width: none;
+}
+.mc-source-default {
+    padding: 8px 10px;
+    font-size: 0.85rem;
+    color: var(--text-primary);
+    background: var(--bg-card);
+    border: 1px solid var(--border-input, var(--border-color));
+    border-radius: 8px;
+}
+
+/* Inherit mode: summary line under the combobox */
+.mc-inherit-note {
+    margin: 0;
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+}
+.mc-inherit-note a {
+    color: var(--st-accent-strong, #4f46e5);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+html.dark .mc-inherit-note a {
+    color: #a5b4fc;
+}
+
+.mc-dialog-foot {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 12px 20px;
+    border-top: 1px solid var(--border-color);
+}
+.mc-dialog-foot .mc-status {
+    margin-right: auto;
+}
+.mc-dialog-foot button:disabled {
+    opacity: 0.6;
+    cursor: progress;
+}
+
+@media (max-width: 640px) {
+    .mc-head {
+        flex-direction: column;
+    }
+    .mc-hero {
+        flex-wrap: wrap;
+    }
+    .mc-dialog-body {
+        grid-template-columns: 1fr;
+        overflow-y: auto;
+    }
+    .mc-pane-all {
+        border-right: none;
+        border-bottom: 1px solid var(--border-color);
+    }
+    .mc-list {
+        max-height: 40vh;
+    }
+}

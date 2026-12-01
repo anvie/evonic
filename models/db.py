@@ -28,6 +28,7 @@ from models.mixins import (
     SystemAlertMixin,
     EscalationMixin,
     SessionFlagsMixin,
+    BackgroundJobsMixin,
 )
 
 
@@ -55,6 +56,7 @@ class Database(
     SystemAlertMixin,
     EscalationMixin,
     SessionFlagsMixin,
+    BackgroundJobsMixin,
 ):
     def __init__(self, db_path: str = config.DB_PATH):
         self.db_path = db_path
@@ -84,7 +86,10 @@ class Database(
                 conn = None
 
         if conn is None:
-            conn = sqlite3.connect(f"file:{self.db_path}?mode=rwc&busy_timeout=10000", uri=True)
+            # busy_timeout must be passed as the connect() timeout (or a PRAGMA):
+            # SQLite silently ignores it as a URI query parameter, which left the
+            # effective busy timeout at Python's 5s default.
+            conn = sqlite3.connect(f"file:{self.db_path}?mode=rwc", uri=True, timeout=10)
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA wal_autocheckpoint=1000")

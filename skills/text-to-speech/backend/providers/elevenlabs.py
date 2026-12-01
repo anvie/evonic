@@ -2,10 +2,13 @@
 
 Host, path and auth header are adapter-controlled.  Agents may only pick an
 approved model and an approved voice ID (dropdown voices, the configured
-default, or admin-listed "Other Allowed Voices").  WAV is produced by requesting
-24 kHz 16-bit mono PCM and wrapping it.  Eleven v3/v4 have no instructions
-field; expressiveness comes from inline audio tags such as ``[whispers]`` in the
-text itself.
+default, or admin-listed "Other Allowed Voices").  When the administrator leaves
+"Other Allowed Voices" empty the allowlist is disabled, so every voice of the
+account behind the configured key becomes usable: any well-formed voice ID is
+accepted and an ID that does not exist is rejected by ElevenLabs itself.  WAV is
+produced by requesting 24 kHz 16-bit mono PCM and wrapping it.  Eleven v3/v4
+have no instructions field; expressiveness comes from inline audio tags such as
+``[whispers]`` in the text itself.
 """
 from __future__ import annotations
 
@@ -68,7 +71,8 @@ class ElevenLabsSpeechProvider(SpeechProvider):
         ProviderConfigField("elevenlabs_model", "ElevenLabs TTS Model", default=_DEFAULT_MODEL, choices=_MODELS),
         ProviderConfigField("elevenlabs_voice", "Default Voice", default=_DEFAULT_VOICE),
         ProviderConfigField("elevenlabs_language_code", "Language Code"),
-        ProviderConfigField("elevenlabs_allowed_voices", "Other Allowed Voices"),
+        ProviderConfigField("elevenlabs_allowed_voices", "Other Allowed Voices",
+                            description="Extra voice IDs agents may use. Leave empty to allow every voice in the account."),
         ProviderConfigField("elevenlabs_timeout_seconds", "Timeout (seconds)", type="number", default=120),
     )
 
@@ -89,15 +93,30 @@ class ElevenLabsSpeechProvider(SpeechProvider):
 
     @staticmethod
     def _voice(request: SpeechRequest, config: Mapping[str, Any]) -> str:
+        """Resolve the voice ID, enforcing the allowlist only when it is not empty.
+
+        An empty "Other Allowed Voices" field means the account is trusted as a
+        whole: any syntactically valid voice ID is forwarded to ElevenLabs, which
+        then rejects IDs that do not exist in that account.  A populated field
+        keeps the strict behaviour (dropdown voices, the default, plus the
+        admin-listed IDs).
+        """
         default = config.get("elevenlabs_voice")
         default = default.strip() if isinstance(default, str) and default.strip() else _DEFAULT_VOICE
         voice = request.voice or default
-        approved = (*_VOICES, default, *_id_list(config.get("elevenlabs_allowed_voices")))
-        if voice not in approved or not _VOICE_PATTERN.fullmatch(voice):
-            names = ", ".join(dict.fromkeys(approved))
+        if not _VOICE_PATTERN.fullmatch(voice):
             raise SpeechGenerationError(
                 SafeErrorCode.INVALID_REQUEST,
-                f"The selected voice is not approved. Approved voices: {names}.",
+                "The selected voice is not a valid ElevenLabs voice ID.",
+            )
+        extra = _id_list(config.get("elevenlabs_allowed_voices"))
+        if not extra:
+            return voice
+        approved = dict.fromkeys((*_VOICES, default, *extra))
+        if voice not in approved:
+            raise SpeechGenerationError(
+                SafeErrorCode.INVALID_REQUEST,
+                f"The selected voice is not approved. Approved voices: {', '.join(approved)}.",
             )
         return voice
 

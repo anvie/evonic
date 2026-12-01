@@ -77,6 +77,29 @@ EVONIC_BANNER = (
 )
 
 
+def _display_version():
+    try:
+        from backend.version import get_version
+        return get_version()
+    except Exception:
+        return ""
+
+
+def print_motd():
+    """Banner with live status, shown when `evonic` runs without a command."""
+    from cli import ui
+    pid = _get_pid()
+    running = pid is not None and _is_running(pid)
+    url = None
+    if running:
+        try:
+            import config
+            url = f"http://localhost:{config.PORT}"
+        except Exception:
+            pass
+    print(ui.motd(version=_display_version(), status="running" if running else "stopped", url=url))
+
+
 def _is_setup_done():
     """Check if evonic setup has been completed (super agent exists)."""
     try:
@@ -164,6 +187,31 @@ def _acquire_pid_lock():
         sys.exit(1)
 
 
+def _ensure_admin_password():
+    from backend.setup import ensure_admin_password
+    return ensure_admin_password()
+
+
+def _announce_generated_password(password):
+    """Show a generated admin password prominently; no-op when none was made."""
+    if not password:
+        return
+    import shutil
+    from backend.setup import initial_admin_password_path
+    from cli import ui
+    # Leave room for the indent, the box edges and the label column.
+    room = shutil.get_terminal_size((100, 24)).columns - 2 - 4 - 11
+    saved_in = ui.fit(ui.home_short(initial_admin_password_path()), room)
+    print()
+    print(ui.card([
+        ui.kv("Password", ui.bold(ui.accent(password))),
+        ui.kv("Saved in", ui.dim(saved_in)),
+        "",
+        ui.dim("Change it any time with ") + ui.accent("evonic pass"),
+    ], title="Admin dashboard login"))
+    print()
+
+
 def start_server(port=None, host=None, debug=None, daemon=False):
     """Start the Flask server. Runs in foreground by default; use daemon=True to background."""
     # Check if setup is complete
@@ -176,6 +224,12 @@ def start_server(port=None, host=None, debug=None, daemon=False):
     # For foreground mode the lock is held for the entire server lifetime.
     # For daemon mode the child process (app.py) will acquire its own lock.
     pid_lock_fd = _acquire_pid_lock()
+
+    # Never start an installed instance without a way to sign in. A fresh one
+    # without a super agent is left to the web wizard, which asks for a password.
+    from models.db import db as _db
+    if _db.has_super_agent():
+        _announce_generated_password(_ensure_admin_password())
 
     # Import config to get defaults
     try:
@@ -269,12 +323,13 @@ def start_server(port=None, host=None, debug=None, daemon=False):
     # released automatically by the OS on process exit.
     _write_pid(os.getpid(), pid_lock_fd)
 
-    print(EVONIC_BANNER)
-
-    print(f"Starting server (Ctrl+C to stop)")
-    print(f"Host: {host}")
-    print(f"Port: {port}")
-    print(f"URL: http://{host if host != '0.0.0.0' else 'localhost'}:{port}")
+    from cli import ui
+    shown_url = f"http://{host if host != '0.0.0.0' else 'localhost'}:{port}"
+    print(ui.motd(
+        version=_display_version(), status="running", url=shown_url,
+        extra=[ui.kv("Host", f"{host}:{port}", 6), ui.dim("Press Ctrl+C to stop")],
+        tip=False,
+    ))
 
     app.run(host=host, port=port, debug=debug, use_reloader=False, threaded=True)
 
@@ -2265,13 +2320,18 @@ def setup_command(non_interactive=False):
         doctor_command(fix=True)
         return
 
+    import logging
+    # Importing the runtime starts workers and sweepers; their INFO lines are
+    # noise in the middle of the wizard. Warnings and errors still show.
+    logging.disable(logging.INFO)
+
+    from cli import ui
+
     print()
-    print("  ╔══════════════════════════════════════════════════╗")
-    print("  ║        Welcome to Evonic Setup Wizard            ║")
-    print("  ╚══════════════════════════════════════════════════╝")
-    print()
-    print("  This wizard will help you configure your first")
-    print("  super agent and default LLM provider.")
+    print(ui.card([
+        ui.dim("Configure your first super agent and default LLM provider."),
+        ui.dim("Press Enter to accept the value in (parentheses)."),
+    ], title="Evonic setup", min_width=56))
     print()
 
     # Rebind stdin to /dev/tty for interactive input when called via wrapper
@@ -2284,17 +2344,19 @@ def setup_command(non_interactive=False):
     from backend.setup import PROVIDER_DEFAULTS
 
     providers = list(PROVIDER_DEFAULTS.keys())
-    print("  Available LLM providers:")
+    print(f"  {ui.bold('LLM provider')}")
+    _label_w = max(len(PROVIDER_DEFAULTS[p]["label"]) for p in providers)
     for i, p in enumerate(providers, 1):
         cfg = PROVIDER_DEFAULTS[p]
-        print(f"    {i}. {cfg['label']} — {cfg['description']}")
+        mark = ui.accent(f"{i:>2}")
+        print(f"   {mark}  {cfg['label'].ljust(_label_w)}  {ui.dim(cfg['description'])}")
 
     if non_interactive:
         provider = "openrouter"
         print(f"\n  [non-interactive] Using default provider: {provider}")
     else:
         try:
-            choice = input(f"\n  Choose provider [1-{len(providers)}] (default: 1): ").strip()
+            choice = input(f"\n  › Provider [1-{len(providers)}] (1): ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\n  Setup aborted.")
             return
@@ -2308,7 +2370,7 @@ def setup_command(non_interactive=False):
         provider = providers[idx]
 
     provider_cfg = PROVIDER_DEFAULTS[provider]
-    print(f"  Selected: {provider_cfg['label']}")
+    print(f"  {ui.ok('✓')} {provider_cfg['label']}\n")
 
     # --- API key ---
     api_key = ""
@@ -2317,7 +2379,9 @@ def setup_command(non_interactive=False):
             print("  [non-interactive] Skipping API key — you can set it later in .env")
         else:
             try:
-                api_key = getpass.getpass(f"  {provider_cfg['label']} API key: ").strip()
+                api_key = getpass.getpass(
+                    f"  › {provider_cfg['label']} API key (optional, Enter to add later): "
+                ).strip()
             except (EOFError, KeyboardInterrupt):
                 print("\n  Setup aborted.")
                 return
@@ -2329,7 +2393,7 @@ def setup_command(non_interactive=False):
         print(f"  [non-interactive] Using default model: {model_name}")
     else:
         try:
-            inp = input(f"  Model name (default: {default_model}): ").strip()
+            inp = input(f"  › Model ({default_model}): ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\n  Setup aborted.")
             return
@@ -2343,7 +2407,7 @@ def setup_command(non_interactive=False):
         print(f"  [non-interactive] Using default agent name: {agent_name}")
     else:
         try:
-            agent_name = input(f"  Your super agent's name (default: {DEFAULT_SUPER_AGENT_NAME}): ").strip()
+            agent_name = input(f"  › Agent name ({DEFAULT_SUPER_AGENT_NAME}): ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\n  Setup aborted.")
             return
@@ -2354,7 +2418,7 @@ def setup_command(non_interactive=False):
         language = "english"
     else:
         try:
-            lang = input("  Language [english/indonesian/adaptive] (default: english): ").strip().lower()
+            lang = input("  › Language [english/indonesian/adaptive] (english): ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             print("\n  Setup aborted.")
             return
@@ -2368,7 +2432,7 @@ def setup_command(non_interactive=False):
     else:
         while True:
             try:
-                tz = input(f"  Timezone (default: {timezone_name}): ").strip()
+                tz = input(f"  › Timezone ({timezone_name}): ").strip()
             except (EOFError, KeyboardInterrupt):
                 print("\n  Setup aborted.")
                 return
@@ -2380,41 +2444,46 @@ def setup_command(non_interactive=False):
                 print(f"  Invalid timezone: {tz} \u2014 must be a valid IANA name (e.g. Asia/Jakarta, Europe/London)")
 
     # --- Admin password ---
+    # Always ends with a password the user knows: typed here, or generated and
+    # shown after setup when the field is left empty.
     password = ""
     if non_interactive:
-        print("  [non-interactive] Skipping admin password — you can set it later with 'evonic pass'")
+        print("  [non-interactive] No admin password given — one will be generated")
     else:
-        try:
-            set_pw = input("  Set admin dashboard password? [y/N]: ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            print("\n  Setup aborted.")
-            return
-        if set_pw in ("y", "yes"):
-            pw1 = getpass.getpass("  New password: ")
-            if not pw1 or len(pw1) < 6:
-                print("  Password must be at least 6 characters — skipping password setup.")
-            else:
-                pw2 = getpass.getpass("  Confirm password: ")
-                if pw1 != pw2:
-                    print("  Passwords do not match — skipping password setup.")
-                else:
-                    password = pw1
+        print(f"  {ui.dim('Admin password: min 6 characters, leave empty to auto-generate')}")
+        while True:
+            try:
+                pw1 = getpass.getpass("  › Password: ")
+                if not pw1:
+                    break
+                if len(pw1) < 6:
+                    print("  Password must be at least 6 characters — try again.")
+                    continue
+                pw2 = getpass.getpass("  › Confirm: ")
+            except (EOFError, KeyboardInterrupt):
+                print("\n  Setup aborted.")
+                return
+            if pw1 != pw2:
+                print("  Passwords do not match — try again.")
+                continue
+            password = pw1
+            break
 
     # --- Confirm ---
     print()
-    print(f"  Summary:")
-    print(f"    Provider    : {provider_cfg['label']}")
-    print(f"    Model       : {model_name}")
-    print(f"    Agent Name  : {agent_name}")
-    print(f"    Language    : {language}")
-    print(f"    Timezone    : {timezone_name}")
-    if password:
-        print(f"    Admin Pass  : (set)")
+    print(ui.card([
+        ui.kv("Provider", provider_cfg["label"]),
+        ui.kv("Model", model_name),
+        ui.kv("Agent", agent_name),
+        ui.kv("Language", language),
+        ui.kv("Timezone", timezone_name),
+        ui.kv("Password", "(set)" if password else ui.dim("(auto-generated)")),
+    ], title="Summary", min_width=56))
     print()
 
     if not non_interactive:
         try:
-            confirm = input("  Proceed with setup? [Y/n]: ").strip().lower()
+            confirm = input("  › Proceed? [Y/n]: ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             print("\n  Setup aborted.")
             return
@@ -2448,7 +2517,12 @@ def setup_command(non_interactive=False):
     # (--non-interactive) skip the prompt; install.sh provisions evomem directly
     # via `python -m backend.evomem_provision`. ensure_evomem() is idempotent, so
     # the prompt is safe even when the installer already fetched the binary.
-    if not non_interactive:
+    from backend.evomem_provision import default_binary_path
+    _evomem_bin = default_binary_path()
+    if os.path.isfile(_evomem_bin) and os.access(_evomem_bin, os.X_OK):
+        if not os.environ.get("EVONIC_INSTALLER"):
+            _info(f"evomem memory engine ready ({ui.home_short(_evomem_bin)})")
+    elif not non_interactive:
         try:
             reply = input("\n  Install evomem memory engine? [Y/n]: ").strip().lower()
         except (EOFError, KeyboardInterrupt):
@@ -2463,8 +2537,16 @@ def setup_command(non_interactive=False):
                 _warn(ev["msg"])
                 _info("Run 'evonic evomem install' to retry.")
 
-    print(f"\n  Setup complete! Super agent '{result['agent_id']}' created.")
-    print(f"  Run 'evonic start -d' to start the platform.")
+    generated_password = _ensure_admin_password()
+    # install.sh sets EVONIC_INSTALLER and shows the password and next steps in
+    # its own closing card, so the wizard stays quiet about them there.
+    from_installer = bool(os.environ.get("EVONIC_INSTALLER"))
+    if not from_installer:
+        _announce_generated_password(generated_password)
+
+    print(f"  {ui.ok('✓')} {ui.bold('Setup complete')} {ui.dim('· super agent')} {result['agent_id']}")
+    if not from_installer:
+        print(f"  {ui.dim('Run')} {ui.accent('evonic start -d')} {ui.dim('to start the platform.')}")
     print()
 
 
@@ -2498,6 +2580,7 @@ def pass_setup():
             sys.exit(1)
         new_hash = generate_password_hash(pw1, method="pbkdf2:sha256")
         _update_env_var(env_path, "ADMIN_PASSWORD_HASH", new_hash)
+        _clear_generated_password()
         print("Password set successfully.")
         _warn_password_needs_restart()
     else:
@@ -2536,22 +2619,25 @@ def pass_setup():
 
         new_hash = generate_password_hash(pw1, method="pbkdf2:sha256")
         _update_env_var(env_path, "ADMIN_PASSWORD_HASH", new_hash)
+        _clear_generated_password()
         print("Password changed successfully.")
         _warn_password_needs_restart()
 
 
-def _warn_password_needs_restart():
-    """Tell the operator how to make the new password effective.
+def _clear_generated_password():
+    from backend.setup import clear_initial_admin_password
+    clear_initial_admin_password()
 
-    The server reads ADMIN_PASSWORD_HASH once at start-up, so a running instance
-    keeps authenticating against the old hash until it is restarted.
+
+def _warn_password_needs_restart():
+    """Tell the operator when the new password becomes effective.
+
+    A running server re-reads ADMIN_PASSWORD_HASH from .env at sign-in, so no
+    restart is needed.
     """
     pid = _get_pid()
     if pid is not None and _is_running(pid):
-        print(
-            f"\nThe server is running (PID {pid}) and still uses the previous "
-            "password.\nRestart it to apply the change: evonic restart"
-        )
+        print(f"\nThe server is running (PID {pid}); the new password applies at the next sign-in.")
     else:
         print("\nThe next server start will use the new password.")
 

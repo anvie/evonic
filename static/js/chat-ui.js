@@ -1603,6 +1603,15 @@ function buildTimelineEntry(ev, isActive) {
         $summary = $('<span class="text-[11px] text-gray-400 truncate max-w-[780px]">').text(ev.message || `Mencoba ulang... (${ev.retry_count}/${ev.max_retries})`);
         $detail = null;
 
+    } else if (ev.type === 'fallback') {
+        borderClass = 'border-amber-400'; icon = uiIcon('retry', 14); label = 'Fallback Model'; labelClass = 'text-amber-600'; spinnerColor = '#f59e0b';
+        const _fbName = ev.fallback_model ? `: ${ev.fallback_model}` : '';
+        $summary = $('<span class="text-[11px] text-amber-600 truncate max-w-[780px]">').text(
+            (ev.restored_from_state ? 'Using fallback model' : 'Switched to fallback model') + _fbName);
+        $detail = ev.primary_error
+            ? $('<pre class="whitespace-pre-wrap dark:text-gray-200 break-words text-[11px] text-gray-700">').text(`Primary model failed: ${ev.primary_error}`)
+            : null;
+
     } else {
         return null;
     }
@@ -2017,6 +2026,15 @@ function buildMessageBubble(role, content, opts = {}, cfg = {}) {
             'background': 'transparent'
         });
         $bubble.find('em').css('color', '#6b8e6b');
+        // A failed command (the server only prints a non-zero exit code) offers
+        // a hand-off: the page quotes it into the composer for the user to send.
+        const $exit = $bubble.find('em').filter((_, el) => /^\(exit code -?\d+\)$/.test(el.textContent)).last();
+        if ($exit.length && typeof cfg.onAskAgent === 'function') {
+            $exit.after(' ', $('<button type="button">').text('ask agent to check')
+                .attr('title', 'Quote this command and its output in the message box')
+                .css({ 'margin-left': '0.5rem', 'font-size': '0.75rem', 'color': '#4fb34f', 'text-decoration': 'underline', 'cursor': 'pointer' })
+                .on('click', () => cfg.onAskAgent(content)));
+        }
         $bubble.find('img').each(function() {
             const $img = $(this);
             _wrapImageWithDownload($img);
@@ -2496,7 +2514,7 @@ async function _renderViewerContent($body, url, filename, category) {
 
 const SSE_EVENTS = [
     'turn_begin', 'turn_split', 'thinking', 'thinking_delta', 'thinking_reset', 'tool_call_started', 'tool_executed',
-    'state:changed', 'tasks:auto_transition', 'tasks:stale', 'response_chunk', 'done', 'approval_required', 'approval_resolved', 'retry',
+    'state:changed', 'tasks:auto_transition', 'tasks:stale', 'response_chunk', 'done', 'approval_required', 'approval_resolved', 'retry', 'fallback',
     'message_injected', 'message_injection_applied', 'message_received', 'whatsapp_restriction_warning', 'session_clear',
     'state_changed', 'turn_queued', 'ready', 'heartbeat', 'auth_expired',
 ];
@@ -2837,6 +2855,7 @@ function reduceTurn(phase, eventKind, isFinal = false) {
         if (eventKind === 'approval_required') return 'awaiting_approval';
         if (eventKind === 'thinking')          return 'thinking'; // no-op transition
         if (eventKind === 'retry')             return 'thinking';
+        if (eventKind === 'fallback')          return 'thinking';
         if (eventKind === 'turn_split')        return 'pending';
     }
     if (phase === 'tool_running') {
@@ -3103,6 +3122,11 @@ class Turn {
 
         if (evtName === 'retry') {
             this._addTimelineEntry({ type: 'retry', message: data.message, retry_count: data.retry_count, max_retries: data.max_retries });
+            return;
+        }
+
+        if (evtName === 'fallback') {
+            this._addTimelineEntry({ type: 'fallback', message: data.message, fallback_model: data.fallback_model, primary_error: data.primary_error, restored_from_state: data.restored_from_state });
             return;
         }
 
@@ -3601,6 +3625,7 @@ class ChatUI {
         this._eventLog = [];       // last 200 TurnEvents
         this.$bus = $('<div>');    // jQuery event bus
         this._lastLiveTurnId = null; // ID of the most-recent live SSE turn, for dup detection
+        this._lastIntermediate = null; // latest intermediate text of the running turn, for ask_user
 
         this._log = log('ui');
         installDiagnostic(this, this._turns, this._eventLog);
@@ -3657,6 +3682,7 @@ class ChatUI {
         // ignore every click. The card leaves on its own once its question is resolved.
         this.$container.contents().filter((_, node) => node.id !== 'ask-user-dock').remove();
         this._lastLiveTurnId = null;
+        this._lastIntermediate = null;
     }
 
     // ── Public: turn management ───────────────────────────────────────────────
@@ -3749,6 +3775,8 @@ class ChatUI {
         };
 
         for (const entry of (entries || [])) {
+            // A turn boundary invalidates the intermediate text remembered for ask_user.
+            if (entry.type === 'user' || entry.type === 'final' || entry.type === 'error') this.forgetIntermediate();
             if (entry.type === 'user') {
                 if (thinkingTurn) { thinkingTurn.dispose('replay_user'); thinkingTurn = null; }
                 this.appendMessage('user', entry.content || '', { timestamp: entry.ts ? new Date(entry.ts).toISOString() : null });
@@ -3760,6 +3788,8 @@ class ChatUI {
                 continue;
             }
             if (entry.type === 'tool_call') {
+                // The question card refers to what the agent wrote just before it: surface that text.
+                if (entry.function === 'ask_user') thinkingTurn = this.revealIntermediate(thinkingTurn);
                 _ensureTurn();
                 thinkingTurn.ingest({ event: 'tool_call_started', data: { tool: entry.function, args: entry.params || {}, param_types: {} }, seq: 0 });
                 continue;
@@ -3779,16 +3809,17 @@ class ChatUI {
                 continue;
             }
             if (entry.type === 'intermediate') {
-                // Shown in the chat as its own message, with the thinking bubble split around it.
-                if (thinkingTurn) {
-                    if (thinkingTurn.$timeline.find('.timeline-entry').length) {
-                        thinkingTurn.ingest({ event: 'done', data: {}, seq: 0 });
-                    } else {
-                        thinkingTurn.dispose('replay_intermediate');
-                    }
-                    thinkingTurn = null;
+                const ts = entry.ts || entry.created_at || null;
+                if (entry.metadata && entry.metadata.send_intermediate_responses) {
+                    // That turn forwarded its intermediate text: keep it a chat message.
+                    thinkingTurn = this.splitForIntermediate(thinkingTurn, entry.content || '', ts);
+                    this.forgetIntermediate();
+                } else if (entry.content) {
+                    // Otherwise it stays in the reasoning trail, remembered for ask_user.
+                    _ensureTurn();
+                    thinkingTurn.ingest({ event: 'response_chunk', data: { content: entry.content, is_final: false }, seq: 0 });
+                    this.rememberIntermediate(entry.content, ts);
                 }
-                this.appendMessage('assistant', entry.content || '', { timestamp: entry.ts || entry.created_at || null });
                 continue;
             }
             if (entry.type === 'final') {
@@ -3973,6 +4004,24 @@ class ChatUI {
     }
 
     
+    rememberIntermediate(content, timestamp) {
+        this._lastIntermediate = content ? { content, timestamp: timestamp || Date.now() } : null;
+    }
+
+    
+    forgetIntermediate() {
+        this._lastIntermediate = null;
+    }
+
+    
+    revealIntermediate(turnOrId) {
+        const last = this._lastIntermediate;
+        this._lastIntermediate = null;
+        if (!last) return typeof turnOrId === 'string' ? this._turns.get(turnOrId) : turnOrId;
+        return this.splitForIntermediate(turnOrId, last.content, last.timestamp);
+    }
+
+    
     removeThinkingIndicator(turnOrId) {
         const turn = typeof turnOrId === 'string' ? this._turns.get(turnOrId) : turnOrId;
         if (turn && turn.dispose) turn.dispose('remove');
@@ -3986,8 +4035,9 @@ class ChatUI {
         if (ev.type === 'thinking')    event = 'thinking';
         if (ev.type === 'tool_call')   event = 'tool_call_started';
         if (ev.type === 'tool_result') event = 'tool_executed';
-        if (ev.type === 'response')    { turn.ingest({ event: 'response_chunk', data: { content: ev.content, is_final: true }, seq: 0 }); return; }
+        if (ev.type === 'response')    { turn.ingest({ event: 'response_chunk', data: { content: ev.content, is_final: ev.is_final !== false }, seq: 0 }); return; }
         if (ev.type === 'retry')       event = 'retry';
+        if (ev.type === 'fallback')    event = 'fallback';
         turn.ingest({ event, data: ev, seq: 0 });
     }
 
@@ -4184,6 +4234,7 @@ function _toggleSysBalloon(sysId) {
 // ── Assign to window for non-module page code ─────────────────────────────────
 
 window.ChatUI = ChatUI;
+window.sanitize = sanitize;
 window.SSEAdapter = SSEAdapter;
 window.PollingAdapter = PollingAdapter;
 window.ReplayAdapter = ReplayAdapter;

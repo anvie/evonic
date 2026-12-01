@@ -161,6 +161,10 @@ from backend.agent_runtime.llm_response_parser import (
     should_nudge_continuation,
 )
 from backend.agent_runtime.llm_tool_executor import MAX_INJECTIONS_PER_LOOP
+from backend.agent_runtime.loop_guard import (
+    PostForceStopSupervisor,
+    POST_FORCE_STOP_MAX_BATCHES,
+)
 from backend.agent_runtime.quality_monitor import (
     QualityMonitor,
     check_empty_response as _qm_check_empty,
@@ -175,7 +179,7 @@ from backend.agent_runtime.output_parser import (
 )
 
 from models.db import db
-from backend.llm_client import llm_client, strip_thinking_tags, LLMClient, _split_trailing_think_close
+from backend.llm_client import llm_client, strip_thinking_tags, LLMClient, _split_trailing_think_close, effective_output_tokens
 
 # ── Tiktoken-based token counter (cached encoding) ────────────────────────
 _tiktoken_enc = None
@@ -459,6 +463,45 @@ def _tool_survives_pruning(fn_name: str,
     )
 
 
+def _budget_failure_message(plan) -> str:
+    """Return an honest, actionable message for an unplannable request.
+
+    ``output_reserve_exceeds_capacity`` is a model-configuration defect: the
+    configured ``max_tokens`` is too large for the context window, so the plan
+    never had room for input and every request failed before the provider was
+    called.  ``irreducible_payload`` is a genuine size problem that survived
+    every deterministic reduction.  Reporting the first as "conversation too
+    long" sent the operator after the wrong cause.
+    """
+    if plan.diagnostic in ("invalid_tool_protocol", "invalid_tool_protocol_after_repair"):
+        # Unrepaired structural history defect: never a size verdict.
+        return (
+            "LLM Error: the conversation history is in an invalid tool-call "
+            "state (an assistant message declares tool calls whose results are "
+            "missing, duplicated, or out of order) and the automatic repair "
+            "pass could not fix it. This is a history defect, not a "
+            "context-size or budget problem. Start a fresh session with "
+            "/clear, or send your message again to retry the repair.")
+    requested = getattr(plan, "output_reserve_requested", plan.output_reserve)
+    if plan.diagnostic == "output_reserve_exceeds_capacity":
+        return (
+            f"LLM Error: the model's request budget is misconfigured, not too "
+            f"long. Its configured output reserve ({requested} tokens) does not "
+            f"leave enough room for the prompt inside the context window "
+            f"({plan.capacity} tokens), so the request could not be built -- "
+            f"the payload itself is only about {plan.estimated_tokens} tokens. "
+            f"Fix max_tokens and/or context_window for this model in Settings "
+            f"(max_tokens must stay well below the window); trimming the "
+            f"conversation cannot fix it.")
+    return (
+        f"LLM Error: this request still needs about {plan.estimated_tokens} "
+        f"tokens after every automatic reduction, but the model's safe input "
+        f"budget is {plan.input_budget} tokens out of a {plan.capacity}-token "
+        f"window. It cannot be reduced further without dropping required "
+        f"context (system prompt or your latest message). Start a fresh session "
+        f"with /clear, or switch to a model with a larger context window.")
+
+
 def pop_safety_provenance(tool_result) -> dict:
     """Remove and return the out-of-band safety provenance of a tool result.
 
@@ -472,6 +515,38 @@ def pop_safety_provenance(tool_result) -> dict:
         if isinstance(info, dict):
             return info
     return {}
+
+
+def _session_override_fallbacks(session_data, override_model) -> List[Dict[str, Any]]:
+    """Enabled models of the session's ``model_override_fallback_ids``, in order.
+
+    Ids that no longer resolve, models that are disabled or whose provider is
+    switched off, and the override model itself are skipped.
+    """
+    ids = (session_data or {}).get('model_override_fallback_ids') if isinstance(session_data, dict) else None
+    if not isinstance(ids, list):
+        return []
+    models: List[Dict[str, Any]] = []
+    seen = {(override_model or {}).get('id')}
+    for model_id in ids:
+        model_id = str(model_id or '').strip()
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        try:
+            model = db.get_model_by_id(model_id)
+        except Exception:
+            model = None
+        if not model or not model.get('enabled', True):
+            continue
+        try:
+            provider = db.get_provider(model['provider']) if model.get('provider') else None
+        except Exception:
+            provider = None
+        if provider and not provider.get('enabled', True):
+            continue
+        models.append(model)
+    return models
 
 
 def run_tool_loop(agent: Dict[str, Any],
@@ -662,9 +737,13 @@ def run_tool_loop(agent: Dict[str, Any],
     # Sliding-window tool+args loop detector (window=10, threshold=5)
     _tool_call_window: collections.deque = collections.deque(maxlen=10)
     _tool_args_force_stop_injected: bool = False
-    # Post-force-stop hard-termination counter
     _any_force_stop_injected: bool = False
-    _post_force_stop_tool_count: int = 0
+    # Post-force-stop supervision, judged once per tool BATCH. Individual calls
+    # are not counted: a parallel batch issues 2-4 calls per round, and an agent
+    # that obeys the stop and starts doing real work must not be killed for it.
+    _post_force_stop_supervisor = PostForceStopSupervisor(POST_FORCE_STOP_MAX_BATCHES)
+    # Keys of the tool calls in the batch currently being processed.
+    _batch_tool_keys: list = []
     # Continuation-nudge tracker
     _continuation_nudge_count: int = 0
     _last_nudged_content: Optional[str] = None  # content of the message that triggered a nudge
@@ -673,6 +752,15 @@ def run_tool_loop(agent: Dict[str, Any],
     # Thinking budget cap state (Phase 2: small model efficiency)
     _thinking_token_count: int = 0       # running tally of thinking tokens this turn
     _thinking_budget_aborted: bool = False  # set True after first budget abort — prevents re-triggering
+    # After a generation_timeout (reasoning ate the whole output budget) the retry
+    # reuses the same output budget for ONE call; None = use the model's normal
+    # budget. It must never be shrunk: a smaller cap only shortens the window in
+    # which the model could still answer (Kanban #928).
+    _retry_output_cap: Optional[int] = None
+    # Output budget actually planned/sent for the current iteration, captured so
+    # the generation_timeout retry can reuse it instead of recomputing a value
+    # that may have been halved by an earlier latch.
+    _planned_max_tokens: Optional[int] = None
     # Quality monitor — tracks and caps auto-correction messages (Phase 2)
     _quality_monitor = QualityMonitor()
     # Set of available tool function names for hallucinated-tool detection
@@ -716,7 +804,7 @@ def run_tool_loop(agent: Dict[str, Any],
                         'set_mode', 'save_plan', 'update_tasks',
                         'state', 'use_skill', 'unload_skill'}
 
-    # Eager skill tools (e.g. explorer's Explore, direxplorer's Grep/Glob/Read)
+    # Eager skill tools (e.g. explorer's Explore, direxplorer's Grep/Glob)
     # are advertised upfront by build_tools() — never prune them mid-turn, or the
     # model loses them for the rest of the turn the moment they go uncalled past
     # the prune threshold. Mirrors the existing loaded-lazy-skill protection.
@@ -810,6 +898,9 @@ def run_tool_loop(agent: Dict[str, Any],
     # Provider-reported prompt size of the previous request — the primary signal
     # for proactive compaction on the first iteration of this turn (#842).
     _last_provider_prompt_tokens = None
+    # (provider prompt tokens / local estimate, model) of that same request: the
+    # request budget scales its local estimate by it once the model is known.
+    _calibration_seed = None
     try:
         _session_raw = db.get_session_state(session_id, agent_id=agent_id)
         _session_data = json.loads(_session_raw) if _session_raw else {}
@@ -824,6 +915,8 @@ def run_tool_loop(agent: Dict[str, Any],
                 _seed_prompt = _cu_seed.get('prompt_tokens') or 0
                 if _seed_prompt > 0:
                     _last_provider_prompt_tokens = int(_seed_prompt)
+                _calibration_seed = (_cu_seed.get('estimate_ratio'),
+                                     (_cu_seed.get('effective_request') or {}).get('model'))
     except (TypeError, ValueError):
         pass
 
@@ -848,6 +941,12 @@ def run_tool_loop(agent: Dict[str, Any],
     else:
         _agent_reasoning_effort = None
 
+    # A model with no declared window uses the global context length, the same
+    # fallback the context monitor shows (routes/agents.py).
+    _global_context_window = db.get_setting('llm_context_length', 0)
+    _global_context_window = (int(_global_context_window)
+                              if str(_global_context_window).strip().isdigit() else 0)
+
     # Helper: build model_config dict from a model DB row
     def _build_model_config(_model: dict) -> dict:
         return {
@@ -862,7 +961,7 @@ def run_tool_loop(agent: Dict[str, Any],
             'reasoning_effort': resolve_reasoning_effort(
                 _agent_reasoning_effort, _model.get('reasoning_effort')),
             'max_tokens': _model.get('max_tokens', 32768),
-            'context_window': _model.get('context_window'),
+            'context_window': _model.get('context_window') or _global_context_window or None,
             'temperature': _model.get('temperature'),
             'vision_supported': bool(_model.get('vision_supported', False)),
             'api_format': _model.get('api_format', 'openai'),
@@ -911,13 +1010,35 @@ def run_tool_loop(agent: Dict[str, Any],
 
                 _primary_ok = False
                 if _primary_config:
+                    # The probe must be representative. A tool-less "Ping"
+                    # succeeds on a model that cannot serve this agent's
+                    # tool-using turns at all, so the flag was cleared every
+                    # turn and the agent flapped back to the primary only to
+                    # fail on the first tool iteration (Kanban #933). One tiny
+                    # tool keeps the probe cheap while making "primary works"
+                    # mean "primary works *with tools*".
+                    _probe_tools = [{
+                        'type': 'function',
+                        'function': {
+                            'name': 'probe',
+                            'description': (
+                                'Availability probe. Do not call it; answer with plain text.'
+                            ),
+                            'parameters': {'type': 'object', 'properties': {}},
+                        },
+                    }]
                     try:
                         _probe_llm = LLMClient(model_config=_primary_config)
+                        # Single attempt: the probe is a health check, not the
+                        # user's request. The default retry ladder would stall
+                        # the whole turn behind exponential backoff whenever the
+                        # primary is down; the per-model timeout still applies.
+                        _probe_llm.max_retries = 0
                         with llm_lock:
                             _probe = _probe_llm.chat_completion(
                                 messages=[{'role': 'user', 'content': 'Ping'}],
-                                tools=None, temperature=0.0,
-                                enable_thinking=False, max_tokens=10,
+                                tools=_probe_tools, temperature=0.0,
+                                enable_thinking=False, max_tokens=16,
                             )
                         if _probe.get('success'):
                             # Primary is healthy -- clear flag, use primary
@@ -929,6 +1050,16 @@ def run_tool_loop(agent: Dict[str, Any],
                             _logger.info(
                                 "%s primary model recovered -- cleared fallback flag",
                                 agent_id)
+                        elif _probe.get('error_type') == 'request_shape_error':
+                            # Deterministic: the primary rejects tool-shaped
+                            # requests. Clearing the flag would flap straight
+                            # back into the same rejection, so keep it and say
+                            # why loudly instead of pretending the primary is
+                            # healthy.
+                            _logger.warning(
+                                "%s primary rejects tool-shaped requests [request_shape_error] "
+                                "— keeping the fallback flag; request shape must be fixed first: %s",
+                                agent_id, _probe.get('error_detail', ''))
                     except Exception:
                         pass
 
@@ -973,6 +1104,13 @@ def run_tool_loop(agent: Dict[str, Any],
 
     # Create LLMClient with resolved model config.
     llm = LLMClient(model_config=agent_model_config) if agent_model_config else llm_client
+    # The ratio is a property of the model's tokenizer and template, so a seed
+    # from another model says nothing about this one.
+    _budget_calibration = None
+    if _calibration_seed and _calibration_seed[1] == str(getattr(llm, 'model', '') or ''):
+        _budget_calibration = _calibration_seed[0]
+    _budget_stub_through = None
+    _sent_local_tokens = 0
     # Reuse the conversation id as the OpenCode Go/Zen session so repeated
     # turns in the same conversation share routing/prompt-cache state. Only
     # set on a per-loop client to avoid mutating the shared fallback client.
@@ -1274,7 +1412,7 @@ def run_tool_loop(agent: Dict[str, Any],
         _effective_tools = _prune_tools(tools, _iteration) if tools else None
         _active_context_threshold = resolve_soft_token_threshold(
             ACTIVE_CONTEXT_SOFT_TOKENS,
-            (agent_model_config or {}).get('context_window'),
+            (agent_model_config or {}).get('context_window') or _global_context_window,
             ACTIVE_CONTEXT_CAPACITY_PERCENT,
         )
         try:
@@ -1368,15 +1506,25 @@ def run_tool_loop(agent: Dict[str, Any],
         # an independently planned payload.
         from backend.agent_runtime.request_budget import plan_request
         _required_choice = _required_tool if _required_tool_pending else None
+        _cfg_primary = agent_model_config or {}
+        # The value really sent to the provider (post thinking-doubling / retry
+        # budget), shared by the planner and the generation_timeout retry.
+        _planned_max_tokens = _retry_output_cap or effective_output_tokens(
+            _cfg_primary.get('max_tokens'), bool(_cfg_primary.get('thinking')),
+            _enable_thinking_this_call, _cfg_primary.get('thinking_budget'))
         _budget_plan = plan_request(
             _request.messages, _request.tools, tool_choice=_required_choice,
-            context_window=(agent_model_config or {}).get('context_window'),
-            max_tokens=(agent_model_config or {}).get('max_tokens'),
+            context_window=_cfg_primary.get('context_window') or _global_context_window,
+            max_tokens=_planned_max_tokens,
             thinking_budget=((agent_model_config or {}).get('thinking_budget')
                              if _enable_thinking_this_call else 0),
             safety_margin=REQUEST_BUDGET_SAFETY_MARGIN,
             enforce=REQUEST_BUDGET_MODE == 'enforced',
+            calibration=_budget_calibration,
+            stub_through=_budget_stub_through,
         )
+        _budget_stub_through = _budget_plan.stub_through
+        _sent_local_tokens = _budget_plan.local_tokens
         event_stream.emit('llm_request_budget', {
             'agent_id': agent_id, 'session_id': session_id, 'attempt': _iteration,
             'mode': REQUEST_BUDGET_MODE, 'path': _request.path,
@@ -1434,7 +1582,37 @@ def run_tool_loop(agent: Dict[str, Any],
                     'timeline': timeline, 'error': True,
                 })
                 return _protocol_msg, tool_trace, timeline
-            return ("The current request exceeds this model's safe context budget and cannot be reduced without removing required context.", tool_trace, timeline)
+            # Unplannable request for a size/configuration reason. Persist the
+            # explanation and emit final_answer: returning a bare string here
+            # left the caller with a turn that ended without any reply.
+            _budget_msg = _budget_failure_message(_budget_plan)
+            _budget_dur = round(time.time() - _loop_start_time, 1)
+            _logger.error(
+                'request_budget unplannable session=%s path=%s diagnostic=%s '
+                'estimated_tokens=%d input_budget=%d capacity=%d '
+                'output_reserve=%d',
+                session_id, _request.path, _budget_plan.diagnostic,
+                _budget_plan.estimated_tokens, _budget_plan.input_budget,
+                _budget_plan.capacity, _budget_plan.output_reserve)
+            db.add_chat_message(session_id, 'assistant', _budget_msg,
+                                agent_id=db_agent_id,
+                                metadata={'error': True,
+                                          'budget_error': _budget_plan.diagnostic,
+                                          'timeline': timeline,
+                                          'thinking_duration': _budget_dur})
+            chatlog.append({'type': 'error', 'session_id': session_id,
+                            'content': _budget_msg,
+                            'metadata': {'error': True,
+                                         'budget_error': _budget_plan.diagnostic}})
+            chatlog.append({'type': 'turn_end', 'session_id': session_id,
+                            'thinking_duration': _budget_dur})
+            event_stream.emit('final_answer', {
+                'agent_id': agent_id, 'session_id': session_id,
+                'external_user_id': external_user_id, 'channel_id': channel_id,
+                'answer': _budget_msg, 'tool_trace': tool_trace,
+                'timeline': timeline, 'error': True,
+            })
+            return _budget_msg, tool_trace, timeline
         if REQUEST_BUDGET_MODE == 'enforced':
             _request = _request.derive(messages=_budget_plan.messages, tools=_budget_plan.tools,
                                        path='budget_' + _budget_plan.stage)
@@ -1450,12 +1628,13 @@ def run_tool_loop(agent: Dict[str, Any],
                     tools=_request.tools,
                     temperature=None,
                     enable_thinking=_enable_thinking_this_call,
-                    max_tokens=None,
+                    max_tokens=_retry_output_cap,
                     log_file=llm_log_path,
                     tool_choice=_required_choice,
                     **({'stream_callback': _thinking_stream} if _thinking_stream else {}),
                 )
             result = _run_interruptible(_chat_call, stop_event)
+        _retry_output_cap = None   # the reduced budget applies to the retry call only
         if result is _STOPPED:
             result = {'success': False, 'error_type': 'stopped'}
         if _thinking_stream:
@@ -1558,35 +1737,73 @@ def run_tool_loop(agent: Dict[str, Any],
 
             # Auto-retry on timeout: LLM was likely still reasoning
             if error_type in ('request_timeout', 'generation_timeout') and timeout_retries < max_timeout_retries:
-                timeout_retries += 1
-                _logger.warning("%s detected — auto-retry %d/%d with continue prompt", error_type, timeout_retries, max_timeout_retries)
+                # A generation_timeout means chain-of-thought ate the whole output
+                # budget. Another full generation is only worth it when the
+                # provider will actually receive "thinking off"; otherwise the
+                # identical request just burns the same budget again. Decide this
+                # before mutating any state, and skip straight to the fallback
+                # chain when the switch is unrepresentable (Kanban #928).
+                _gt_can_disable_thinking = True
+                if error_type == 'generation_timeout':
+                    try:
+                        _gt_can_disable_thinking = bool(llm.supports_thinking_toggle())
+                    except Exception:
+                        _gt_can_disable_thinking = False
+                if not _gt_can_disable_thinking:
+                    _logger.warning(
+                        "generation_timeout on %s (%s) — provider cannot express "
+                        "thinking-off on the wire (no chat-template support); "
+                        "skipping the duplicate retry and going straight to fallback",
+                        getattr(llm, 'provider', '') or '?',
+                        getattr(llm, 'model', '') or '?')
+                else:
+                    timeout_retries += 1
+                    _logger.warning("%s detected — auto-retry %d/%d with continue prompt", error_type, timeout_retries, max_timeout_retries)
 
-                # For generation_timeout, preserve partial reasoning in timeline
-                partial = result.get('response', {})
-                if isinstance(partial, dict):
-                    choices = partial.get('choices', [{}])
-                    if choices:
-                        partial_msg = choices[0].get('message', {})
-                        partial_reasoning = partial_msg.get('reasoning_content') or partial_msg.get('reasoning') or ''
-                        partial_content = partial_msg.get('content', '')
-                        if partial_reasoning:
-                            timeline.append({"type": "thinking", "content": partial_reasoning})
-                        if partial_content:
-                            _partial_msg: Dict[str, Any] = {"role": "assistant", "content": partial_content}
+                    # For generation_timeout, preserve partial reasoning in timeline
+                    partial = result.get('response', {})
+                    if isinstance(partial, dict):
+                        choices = partial.get('choices', [{}])
+                        if choices:
+                            partial_msg = choices[0].get('message', {})
+                            partial_reasoning = partial_msg.get('reasoning_content') or partial_msg.get('reasoning') or ''
+                            partial_content = partial_msg.get('content', '')
                             if partial_reasoning:
-                                _partial_msg["reasoning_content"] = partial_reasoning
-                            messages.append(_partial_msg)
+                                timeline.append({"type": "thinking", "content": partial_reasoning})
+                            if partial_content:
+                                _partial_msg: Dict[str, Any] = {"role": "assistant", "content": partial_content}
+                                if partial_reasoning:
+                                    _partial_msg["reasoning_content"] = partial_reasoning
+                                messages.append(_partial_msg)
 
-                messages.append({"role": "assistant", "content": ""})
-                messages.append({"role": "user", "content": "[SYSTEM] Your previous response timed out. Please continue where you left off and provide your answer."})
+                    messages.append({"role": "assistant", "content": ""})
+                    if error_type == 'generation_timeout':
+                        # The model spent its whole output budget reasoning and never
+                        # answered. Keep the SAME output budget: the model still needs
+                        # room to answer, and disabling thinking is what shortens the
+                        # chain-of-thought. Shrinking the cap only shortened the retry
+                        # (4096 -> 2048 in the incident) without changing the CoT
+                        # (Kanban #928).
+                        if _planned_max_tokens:
+                            _retry_output_cap = _planned_max_tokens
+                        _thinking_budget_aborted = True   # enable_thinking=False from now on
+                        _logger.warning(
+                            "generation_timeout retry: keeping output budget %s, thinking disabled on the wire",
+                            _planned_max_tokens)
+                        messages.append({"role": "user", "content": (
+                            "[SYSTEM] Your previous response used its entire output budget on "
+                            "reasoning and produced no answer. Stop analysing: give your answer, "
+                            "or call the tool you need, right now, briefly.")})
+                    else:
+                        messages.append({"role": "user", "content": "[SYSTEM] Your previous response timed out. Please continue where you left off and provide your answer."})
 
-                event_stream.emit('llm_retry', {
-                    'agent_id': agent_id, 'session_id': session_id,
-                    'external_user_id': external_user_id, 'channel_id': channel_id,
-                    'retry_count': timeout_retries, 'max_retries': max_timeout_retries,
-                    'error_type': error_type,
-                })
-                continue
+                    event_stream.emit('llm_retry', {
+                        'agent_id': agent_id, 'session_id': session_id,
+                        'external_user_id': external_user_id, 'channel_id': channel_id,
+                        'retry_count': timeout_retries, 'max_retries': max_timeout_retries,
+                        'error_type': error_type,
+                    })
+                    continue
 
             # llm_error / unknown_error get zero retries inside the LLM client
             # (non-transient classification).  But providers occasionally return
@@ -1747,18 +1964,45 @@ def run_tool_loop(agent: Dict[str, Any],
             _fallback_succeeded = False
             _fallback_vision_stripped = False
             from backend.agent_runtime import explorer as _explorer
-            _fallback_model = _explorer.fallback_model(agent) or db.get_agent_fallback_model(agent_id)
+            # An agent's (or explorer's) own fallbacks are the only ones tried.
+            # Agents on the global default model walk the global chain in order.
+            _fallback_candidates = []
+            if _session_model_override:
+                # A one-off session on another model walks the fallbacks it was given with that model.
+                _fallback_candidates = _session_override_fallbacks(_session_data, _session_model_override)
+            if not _fallback_candidates:
+                _fallback_candidates = _explorer.fallback_models(agent)
+            if not _fallback_candidates:
+                _agent_fallback = db.get_agent_fallback_model(agent_id)
+                _fallback_candidates = [_agent_fallback] if _agent_fallback else []
             _using_global_fallback = False
-            if not _fallback_model and _using_global_default_model:
-                _global_fallback_id = db.get_setting('default_model_fallback_id', '')
-                _global_fallback = db.get_model_by_id(_global_fallback_id) if _global_fallback_id else None
-                if _global_fallback and _global_fallback.get('enabled', True):
-                    _fallback_model = _global_fallback
-                    _using_global_fallback = True
-            if _fallback_model:
+            if not _fallback_candidates and _using_global_default_model:
+                from backend.default_model_chain import get_fallback_models as _chain_models
+                _primary_id = (db.get_default_model() or {}).get('id')
+                _fallback_candidates = [
+                    _m for _m in _chain_models(db) if _m.get('id') != _primary_id]
+                _using_global_fallback = bool(_fallback_candidates)
+            for _fallback_model in _fallback_candidates:
                 _logger.warning(
                     "Primary model failed [%s] for agent %s — attempting fallback model %s (%s)",
                     error_type, agent_id, _fallback_model.get('name'), _fallback_model.get('model_name'))
+                # A request-shape rejection is deterministic and applies to the
+                # primary only (e.g. Google requires thought_signature on
+                # replayed functionCall parts, other providers do not). Saying
+                # "switching to fallback" would imply a transient outage; say
+                # what actually happened so the user is not left believing the
+                # primary works (Kanban #933).
+                if error_type == 'request_shape_error':
+                    _fallback_user_message = (
+                        'The primary model cannot handle tool calls with this request shape '
+                        'and rejected the request. The fallback model is serving this turn only; '
+                        'the primary model will be retried next turn.')
+                elif _using_global_fallback:
+                    _fallback_user_message = (
+                        'Default model failed. Switching to its fallback model...')
+                else:
+                    _fallback_user_message = (
+                        'Primary model failed. Switching to fallback model...')
                 event_stream.emit('llm_fallback', {
                     'agent_id': agent_id, 'session_id': session_id,
                     'external_user_id': external_user_id, 'channel_id': channel_id,
@@ -1766,9 +2010,11 @@ def run_tool_loop(agent: Dict[str, Any],
                     'fallback_model': _fallback_model.get('name'),
                     'restored_from_state': False,
                     'global_default_fallback': _using_global_fallback,
-                    'user_message': ('Default model failed. Switching to its fallback model...'
-                                     if _using_global_fallback else
-                                     'Primary model failed. Switching to fallback model...'),
+                    # ``reason`` lets consumers tell an outage failover from a
+                    # deterministic request-shape failover without parsing text.
+                    'reason': ('request_shape_error'
+                               if error_type == 'request_shape_error' else 'primary_failure'),
+                    'user_message': _fallback_user_message,
                 })
                 try:
                     _fallback_config = _build_model_config(_fallback_model)
@@ -1817,7 +2063,11 @@ def run_tool_loop(agent: Dict[str, Any],
                         _fallback_request.messages, _fallback_request.tools,
                         tool_choice=_fallback_choice,
                         context_window=_fallback_config.get('context_window'),
-                        max_tokens=_fallback_config.get('max_tokens'),
+                        max_tokens=effective_output_tokens(
+                            _fallback_config.get('max_tokens'),
+                            bool(_fallback_config.get('thinking')),
+                            _enable_thinking_this_call,
+                            _fallback_config.get('thinking_budget')),
                         thinking_budget=(_fallback_config.get('thinking_budget')
                                          if _enable_thinking_this_call else 0),
                         safety_margin=REQUEST_BUDGET_SAFETY_MARGIN,
@@ -1873,23 +2123,38 @@ def run_tool_loop(agent: Dict[str, Any],
                         llm = _fallback_llm
                         result = _fallback_result
                         _request = _fallback_request
+                        _sent_local_tokens = _fallback_plan.local_tokens
                         _fallback_succeeded = True
                         if not _session_model_override:
                             # Persist the fallback model ID to agent_state (per-agent and global-default
                             # fallbacks alike) so Agent State, /model and /state report the model in use.
                             # The next turn probes the primary and clears this once it recovers.
-                            try:
-                                _as_raw = db.get_agent_state(agent_id)
-                                _as = json.loads(_as_raw) if _as_raw else {}
-                                _as['active_fallback_model_id'] = _fallback_model.get('id')
-                                db.upsert_agent_state(json.dumps(_as), agent_id=agent_id)
+                            #
+                            # EXCEPTION: a request-shape rejection is deterministic and
+                            # belongs to the *conversation shape sent to the primary*, not
+                            # to a dead primary. Persisting would advertise the fallback
+                            # (Agent State UI, /model) while the defect is still unfixed, so
+                            # keep this turn's failover only and retry the primary next turn
+                            # (Kanban #933).
+                            if error_type == 'request_shape_error':
                                 _logger.info(
-                                    "Persisted fallback model %s to agent_state for agent %s",
+                                    "Not persisting fallback model %s for agent %s — primary rejected the "
+                                    "request shape [request_shape_error]; the fallback serves this turn only",
                                     _fallback_model.get('model_name'), agent_id)
-                            except Exception as _ase:
-                                _logger.warning(
-                                    "Failed to persist fallback to agent_state for agent %s: %s",
-                                    agent_id, _ase)
+                            else:
+                                try:
+                                    _as_raw = db.get_agent_state(agent_id)
+                                    _as = json.loads(_as_raw) if _as_raw else {}
+                                    _as['active_fallback_model_id'] = _fallback_model.get('id')
+                                    db.upsert_agent_state(json.dumps(_as), agent_id=agent_id)
+                                    _logger.info(
+                                        "Persisted fallback model %s to agent_state for agent %s",
+                                        _fallback_model.get('model_name'), agent_id)
+                                except Exception as _ase:
+                                    _logger.warning(
+                                        "Failed to persist fallback to agent_state for agent %s: %s",
+                                        agent_id, _ase)
+                        break
                     else:
                         _fb_err = _fallback_result.get('error_type', 'unknown')
                         _logger.error(
@@ -1902,6 +2167,8 @@ def run_tool_loop(agent: Dict[str, Any],
                             'fallback_model': _fallback_model.get('name'),
                             'fallback_error': _fb_err,
                         })
+                        if _fb_err == 'stopped':
+                            break
                 except Exception as _fe:
                     _logger.error(
                         "Fallback model exception for agent %s: %s", agent_id, _fe)
@@ -1924,7 +2191,10 @@ def run_tool_loop(agent: Dict[str, Any],
                         "Troubleshooting: https://evonic.dev/troubleshooting/agent-vision/"
                     )
                 else:
-                    error_msg = _humanize_llm_error(error_detail)
+                    # Structured error_type wins over substring guessing: a
+                    # generation_timeout is reasoning/output-budget exhaustion,
+                    # never a context-length problem.
+                    error_msg = _humanize_llm_error(error_detail, error_type=error_type)
                 _err_dur = round(time.time() - _loop_start_time, 1)
                 db.add_chat_message(session_id, 'assistant', error_msg, agent_id=db_agent_id,
                                     metadata={"error": True, "timeline": timeline, "thinking_duration": _err_dur})
@@ -1988,6 +2258,8 @@ def run_tool_loop(agent: Dict[str, Any],
             _last_provider_prompt_tokens = max(0, int(_reported_prompt)) or None
         except (TypeError, ValueError):
             _last_provider_prompt_tokens = None
+        if _last_provider_prompt_tokens and _sent_local_tokens:
+            _budget_calibration = _last_provider_prompt_tokens / _sent_local_tokens
         _cu_prompt = _reported_prompt
         _cu_estimated = False
         if _cu_prompt <= 0:
@@ -2007,6 +2279,7 @@ def run_tool_loop(agent: Dict[str, Any],
                     'model': (result.get('request_payload') or {}).get('model') or _request.model,
                     'provider': _request.provider,
                     'estimated': _cu_estimated,
+                    'estimate_ratio': _budget_calibration,
                     'effective_request': _request.metrics(),
                     'active_context': _active_projection.metrics(),
                     'ts': int(time.time()),
@@ -2476,14 +2749,27 @@ def run_tool_loop(agent: Dict[str, Any],
                     except Exception as _e:
                         _logger.warning("Intermediate send error: %s", _e)
 
+        # Some agents (the KB organizer) run on small-context models and pile
+        # up many parallel Reads in one step. Keep only the first N calls, BEFORE
+        # the assistant message is stored, so history stays consistent and the
+        # model simply sees fewer results and asks again for the rest.
+        _max_calls = int(agent.get('max_tool_calls_per_turn') or 0)
+        if _max_calls and len(tool_calls) > _max_calls:
+            _logger.warning("Dropping %d tool call(s) over the per-turn cap of %d (agent=%s)",
+                            len(tool_calls) - _max_calls, _max_calls, agent_id)
+            tool_calls = tool_calls[:_max_calls]
+
         # Sanitize tool_calls before storing in conversation history.
         # If any arguments string is too large or invalid JSON, replace it with a
         # stub — otherwise llama.cpp will choke on it when we send the history back.
+        # The copy is a JSON round-trip, which keeps provider extension fields
+        # (e.g. Google's extra_content.thought_signature) intact; `default=str`
+        # keeps a non-JSON value from raising and losing the whole call.
         _MAX_ARGS_CHARS = MAX_TOOL_RESULT_CHARS  # reuse same ceiling as tool results
         sanitized_tool_calls = []
         for _tc in tool_calls:
             _raw_args = _tc.get('function', {}).get('arguments', '')
-            _tc_copy = json.loads(json.dumps(_tc))  # deep copy via JSON round-trip
+            _tc_copy = json.loads(json.dumps(_tc, default=str))  # deep copy via JSON round-trip
             if len(_raw_args) > _MAX_ARGS_CHARS:
                 _tc_copy['function']['arguments'] = json.dumps(
                     {'__truncated__': True, 'original_length': len(_raw_args),
@@ -2491,12 +2777,21 @@ def run_tool_loop(agent: Dict[str, Any],
                 )
             sanitized_tool_calls.append(_tc_copy)
 
-        # Save the assistant message with tool calls
+        # Save the assistant message with tool calls.
+        # Store the sanitized copy (not the raw list) so what the DB replays on a
+        # later turn is byte-identical to what this turn sends to the provider —
+        # Gemini rejects a replayed functionCall whose extension fields differ
+        # from what it emitted (Kanban #932).
         _tc_meta = {"reasoning_content": reasoning_text} if reasoning_text else None
-        db.add_chat_message(session_id, 'assistant', content, tool_calls=tool_calls, agent_id=db_agent_id, metadata=_tc_meta)
+        db.add_chat_message(session_id, 'assistant', content, tool_calls=sanitized_tool_calls, agent_id=db_agent_id, metadata=_tc_meta)
         # Write intermediate content + individual tool_call entries to chatlog
         if content:
-            chatlog.append({'type': 'intermediate', 'session_id': session_id, 'content': content})
+            _im_entry = {'type': 'intermediate', 'session_id': session_id, 'content': content}
+            # The chat UI keeps intermediate text inside the reasoning trail; this flag
+            # records that the turn forwarded it as a message, so a reload looks the same.
+            if agent.get('send_intermediate_responses'):
+                _im_entry['metadata'] = {'send_intermediate_responses': True}
+            chatlog.append(_im_entry)
         for _tc in tool_calls:
             _fn = _tc.get('function', {})
             try:
@@ -2527,6 +2822,7 @@ def run_tool_loop(agent: Dict[str, Any],
         _parse_failed = {}
         _tool_records = []       # [(tc, fn_name, args, pt)]
         _parallel_indices = set()
+        _batch_tool_keys = []    # keys of THIS batch, for post-force-stop judging
 
         for tc_idx, tc in enumerate(tool_calls):
             fn_name = tc['function']['name']
@@ -2675,6 +2971,7 @@ def run_tool_loop(agent: Dict[str, Any],
                 # Contribute to loop-detection window
                 _tool_call_key = f"{fn_name}|"
                 _tool_call_window.append(_tool_call_key)
+                _batch_tool_keys.append(_tool_call_key)
                 continue
 
             # --- Obtain tool_result ---
@@ -3199,29 +3496,7 @@ def run_tool_loop(agent: Dict[str, Any],
             # Catches loops even when other tools are interleaved between repeats.
             _tool_call_key = f"{fn_name}|{json.dumps(args, sort_keys=True, default=str)}"
             _tool_call_window.append(_tool_call_key)
-            if _post_force_stop_tool_count > 0:
-                _post_force_stop_tool_count += 1
-                if _post_force_stop_tool_count > 3:
-                    _logger.error("LLM still calling tools after force-stop — hard terminating")
-                    error_msg = "LLM Error: Agent continued calling tools after loop-detection force-stop. Terminated."
-                    _pfs_dur = round(time.time() - _loop_start_time, 1)
-                    db.add_chat_message(session_id, 'assistant', error_msg, agent_id=db_agent_id,
-                                        metadata={"error": True, "timeline": timeline,
-                                                  "thinking_duration": _pfs_dur})
-                    chatlog.append({'type': 'error', 'session_id': session_id, 'content': error_msg,
-                                    'metadata': {'error': True, 'thinking_duration': _pfs_dur}})
-                    chatlog.append({'type': 'turn_end', 'session_id': session_id, 'thinking_duration': _pfs_dur})
-                    # Emit final_answer so auto-forward (e.g. sub-agent → parent) still fires
-                    # on this hard-stop exit path, mirroring the LLM-error and duplicate-text
-                    # exits above. Without this, the delegator never learns the sub-agent died.
-                    event_stream.emit('final_answer', {
-                        'agent_id': agent_id, 'session_id': session_id,
-                        'external_user_id': external_user_id, 'channel_id': channel_id,
-                        'answer': error_msg, 'tool_trace': tool_trace, 'timeline': timeline,
-                        'error': True,
-                    })
-                    _end_tool_batch(agent_id, session_id)
-                    return {"text": error_msg, "error": True}, tool_trace, timeline
+            _batch_tool_keys.append(_tool_call_key)
 
             if _tool_call_window.count(_tool_call_key) >= 5 and not _tool_args_force_stop_injected:
                 _logger.warning("Loop detected (%d/10 calls in window: %s) — injecting force-stop",
@@ -3229,18 +3504,32 @@ def run_tool_loop(agent: Dict[str, Any],
                 _qm_loop_msg = _qm_check_loop(
                     _tool_call_window, fn_name, args,
                     monitor=_quality_monitor)
+                _force_stop_text = _qm_loop_msg or (
+                    f"[SYSTEM] URGENT: You have called the tool '{fn_name}' with the same "
+                    f"arguments {_tool_call_window.count(_tool_call_key)} times in the last "
+                    f"{len(_tool_call_window)} tool calls. STOP and revert to the state where "
+                    f"you started. Review your previous results and provide your FINAL answer."
+                )
                 messages.append({
                     "role": "user",
-                    "content": _qm_loop_msg or (
-                        f"[SYSTEM] URGENT: You have called the tool '{fn_name}' with the same "
-                        f"arguments {_tool_call_window.count(_tool_call_key)} times in the last "
-                        f"{len(_tool_call_window)} tool calls. STOP and revert to the state where "
-                        f"you started. Review your previous results and provide your FINAL answer."
-                    ),
+                    "content": _force_stop_text,
                 })
                 _tool_args_force_stop_injected = True
                 _any_force_stop_injected = True
-                _post_force_stop_tool_count = 1
+                # Judge the batch this injection lands in as "not yet answered",
+                # then require the offending key to persist across consecutive
+                # batches before terminating (see loop_guard).
+                _post_force_stop_supervisor.on_force_stop(_tool_call_key)
+                # Persist the injection so the audit trail explains why the turn
+                # was steered (previously it only existed inside `messages`).
+                db.add_chat_message(session_id, 'system', _force_stop_text,
+                                    agent_id=db_agent_id,
+                                    metadata={"force_stop": True,
+                                              "trigger": _tool_call_key})
+                chatlog.append({'type': 'system', 'session_id': session_id,
+                                'content': _force_stop_text,
+                                'metadata': {'force_stop': True,
+                                             'trigger': _tool_call_key}})
 
         # The parallel pool is always cleaned up by the bounded collector.
 
@@ -3248,6 +3537,41 @@ def run_tool_loop(agent: Dict[str, Any],
         # they land after this batch's tool_output rows.
         if _end_tool_batch(agent_id, session_id):
             _logger.debug('Flushed deferred chatlog echoes session=%s', session_id)
+
+        # --- Post-force-stop supervision (batch granularity) ---
+        # The stop instruction is a single LLM message; the model answers it with
+        # a whole new batch (often 2-4 parallel calls). Only a tool|args pattern
+        # that PERSISTS across consecutive batches proves the model ignored the
+        # stop. A batch without any repeated pattern resets the counter, so an
+        # agent that starts doing real work is never terminated for it.
+        # `repeated_keys` keeps the old protection for a loop that simply moved
+        # to a different tool+args after the stop.
+        _repeated_keys = {
+            _k for _k in set(_batch_tool_keys)
+            if _tool_call_window.count(_k) >= 5
+        }
+        if _post_force_stop_supervisor.evaluate_batch(_batch_tool_keys, _repeated_keys):
+            _logger.error("LLM still calling tools after force-stop — hard terminating (%s)",
+                          _post_force_stop_supervisor.describe())
+            error_msg = "LLM Error: Agent continued calling tools after loop-detection force-stop. Terminated."
+            _pfs_dur = round(time.time() - _loop_start_time, 1)
+            db.add_chat_message(session_id, 'assistant', error_msg, agent_id=db_agent_id,
+                                metadata={"error": True, "timeline": timeline,
+                                          "thinking_duration": _pfs_dur,
+                                          "force_stop": _post_force_stop_supervisor.describe()})
+            chatlog.append({'type': 'error', 'session_id': session_id, 'content': error_msg,
+                            'metadata': {'error': True, 'thinking_duration': _pfs_dur}})
+            chatlog.append({'type': 'turn_end', 'session_id': session_id, 'thinking_duration': _pfs_dur})
+            # Emit final_answer so auto-forward (e.g. sub-agent → parent) still fires
+            # on this hard-stop exit path, mirroring the LLM-error and duplicate-text
+            # exits above. Without this, the delegator never learns the sub-agent died.
+            event_stream.emit('final_answer', {
+                'agent_id': agent_id, 'session_id': session_id,
+                'external_user_id': external_user_id, 'channel_id': channel_id,
+                'answer': error_msg, 'tool_trace': tool_trace, 'timeline': timeline,
+                'error': True,
+            })
+            return {"text": error_msg, "error": True}, tool_trace, timeline
 
         # Count this as one tool iteration (what the user sees as "iterations")
         _iteration += 1

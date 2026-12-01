@@ -15,27 +15,56 @@ window.settingsGeneral = {
         this._renderPresets();
 
         try {
-            const [general, models, defaultModel, classifier, cmpModel, decisionProfiles] = await Promise.all([
+            const [general, models, defaultModel, classifier, cmpModel, decisionProfiles, decisionDefaults] = await Promise.all([
                 apiGet("/api/settings/general"),
                 ModelsCache.get(),
                 apiGet("/api/settings/default-model").catch(() => null),
                 apiGet("/api/settings/task-classifier").catch(() => null),
                 apiGet("/api/settings/cmp-model").catch(() => null),
                 apiGet("/api/admin/decision-profiles").catch(() => ({profiles: []})),
+                apiGet("/api/admin/decision-default-models").catch(() => ({model_ids: []})),
             ]);
             if (!general || general.error) {
                 throw new Error((general && general.error) || "Failed to load settings");
             }
             this._fill(general);
+            const vision = this._getVisionChain();
+            if (vision) {
+                vision.setModels(models);
+                vision.setValue({
+                    mainId: general.vision_model_id || "",
+                    fallbackIds: Array.isArray(general.vision_fallback_model_ids)
+                        ? general.vision_fallback_model_ids
+                        : [general.vision_fallback_model_id, general.vision_fallback_model_2_id],
+                });
+            }
+            const chain = this._getModelChain();
+            if (chain) {
+                chain.setModels(models);
+                chain.setValue({
+                    mainId: defaultModel && defaultModel.model ? defaultModel.model.id : "",
+                    fallbackIds: Array.isArray(general.default_model_fallback_ids)
+                        ? general.default_model_fallback_ids
+                        : (general.default_model_fallback_id ? [general.default_model_fallback_id] : []),
+                });
+            }
+            const kbChain = this._getKbOrganizerChain();
+            if (kbChain) {
+                kbChain.setModels(models);
+                kbChain.setValue({
+                    mainId: general.kb_organizer_model_id || "",
+                    fallbackIds: general.kb_organizer_fallback_model_ids || [],
+                });
+            }
+            const decisionChain = this._getDecisionChain();
+            if (decisionChain) {
+                decisionChain.setModels(models);
+                const [mainId, ...fallbackIds] = decisionDefaults.model_ids || [];
+                decisionChain.setValue({ mainId: mainId || "", fallbackIds });
+            }
             await this._loadTwoFactorAuth();
             await this._loadEvonetJoin();
             this._populateModelSelects(models, {
-                defaultModelId: defaultModel && defaultModel.model ? defaultModel.model.id : "",
-                defaultModelFallbackId: general.default_model_fallback_id || "",
-                visionModelId: general.vision_model_id || "",
-                visionFallbackModelId: general.vision_fallback_model_id || "",
-                visionFallbackModel2Id: general.vision_fallback_model_2_id || "",
-                kbOrganizerModelId: general.kb_organizer_model_id || "",
                 classifierModelId: classifier ? classifier.model_id || "" : "",
                 cmpModelId: cmpModel ? cmpModel.model_id || "" : "",
                 taskDecisionProfile: this._profile(decisionProfiles.profiles, "agent.task_complexity"),
@@ -243,6 +272,121 @@ window.settingsGeneral = {
         });
     },
 
+    /* ---- Default model chain (ModelChain component) ---- */
+    _modelChain: null,
+
+    _getModelChain() {
+        if (this._modelChain) return this._modelChain;
+        const root = document.getElementById("default-model-chain");
+        if (!root || !window.ModelChain) return null;
+        this._modelChain = new ModelChain(root, {
+            eligible: (model) => !!model.enabled,
+            onSave: async ({ mainId, fallbackIds }) => {
+                const res = await apiPost("/api/settings/batch", {
+                    settings: { default_model_id: mainId, default_model_fallback_ids: fallbackIds },
+                });
+                if (!res || res.success === false) throw new Error((res && res.error) || "Save failed");
+                if (res.errors && res.errors.length) throw new Error(res.errors.join("; "));
+                const r = res.results || {};
+                return {
+                    mainId: r.default_model_id || mainId,
+                    fallbackIds: Array.isArray(r.default_model_fallback_ids)
+                        ? r.default_model_fallback_ids : fallbackIds,
+                };
+            },
+        });
+        return this._modelChain;
+    },
+
+    _visionChain: null,
+
+    _getVisionChain() {
+        if (this._visionChain) return this._visionChain;
+        const root = document.getElementById("vision-model-chain");
+        if (!root || !window.ModelChain) return null;
+        this._visionChain = new ModelChain(root, {
+            mainLabel: "Primary",
+            mainEmptyText: "Auto-detect (first vision-capable model)",
+            requireMain: false,
+            eligible: (model) => !!model.enabled && !!model.vision_supported,
+            ineligibleLabel: "No vision",
+            onSave: async ({ mainId, fallbackIds }) => {
+                const res = await apiPost("/api/settings/batch", {
+                    settings: { vision_model_id: mainId, vision_fallback_model_ids: fallbackIds },
+                });
+                if (!res || res.success === false) throw new Error((res && res.error) || "Save failed");
+                if (res.errors && res.errors.length) throw new Error(res.errors.join("; "));
+                const r = res.results || {};
+                return {
+                    mainId: "vision_model_id" in r ? r.vision_model_id : mainId,
+                    fallbackIds: Array.isArray(r.vision_fallback_model_ids)
+                        ? r.vision_fallback_model_ids : fallbackIds,
+                };
+            },
+        });
+        return this._visionChain;
+    },
+
+    _decisionChain: null,
+
+    _getDecisionChain() {
+        if (this._decisionChain) return this._decisionChain;
+        const root = document.getElementById("decision-model-chain");
+        if (!root || !window.ModelChain) return null;
+        this._decisionChain = new ModelChain(root, {
+            requireMain: false,
+            mainEmptyText: "Not set",
+            // Only decision models belong in this chain; without it the picker
+            // lists chat LLMs that can never be selected.
+            kind: "decision",
+            eligible: (model) => !!model.enabled && model.type === "decision",
+            ineligibleLabel: "Not a decision model",
+            onSave: async ({ mainId, fallbackIds }) => {
+                const res = await apiPut("/api/admin/decision-default-models", {
+                    model_ids: [mainId, ...fallbackIds].filter(Boolean),
+                });
+                if (!res || res.success === false) {
+                    const err = res && res.error;
+                    throw new Error((err && err.message) || "Save failed");
+                }
+                const [savedMain, ...savedFallbacks] = res.model_ids || [];
+                return { mainId: savedMain || "", fallbackIds: savedFallbacks };
+            },
+        });
+        return this._decisionChain;
+    },
+
+    _kbOrganizerChain: null,
+
+    _getKbOrganizerChain() {
+        if (this._kbOrganizerChain) return this._kbOrganizerChain;
+        const root = document.getElementById("kb-organizer-model-chain");
+        if (!root || !window.ModelChain) return null;
+        this._kbOrganizerChain = new ModelChain(root, {
+            mainLabel: "Organizer",
+            mainEmptyText: "Agent's own model",
+            requireMain: false,
+            eligible: (model) => !!model.enabled,
+            onSave: async ({ mainId, fallbackIds }) => {
+                const res = await apiPost("/api/settings/batch", {
+                    settings: {
+                        kb_organizer_model_id: mainId,
+                        kb_organizer_fallback_model_ids: fallbackIds,
+                    },
+                });
+                if (!res || res.success === false) throw new Error((res && res.error) || "Save failed");
+                if (res.errors && res.errors.length) throw new Error(res.errors.join("; "));
+                const r = res.results || {};
+                return {
+                    mainId: "kb_organizer_model_id" in r ? r.kb_organizer_model_id : mainId,
+                    fallbackIds: Array.isArray(r.kb_organizer_fallback_model_ids)
+                        ? r.kb_organizer_fallback_model_ids : fallbackIds,
+                };
+            },
+        });
+        return this._kbOrganizerChain;
+    },
+
     _profile(profiles, key) {
         return (profiles || []).find((profile) => profile.profile_key === key) || null;
     },
@@ -253,12 +397,6 @@ window.settingsGeneral = {
             return el ? el.value : "";
         };
         return {
-            defaultModelId: val("default-model-select"),
-            defaultModelFallbackId: val("default-model-fallback-select"),
-            visionModelId: val("vision-model-select"),
-            visionFallbackModelId: val("vision-fallback-model-select"),
-            visionFallbackModel2Id: val("vision-fallback-model-2-select"),
-            kbOrganizerModelId: val("kb-organizer-model-select"),
             classifierModelId: val("task-classifier-model-select"),
             cmpModelId: val("cmp-model-select"),
             taskDecisionProfile: this._profileFromSelect("agent.task_complexity", "task-classifier-decision-model-select"),
@@ -308,38 +446,14 @@ window.settingsGeneral = {
             "Use legacy CMP classifier",
             "decision",
         );
-        fill("default-model-select", models, current.defaultModelId, "— Select model —");
-        fill(
-            "default-model-fallback-select",
-            enabled,
-            current.defaultModelFallbackId,
-            "None / disabled",
-        );
-        fill(
-            "vision-model-select",
-            enabled.filter((m) => m.vision_supported),
-            current.visionModelId,
-            "Auto-detect (first vision-capable model)",
-        );
-        const visionModels = enabled.filter((m) => m.vision_supported);
-        fill(
-            "vision-fallback-model-select",
-            visionModels,
-            current.visionFallbackModelId,
-            "No fallback",
-        );
-        fill(
-            "vision-fallback-model-2-select",
-            visionModels,
-            current.visionFallbackModel2Id,
-            "No fallback",
-        );
-        fill(
-            "kb-organizer-model-select",
-            enabled,
-            current.kbOrganizerModelId,
-            "Use agent’s default model",
-        );
+        const chain = this._getModelChain();
+        if (chain) chain.setModels(models);
+        const vision = this._getVisionChain();
+        if (vision) vision.setModels(models);
+        const kbChain = this._getKbOrganizerChain();
+        if (kbChain) kbChain.setModels(models);
+        const decisionChain = this._getDecisionChain();
+        if (decisionChain) decisionChain.setModels(models);
         fill(
             "task-classifier-model-select",
             models,

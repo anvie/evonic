@@ -235,3 +235,178 @@ def test_deltas_arrive_progressively_over_a_real_socket(chunked):
     assert len(stamps) == 4
     assert stamps[-1] - stamps[0] > 0.3
     assert stamps[0] < 0.3
+
+
+def test_reasoning_only_stream_is_cut_at_the_limit_as_length_with_no_content():
+    # 3 chars ~ 1 token: 10 frames x 30 chars = ~100 tokens of reasoning, limit 30
+    resp = FakeStreamResponse(
+        [chunk({'reasoning_content': 'x' * 30}) for _ in range(10)] +
+        [chunk({'content': 'never reached'}, finish='stop'), 'data: [DONE]'])
+    out = _consume_openai_stream(resp, reasoning_only_abort_tokens=30)
+    choice = out['choices'][0]
+    assert choice['finish_reason'] == 'length'
+    assert choice['message']['content'] == ''
+    assert len(choice['message']['reasoning_content']) < 300   # stopped early
+    assert resp.closed
+
+
+def test_reasoning_limit_does_not_cut_a_stream_that_already_answers():
+    resp = FakeStreamResponse(
+        [chunk({'content': 'Hi'})] +
+        [chunk({'reasoning_content': 'x' * 30}) for _ in range(10)] +
+        [chunk({}, finish='stop'), 'data: [DONE]'])
+    out = _consume_openai_stream(resp, reasoning_only_abort_tokens=30)
+    assert out['choices'][0]['finish_reason'] == 'stop'
+    assert not resp.closed
+
+
+def test_reasoning_limit_zero_disables_the_guard():
+    resp = FakeStreamResponse(
+        [chunk({'reasoning_content': 'x' * 30}) for _ in range(10)] +
+        [chunk({'content': 'ok'}, finish='stop'), 'data: [DONE]'])
+    out = _consume_openai_stream(resp, reasoning_only_abort_tokens=0)
+    assert out['choices'][0]['message']['content'] == 'ok'
+
+
+def test_effective_output_tokens_caps_thinking_doubling_but_keeps_small_budgets():
+    from backend.llm_client import effective_output_tokens as eff
+    assert eff(4096, True, True, 0) == 8192            # small budget: still doubled
+    assert eff(16384, True, True, 0) == 32768
+    assert eff(64000, True, True, 0) == 64000          # large budget: never doubled (was 128000)
+    assert eff(64000, True, True, 8192) == 64000       # explicit thinking_budget: untouched
+    assert eff(4096, True, False, 0) == 4096           # thinking disabled for this call
+    assert eff(4096, False, True, 0) == 4096
+    assert eff(None, True, True, 0) is None
+
+
+# ── provider extension fields on tool calls (Kanban #932) ────────────────────
+# Gemini thinking models return ``extra_content.google.thought_signature`` on a
+# tool call and reject the follow-up request (HTTP 400, "Function call is
+# missing a thought_signature") when the replayed functionCall lost it. The
+# parser must carry every unknown tool-call key through, and history sent to a
+# non-owning provider must drop it again.
+
+SIGNATURE = (
+    "wYgVKmo5QO8cejvqZTYfWADou8Ka8vtyCLt7JuCQPic=GVC/rMkVwDqEAir6gfacAVlOa3/qy7yoZjZx4lGyPcE=QiiXGzOGSbJ2"
+    "12qKYtpasAb1aV5pwy9n/m426Anz4H8=diXBpl/Bp2OB4SLbyPvNJiraNYbhxbwhsib17rNw2As=pnpF8ZKJ2mj2JcnablpcY+js"
+    "c55hoUPnDUddS83Tg2M=ZhYfj3OuLDn1l7z3JeWgtaubxc9lK1zqIgBtldyey7k=RQIITzuBBD4JwUwzpfCMB/QFlbWwQkpIADYD"
+    "vdgGYm8=S38ksge/gbCaa0cVZ/95SPoCo1dGDIpPNBFlLOwzu2A=S8OaPEwi2PjLVIQwSBL0oEb1Npu7UJhwpnVRJg7rwWc=sScS"
+)
+
+
+def _extension_delta(**overrides):
+    tool_call = {
+        "index": 0,
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "get_time", "arguments": "{}"},
+        "extra_content": {"google": {"thought_signature": SIGNATURE}},
+    }
+    tool_call.update(overrides)
+    return chunk({"tool_calls": [tool_call]})
+
+
+def test_stream_parser_keeps_provider_tool_call_extensions():
+    resp = FakeStreamResponse([
+        _extension_delta(),
+        chunk({}, finish="tool_calls"),
+        "data: [DONE]",
+    ])
+    calls = _consume_openai_stream(resp)["choices"][0]["message"]["tool_calls"]
+    assert calls[0]["extra_content"]["google"]["thought_signature"] == SIGNATURE
+    # the extension is a top-level field, never folded into the function payload
+    assert calls[0]["function"] == {"name": "get_time", "arguments": "{}"}
+
+
+def test_stream_parser_keeps_unknown_tool_call_keys_generically():
+    resp = FakeStreamResponse([
+        _extension_delta(x_vendor_trace={"span": "abc"}),
+        chunk({}, finish="tool_calls"),
+        "data: [DONE]",
+    ])
+    call = _consume_openai_stream(resp)["choices"][0]["message"]["tool_calls"][0]
+    assert call["x_vendor_trace"] == {"span": "abc"}
+
+
+def test_stream_parser_merges_a_signature_split_across_deltas_once():
+    half = len(SIGNATURE) // 2
+    resp = FakeStreamResponse([
+        _extension_delta(function={"name": "get_time", "arguments": ""},
+                         extra_content={"google": {"thought_signature": SIGNATURE[:half]}}),
+        chunk({"tool_calls": [{
+            "index": 0,
+            "function": {"arguments": "{}"},
+            "extra_content": {"google": {"thought_signature": SIGNATURE[half:]}},
+        }]}),
+        chunk({}, finish="tool_calls"),
+        "data: [DONE]",
+    ])
+    calls = _consume_openai_stream(resp)["choices"][0]["message"]["tool_calls"]
+    assert len(calls) == 1
+    assert calls[0]["extra_content"]["google"]["thought_signature"] == SIGNATURE
+    assert calls[0]["function"] == {"name": "get_time", "arguments": "{}"}
+
+
+def test_stream_parser_does_not_duplicate_a_resent_extension_frame():
+    resp = FakeStreamResponse([
+        _extension_delta(),
+        _extension_delta(function={"name": "", "arguments": ""}),
+        chunk({}, finish="tool_calls"),
+        "data: [DONE]",
+    ])
+    calls = _consume_openai_stream(resp)["choices"][0]["message"]["tool_calls"]
+    assert calls[0]["extra_content"]["google"]["thought_signature"] == SIGNATURE
+    assert calls[0]["function"]["name"] == "get_time"
+
+
+def _extension_messages():
+    return [{
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "get_time", "arguments": "{}"},
+            "extra_content": {"google": {"thought_signature": SIGNATURE}},
+        }],
+    }]
+
+
+def test_strip_foreign_tool_call_extensions_drops_google_field_for_non_owner():
+    from backend.llm_client import strip_foreign_tool_call_extensions
+
+    messages = _extension_messages()
+    out = strip_foreign_tool_call_extensions(messages, "deepseek")
+    assert "extra_content" not in out[0]["tool_calls"][0]
+    assert out[0]["tool_calls"][0]["function"] == {"name": "get_time", "arguments": "{}"}
+    # the caller's message list is never mutated
+    assert "extra_content" in messages[0]["tool_calls"][0]
+
+
+def test_strip_foreign_tool_call_extensions_keeps_owner_fields_untouched():
+    from backend.llm_client import strip_foreign_tool_call_extensions
+
+    messages = _extension_messages()
+    out = strip_foreign_tool_call_extensions(messages, "google-gemini")
+    assert out[0] is messages[0]
+    assert out[0]["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == SIGNATURE
+
+
+def test_strip_foreign_tool_call_extensions_honours_per_message_owner():
+    from backend.llm_client import strip_foreign_tool_call_extensions
+
+    messages = _extension_messages()
+    messages[0]["tool_call_provider"] = "google"
+    # The message says who produced the call, so switching the target model is
+    # not a reason to drop it.
+    out = strip_foreign_tool_call_extensions(messages, "deepseek")
+    assert "extra_content" in out[0]["tool_calls"][0]
+
+
+def test_provider_family_detects_gemini_by_model_name_behind_a_router():
+    from backend.llm_client import provider_family
+
+    assert provider_family("openrouter", "google/gemini-4-neon") == "google"
+    assert provider_family("google-gemini", "gemini-4-neon") == "google"
+    assert provider_family("custom", "deepseek-v4-flash") == "custom"
+    assert provider_family(None, None) == "unknown"

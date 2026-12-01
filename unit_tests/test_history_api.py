@@ -372,3 +372,60 @@ class TestHistoryDetailModelEditUI:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class TestRunLogDownload:
+    """Test /api/run/<id>/log endpoint (zip of logs/eval/<run-id>)"""
+
+    @pytest.fixture
+    def log_dir(self, monkeypatch, tmp_path):
+        import config
+        monkeypatch.setattr(config, 'BASE_DIR', str(tmp_path))
+        return tmp_path / 'logs' / 'eval'
+
+    def test_downloads_run_log_directory_as_zip(self, log_dir):
+        import io
+        import zipfile
+        from app import app
+
+        run_id = db.create_evaluation_run("test-model-log-download")
+        run_dir = log_dir / str(run_id)
+        run_dir.mkdir(parents=True)
+        (run_dir / '_run_meta.json').write_text('{"run_id": %d}' % run_id)
+        (run_dir / 'math_L1_001.json').write_text('{"prompt": "1+1"}')
+
+        with app.test_client() as client:
+            _auth(client)
+            response = client.get(f'/api/run/{run_id}/log')
+            assert response.status_code == 200
+            assert f'evaluation-run-{run_id}-logs.zip' in response.headers['Content-Disposition']
+
+            names = zipfile.ZipFile(io.BytesIO(response.data)).namelist()
+            assert sorted(names) == [f'{run_id}/_run_meta.json', f'{run_id}/math_L1_001.json']
+
+    def test_run_without_log_directory_is_404(self, log_dir):
+        from app import app
+
+        run_id = db.create_evaluation_run("test-model-log-missing")
+        with app.test_client() as client:
+            _auth(client)
+            assert client.get(f'/api/run/{run_id}/log').status_code == 404
+
+    def test_requires_authentication(self, log_dir):
+        from app import app
+
+        run_id = db.create_evaluation_run("test-model-log-auth")
+        (log_dir / str(run_id)).mkdir(parents=True)
+        with app.test_client() as client:
+            assert client.get(f'/api/run/{run_id}/log').status_code in (401, 302)
+
+    def test_detail_page_shows_button_only_when_log_files_exist(self, log_dir):
+        from app import app
+
+        run_id = db.create_evaluation_run("test-model-log-button")
+        link = f'/api/run/{run_id}/log'.encode()
+        with app.test_client() as client:
+            _auth(client)
+            assert link not in client.get(f'/history/{run_id}').data
+            (log_dir / str(run_id)).mkdir(parents=True)
+            assert link in client.get(f'/history/{run_id}').data

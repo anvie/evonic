@@ -18,28 +18,79 @@ import uuid
 import wave
 
 
-def _load_providers():
-    """Import the skill's providers package by path.
+_PROVIDERS_MODULE = "skill_text_to_speech_providers"
+_PROVIDERS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "providers")
+# Names this module uses from the providers package.  They are rebound in place
+# whenever the package is reloaded, so long-lived callers always reach the code
+# that is currently on disk.
+_PROVIDER_EXPORTS = ("AudioArtifact", "SpeechGenerationError", "SpeechRequest", "SafeErrorCode", "provider_registry")
+_PROVIDERS_LOCK = threading.Lock()
+_providers_signature: tuple | None = None
+
+
+def _provider_sources(directory: str) -> tuple:
+    """Identify the providers package sources as (file, mtime, size) tuples."""
+    try:
+        names = sorted(name for name in os.listdir(directory) if name.endswith(".py"))
+    except OSError:
+        return ()
+    signature = []
+    for name in names:
+        try:
+            stat = os.stat(os.path.join(directory, name))
+        except OSError:
+            continue
+        signature.append((name, stat.st_mtime_ns, stat.st_size))
+    return tuple(signature)
+
+
+def _load_providers(force: bool = False):
+    """Import the skill's providers package by path, refreshed when it changes.
 
     Evonic loads this file as skill_tools_<skill>.generate_speech (a single
-    package level), so relative imports beyond it fail.
+    package level), so relative imports beyond it fail.  The package is kept in
+    ``sys.modules`` so repeated calls stay cheap, but its source files are
+    re-checked on every call: editing a provider (for example elevenlabs.py)
+    must take effect in a running Evonic process without a full restart, just
+    like edits to this tool module itself do.
     """
-    name = "skill_text_to_speech_providers"
-    module = sys.modules.get(name)
-    if module is not None:
+    global _providers_signature
+    directory = _PROVIDERS_DIR
+    module = sys.modules.get(_PROVIDERS_MODULE)
+    if module is not None and not force and _provider_sources(directory) == _providers_signature:
         return module
-    directory = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "providers")
-    spec = importlib.util.spec_from_file_location(
-        name, os.path.join(directory, "__init__.py"), submodule_search_locations=[directory],
-    )
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    try:
-        spec.loader.exec_module(module)
-    except Exception:
-        sys.modules.pop(name, None)
-        raise
-    return module
+    with _PROVIDERS_LOCK:
+        module = sys.modules.get(_PROVIDERS_MODULE)
+        signature = _provider_sources(directory)
+        if module is not None and not force and signature == _providers_signature:
+            return module
+        spec = importlib.util.spec_from_file_location(
+            _PROVIDERS_MODULE, os.path.join(directory, "__init__.py"), submodule_search_locations=[directory],
+        )
+        fresh = importlib.util.module_from_spec(spec)
+        # Cached submodules (registry, elevenlabs, ...) would otherwise be reused
+        # by the relative imports below and the reload would be a no-op.
+        stale = {name: sys.modules.pop(name) for name in list(sys.modules)
+                 if name == _PROVIDERS_MODULE or name.startswith(f"{_PROVIDERS_MODULE}.")}
+        sys.modules[_PROVIDERS_MODULE] = fresh
+        try:
+            spec.loader.exec_module(fresh)
+        except Exception:
+            for name in [key for key in sys.modules if key.startswith(_PROVIDERS_MODULE)]:
+                sys.modules.pop(name, None)
+            sys.modules.update(stale)
+            if module is None:
+                raise
+            # A half-finished edit must not break speech generation: keep serving
+            # the last working package until the sources import cleanly again.
+            logging.getLogger(__name__).warning(
+                "text_to_speech provider reload failed; keeping the previously loaded providers",
+                exc_info=True,
+            )
+            return module
+        _providers_signature = signature
+        globals().update({name: getattr(fresh, name) for name in _PROVIDER_EXPORTS})
+        return fresh
 
 
 _providers = _load_providers()
@@ -269,6 +320,8 @@ def execute(agent: dict, args: dict) -> dict:
     """Synthesize speech through one configured provider and return artifact metadata."""
     characters = 0
     try:
+        # Cheap mtime check: provider edits apply to this already-running process.
+        _load_providers()
         from backend.skills_manager import skills_manager
 
         config = skills_manager.get_skill_config("text-to-speech")

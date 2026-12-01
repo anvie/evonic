@@ -891,6 +891,15 @@ export function buildTimelineEntry(ev, isActive) {
         $summary = $('<span class="text-[11px] text-gray-400 truncate max-w-[780px]">').text(ev.message || `Mencoba ulang... (${ev.retry_count}/${ev.max_retries})`);
         $detail = null;
 
+    } else if (ev.type === 'fallback') {
+        borderClass = 'border-amber-400'; icon = uiIcon('retry', 14); label = 'Fallback Model'; labelClass = 'text-amber-600'; spinnerColor = '#f59e0b';
+        const _fbName = ev.fallback_model ? `: ${ev.fallback_model}` : '';
+        $summary = $('<span class="text-[11px] text-amber-600 truncate max-w-[780px]">').text(
+            (ev.restored_from_state ? 'Using fallback model' : 'Switched to fallback model') + _fbName);
+        $detail = ev.primary_error
+            ? $('<pre class="whitespace-pre-wrap dark:text-gray-200 break-words text-[11px] text-gray-700">').text(`Primary model failed: ${ev.primary_error}`)
+            : null;
+
     } else {
         return null;
     }
@@ -1309,6 +1318,15 @@ export function buildMessageBubble(role, content, opts = {}, cfg = {}) {
             'background': 'transparent'
         });
         $bubble.find('em').css('color', '#6b8e6b');
+        // A failed command (the server only prints a non-zero exit code) offers
+        // a hand-off: the page quotes it into the composer for the user to send.
+        const $exit = $bubble.find('em').filter((_, el) => /^\(exit code -?\d+\)$/.test(el.textContent)).last();
+        if ($exit.length && typeof cfg.onAskAgent === 'function') {
+            $exit.after(' ', $('<button type="button">').text('ask agent to check')
+                .attr('title', 'Quote this command and its output in the message box')
+                .css({ 'margin-left': '0.5rem', 'font-size': '0.75rem', 'color': '#4fb34f', 'text-decoration': 'underline', 'cursor': 'pointer' })
+                .on('click', () => cfg.onAskAgent(content)));
+        }
         $bubble.find('img').each(function() {
             const $img = $(this);
             _wrapImageWithDownload($img);

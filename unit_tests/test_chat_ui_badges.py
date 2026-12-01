@@ -54,4 +54,18 @@ def test_replay_forwards_safety_provenance():
 def test_cache_buster_bumped():
     for template in ('agent_detail.html', 'sessions.html'):
         src = _read('templates', template)
-        assert "filename='js/chat-ui.js') }}?v=80" in src, template
+        assert "filename='js/chat-ui.js') }}?v=84" in src, template
+
+
+def test_plan_preview_sanitizes_markdown():
+    """Plan files are agent/user-written; their HTML must not reach innerHTML raw."""
+    src = _read('templates', 'agent_detail.html')
+    body = src[src.index('function renderPlanPreview'):src.index('function switchPlanTab')]
+    assert 'sanitize(marked.parse(md))' in body
+    assert 'innerHTML = marked.parse' not in body
+
+
+def test_sanitize_is_exported_to_window_by_bundle():
+    """Page scripts call sanitize() as a global; the IIFE bundle must export it."""
+    assert 'window.sanitize = sanitize;' in _read('static', 'js', 'chat-ui.js')
+    assert 'window.sanitize = sanitize;' in _read('static', 'js', 'chat-ui', 'index.js')

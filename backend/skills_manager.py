@@ -18,6 +18,7 @@ import tempfile
 import importlib.util
 from typing import Dict, Any, List, Optional
 
+from backend.model_chain_vars import check_model_list, normalize_chains, parse_model_list, read_legacy_chain
 from backend.zip_validator import copytree_ignore
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -26,7 +27,7 @@ CONFIG_PATH = os.path.join(SKILLS_DIR, 'config.json')
 
 # Core skills that power the Explore agent. They cannot be uninstalled or
 # disabled: explorer provides the Explore() tool, direxplorer provides the
-# read-only Grep/Read/Glob worker tools the explorer sub-agent depends on.
+# read-only Grep/Glob worker tools the explorer sub-agent depends on.
 CORE_SKILL_IDS = {"explorer", "direxplorer"}
 
 
@@ -39,6 +40,9 @@ def _load_global_config() -> Dict[str, Any]:
             return json.load(f)
     except (json.JSONDecodeError, IOError):
         return {}
+
+
+_parse_model_list = parse_model_list
 
 
 class SkillsManager:
@@ -461,8 +465,15 @@ class SkillsManager:
                         config[v['name']] = float(stored) if '.' in stored else int(stored)
                     except ValueError:
                         pass
+                elif var_type == 'model_list':
+                    try:
+                        config[v['name']] = _parse_model_list(stored)
+                    except (ValueError, TypeError):
+                        config[v['name']] = []
                 else:
                     config[v['name']] = stored
+        read_legacy_chain(variables, config,
+                          lambda name: db.get_setting(f'skill_config:{skill_id}:{name}') is not None)
         return config
 
     def set_skill_config(self, skill_id: str, values: Dict[str, Any]) -> Dict[str, Any]:
@@ -497,16 +508,20 @@ class SkillsManager:
                         if not isinstance(parsed, dict):
                             raise ValueError('expected a JSON object')
                     clean[name] = text
+                elif var_type == 'model_list':
+                    clean[name] = check_model_list(val, var_def)
                 else:
                     clean[name] = str(val)
             except (ValueError, TypeError):
                 return {'error': f'Invalid value for {var_def.get("label", name)}: expected {var_type}'}
 
+        normalize_chains(variables, clean)
+
         # Save to DB
         from models.db import db
         for name, val in clean.items():
             key = f'skill_config:{skill_id}:{name}'
-            db.set_setting(key, str(val))
+            db.set_setting(key, json.dumps(val) if isinstance(val, list) else str(val))
         return {'success': True, 'config': self.get_skill_config(skill_id)}
 
     def find_tool_backend_path(self, tool_name: str, skill_id: str = None) -> Optional[str]:

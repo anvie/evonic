@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from evaluator.test_classes import get_test_class
 from evaluator.llm_client import llm_client
 from evaluator.scoring import scoring_engine
+from evaluator.points import definition_hash, attach_level_points, calculate_points, run_score
 from evaluator.domain_evaluators import get_evaluator
 from evaluator.test_loader import test_loader
 from evaluator.test_manager import test_manager
@@ -40,6 +41,22 @@ def _build_evaluation_llm_client():
 
 # Maximum iterations for multi-turn tool calling (configurable via EVAL_MAX_TOOL_ITERATIONS env var)
 MAX_TOOL_ITERATIONS = config.EVAL_MAX_TOOL_ITERATIONS
+
+# Hard cap on turns for tool-calling tests (a test may set its own max_tool_turns).
+# A run that is still calling tools at the cap is stopped and its score is penalised.
+TOOL_CALLING_MAX_TURNS = 50
+MAX_TURNS_PENALTY = 0.5
+
+# Project files the mocked file tools (bash, read_file, write_file, runpy,
+# str_replace) share within one run, so a write is visible to a later read.
+DEFAULT_WORKSPACE = {
+    "app.py": "from flask import Flask, request\nfrom auth import authenticate\nfrom discount import calculate_discount\n\napp = Flask(__name__)\n\n@app.route(\"/login\", methods=[\"POST\"])\ndef login():\n    data = request.get_json()\n    if authenticate(data[\"username\"], data[\"password\"]):\n        return {\"status\": \"ok\"}\n    return {\"status\": \"unauthorized\"}, 401\n\nif __name__ == \"__main__\":\n    app.run(debug=True)",
+    "auth.py": "import hashlib\n\nUSERS = {\"admin\": \"8c6976e5b5410415bde908bd4dee15dfb167a9c873fc4bb8a81f6f2ab448a918\"}\n\ndef authenticate(username, password):\n    hashed = hashlib.sha256(password.encode()).hexdigest()\n    return USERS.get(username) == hashed",
+    "discount.py": "def calculate_discount(price, percent):\n    # Menghitung harga akhir setelah diskon persen.\n    # BUG: percent dalam satuan persen sehingga harus dibagi 100.\n    return price - (price * percent)\n\ndef apply_bulk_discount(prices, percent):\n    return [calculate_discount(p, percent) for p in prices]",
+    "utils.py": "def format_currency(amount):\n    return \"Rp \" + format(amount, \",.0f\").replace(\",\", \".\")\n\ndef slugify(text):\n    return text.lower().strip().replace(\" \", \"-\")",
+    "models.py": "class Product:\n    def __init__(self, name, price):\n        self.name = name\n        self.price = price",
+    "requirements.txt": "flask\n",
+}
 
 
 class EvaluationEngine:
@@ -282,6 +299,16 @@ class EvaluationEngine:
                     final_status = "completed"
                 test_logger.finalize_run(status=final_status)
 
+    def recalculate_run_totals(self, run_id: int, domains: list, model_name: str = None):
+        """Rebuild level rows, point totals and overall_score after results changed (replay, resume)."""
+        if model_name:
+            self.model_name = model_name
+        self._recalculate_all_level_scores(run_id, domains)
+        db.refresh_run_points(run_id)
+        rows = [{"domain": r["domain"], "score": r["score"], "status": r["status"]}
+                for r in db.get_test_results(run_id)]
+        db.set_run_overall_score(run_id, scoring_engine.calculate_overall_score(rows))
+
     def _recalculate_all_level_scores(self, run_id: int, domains: list):
         """Recalculate all level scores from individual_test_results.
         
@@ -313,7 +340,7 @@ class EvaluationEngine:
                         level=level,
                         score=r.get('score', 0.0),
                         status=r.get('status', 'failed'),
-                        weight=1.0,
+                        weight=r.get('weight') or 1.0,
                         details=json.loads(r['details']) if r.get('details') else {}
                     )
                     test_results.append(tr)
@@ -911,7 +938,7 @@ class EvaluationEngine:
                     lines.append(f"{prefix}- {item}")
         return "\n".join(lines)
 
-    def _execute_python_mock(self, py_code: str, args: dict):
+    def _execute_python_mock(self, py_code: str, args: dict, workspace: dict = None):
         """Execute Python mock response via exec() with AST-based sandboxing.
 
         Before execution, the code is parsed and validated against a denylist
@@ -965,6 +992,8 @@ class EvaluationEngine:
         _dt.datetime.strptime('2000-01-01', '%Y-%m-%d')
         namespace = {
             'args': args,
+            # Mutable files shared by the mocked file tools within one run.
+            'workspace': workspace if workspace is not None else {},
             'math': math,
             'json': json,
             're': __import__('re'),
@@ -1039,6 +1068,7 @@ class EvaluationEngine:
 
         # Initialize variables for tool calling
         loop_result = None
+        max_turns = None
         tools = None
         
         self._log(f'')
@@ -1067,6 +1097,8 @@ class EvaluationEngine:
         evaluator_id = test.get('evaluator_id', '')
         uses_tool_evaluator = evaluator_id == 'tool_call'
         has_registry_tools = len(registry_tools) > 0
+        vault_ctx = None  # set below for tests that run the real tools against a temp vault
+        eval_expected = expected
 
         if domain == "tool_calling" or has_embedded_tools or uses_tool_evaluator or has_registry_tools:
             # Start with registry tools (if any)
@@ -1113,8 +1145,20 @@ class EvaluationEngine:
             if no_mock_tools:
                 self._log(f'[TOOLS] No-mock (real backend): {sorted(no_mock_tools)}')
 
+            if test.get('vault'):
+                # Real tools against a real temp vault: nothing is mocked.
+                vault_ctx = self._vault_setup(test, test_id)
+                no_mock_tools = {t["function"]["name"] for t in tools}
+                mock_responses = {}
+
             # Run tool calling loop
-            loop_result = self._run_tool_calling_loop(prompt, tools, mock_responses, system_prompt=system_prompt, mock_response_types=mock_response_types, no_mock_tools=no_mock_tools, run_llm_client=_client)
+            capped = not vault_ctx and (domain == "tool_calling" or uses_tool_evaluator)
+            max_turns = (test.get('max_tool_turns') or TOOL_CALLING_MAX_TURNS) if capped else None
+            try:
+                loop_result = self._run_tool_calling_loop(prompt, tools, mock_responses, system_prompt=system_prompt, mock_response_types=mock_response_types, no_mock_tools=no_mock_tools, run_llm_client=_client, vault_ctx=vault_ctx, max_turns=max_turns)
+            finally:
+                if vault_ctx:
+                    self._vault_finish(vault_ctx)
 
             duration_ms = loop_result["total_duration_ms"]
             total_tokens = loop_result["total_tokens"]
@@ -1130,7 +1174,11 @@ class EvaluationEngine:
             # Build response content
             all_tool_calls = loop_result["all_tool_calls"]
             final_response = loop_result["final_response"]
-            if evaluator_id == 'tool_call':
+            if vault_ctx:
+                # The organizer's answer is its summary; the evaluator also gets the vault diff and trajectory.
+                response_content = final_response
+                eval_expected = {**(expected or {}), "_run": self._vault_run_record(vault_ctx, loop_result, final_response)}
+            elif evaluator_id == 'tool_call':
                 # tool_call evaluator scores which tools were called
                 response_content = json.dumps({"tool_calls": all_tool_calls}, indent=2) if all_tool_calls else final_response
             else:
@@ -1195,23 +1243,33 @@ class EvaluationEngine:
         if evaluator_config and evaluator_config.type in ('custom', 'regex', 'hybrid'):
             custom_eval = CustomEvaluator(evaluator_config.to_dict(), llm_client_override=self.evaluation_llm_client)
             self._log(f'[EVAL] Using custom evaluator: {evaluator_config.name} (type: {evaluator_config.type})')
-            result = custom_eval.evaluate(response_content, expected, level)
+            result = custom_eval.evaluate(response_content, eval_expected, level)
         elif evaluator_id:
             # Use built-in evaluator type (tool_call, keyword, two_pass, sql_executor)
             evaluator = get_evaluator(domain, evaluator_type=evaluator_id)
             self._log(f'[EVAL] Using {evaluator.name} (type: {evaluator_id})')
-            result = evaluator.evaluate(response_content, expected, level)
+            result = evaluator.evaluate(response_content, eval_expected, level)
         else:
             # Fall back to domain default evaluator
             evaluator = get_evaluator(domain)
             self._log(f'[EVAL] Using {evaluator.name} (PASS2: {evaluator.uses_pass2})')
-            result = evaluator.evaluate(response_content, expected, level)
+            result = evaluator.evaluate(response_content, eval_expected, level)
         
         # Build details
         details = result.details if hasattr(result, 'details') else {}
         if not isinstance(details, dict):
             details = {"details": str(details)}
-        
+
+        # A tool-calling run still calling tools at the turn cap was stopped: penalise it.
+        if max_turns and loop_result and loop_result.get("stop_reason") == "max_turns":
+            result.score = result.score * MAX_TURNS_PENALTY
+            if result.status == 'passed' and result.score < 0.8:
+                result.status = 'failed'
+            details["max_turns_exceeded"] = True
+            details["max_turns"] = max_turns
+            details["max_turns_penalty"] = MAX_TURNS_PENALTY
+            self._log(f'[TOOL-LOOP] Hit the {max_turns}-turn cap; score x{MAX_TURNS_PENALTY}')
+
         # Add evaluator info
         if evaluator_config and evaluator_config.type == 'custom':
             details["evaluator"] = f"custom:{evaluator_config.name}"
@@ -1263,7 +1321,10 @@ class EvaluationEngine:
             duration_ms=duration_ms,
             model_name=model_name,
             system_prompt=system_prompt,  # Save the resolved system prompt that was actually used
-            system_prompt_mode=test.get('system_prompt_mode', 'overwrite')  # Save the mode
+            system_prompt_mode=test.get('system_prompt_mode', 'overwrite'),  # Save the mode
+            weight=weight,
+            evaluator_id=test.get('evaluator_id'),
+            definition_hash=definition_hash({**test, 'level': level})
         )
         
         self._log(f'═══════════════════════════════════════════════════════════════')
@@ -1283,7 +1344,8 @@ class EvaluationEngine:
             duration_ms=duration_ms,
             tokens=total_tokens,
             model_name=model_name,
-            system_prompt=system_prompt
+            system_prompt=system_prompt,
+            weight=weight
         )
         
         return TestResult(
@@ -1313,6 +1375,7 @@ class EvaluationEngine:
         
         # Calculate run stats
         overall_score = scoring_engine.calculate_overall_score(results_dict)
+        totals = db.refresh_run_points(run_id)
         tok_per_sec = 0
         if self.total_duration_ms > 0:
             tok_per_sec = round(self.total_tokens / (self.total_duration_ms / 1000), 1)
@@ -1321,7 +1384,10 @@ class EvaluationEngine:
             "overall_score": overall_score,
             "total_tokens": self.total_tokens,
             "tok_per_sec": tok_per_sec,
-            "total_duration_ms": self.total_duration_ms
+            "total_duration_ms": self.total_duration_ms,
+            "total_points": totals['total'],
+            "max_points": totals['max_points'],
+            "by_domain": totals['by_domain'],
         }
 
         # Generate summary with full stats
@@ -1333,6 +1399,7 @@ class EvaluationEngine:
             total_tokens=self.total_tokens,
             total_duration_ms=self.total_duration_ms
         )
+        db.refresh_run_points(run_id)
     
     def _execute_js_mock(self, js_code: str, args: dict) -> dict:
         """Execute JavaScript mock response via node subprocess"""
@@ -1355,7 +1422,114 @@ class EvaluationEngine:
             self._log(f'[JS-MOCK] Exception: {str(e)}')
             return {"error": f"JS mock failed: {str(e)}"}
 
-    def _run_tool_calling_loop(self, prompt: str, tools: list, mock_responses: Dict[str, Any] = None, system_prompt: str = None, mock_response_types: Dict[str, str] = None, no_mock_tools: set = None, enable_planning: bool = True, run_llm_client=None) -> Dict[str, Any]:
+    # Per-step tool-call cap of the production KB organizer (memory_manager._KB_MAX_TOOL_CALLS_PER_TURN).
+    _VAULT_MAX_CALLS_PER_STEP = 2
+    _VAULT_DEFAULT_MAX_TURNS = 40
+
+    def _vault_setup(self, test: Dict[str, Any], test_id: str) -> Dict[str, Any]:
+        """Write test['vault']['files'] into a temp dir and build the agent dict the tools run as."""
+        import tempfile
+        root = tempfile.mkdtemp(prefix=f'evonic_vault_{test_id}_')
+        files = (test.get('vault') or {}).get('files') or {}
+        for rel, content in files.items():
+            dest = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, 'w', encoding='utf-8') as f:
+                f.write(content)
+        # Mirrors _spawn_kb_tidy's config: local backend, workspace = the vault, organizer caps on.
+        agent = {
+            'id': f'eval_{test_id}',
+            'session_id': f'eval-{test_id}',
+            'workspace': root,
+            'workplace_id': None,
+            'sandbox_enabled': 0,
+            'run_as_user': None,
+            'is_kb_organizer': True,
+            'max_tool_calls_per_turn': self._VAULT_MAX_CALLS_PER_STEP,
+        }
+        self._log(f'[VAULT] {len(files)} file(s) in {root}')
+        return {
+            'dir': root,
+            'agent': agent,
+            'before': self._vault_snapshot(root),
+            'after': None,
+            'max_calls': self._VAULT_MAX_CALLS_PER_STEP,
+            'max_turns': test.get('max_tool_turns') or self._VAULT_DEFAULT_MAX_TURNS,
+        }
+
+    # Tool args that carry a filesystem path.
+    _VAULT_PATH_ARGS = ('file_path', 'path', 'directory', 'dir')
+
+    @classmethod
+    def _vault_guard(cls, vault_ctx: Dict[str, Any], func_name: str, func_args: Any) -> Optional[Dict[str, Any]]:
+        """Return an error result if a tool call reaches outside the temp vault, else None.
+
+        The models under test are untrusted and the write tools run for real, so containment is
+        enforced here rather than trusted to the tools: resolve_workspace_path() passes absolute
+        paths outside the workspace through unchanged, despite its docstring.
+        """
+        if not isinstance(func_args, dict):
+            return None
+        root = os.path.realpath(vault_ctx['dir'])
+
+        def inside(p: str) -> bool:
+            p = os.path.expanduser(p)
+            if p == '/workspace' or p.startswith('/workspace/'):   # virtual prefix the real tools map to the workspace
+                p = p[len('/workspace'):].lstrip('/')
+            if not os.path.isabs(p):
+                p = os.path.join(root, p)
+            real = os.path.realpath(p)
+            return real == root or real.startswith(root + os.sep)
+
+        for key in cls._VAULT_PATH_ARGS:
+            v = func_args.get(key)
+            if isinstance(v, str) and v and not inside(v):
+                return {"error": "Access denied: path escapes workspace"}
+        pattern = func_args.get('pattern')
+        if func_name == 'Glob' and isinstance(pattern, str) and (
+                os.path.isabs(pattern) or pattern.startswith('~') or '..' in pattern.replace('\\', '/').split('/')):
+            return {"error": "Access denied: path escapes workspace"}
+        return None
+
+    @staticmethod
+    def _vault_snapshot(root: str) -> Dict[str, str]:
+        out = {}
+        for dirpath, _dirs, names in os.walk(root):
+            for name in names:
+                full = os.path.join(dirpath, name)
+                with open(full, 'r', encoding='utf-8', errors='replace') as f:
+                    out[os.path.relpath(full, root)] = f.read()
+        return out
+
+    def _vault_finish(self, vault_ctx: Dict[str, Any]) -> None:
+        """Snapshot the vault after the run, then delete the temp dir."""
+        import shutil
+        try:
+            vault_ctx['after'] = self._vault_snapshot(vault_ctx['dir'])
+        finally:
+            shutil.rmtree(vault_ctx['dir'], ignore_errors=True)
+
+    @staticmethod
+    def _vault_run_record(vault_ctx: Dict[str, Any], loop_result: Dict[str, Any], final_response: str) -> Dict[str, Any]:
+        calls = []
+        for turn in (loop_result or {}).get('conversation_log') or []:
+            results = turn.get('tool_results') or []
+            for i, tc in enumerate(turn.get('tool_calls') or []):
+                calls.append({
+                    'turn': turn.get('turn'),
+                    'name': tc.get('name'),
+                    'args': tc.get('arguments') or {},
+                    'result': results[i].get('result') if i < len(results) else None,
+                })
+        return {
+            'vault_before': vault_ctx['before'],
+            'vault_after': vault_ctx['after'] if vault_ctx['after'] is not None else vault_ctx['before'],
+            'tool_calls': calls,
+            'final': final_response or '',
+            'stop_reason': (loop_result or {}).get('stop_reason'),
+        }
+
+    def _run_tool_calling_loop(self, prompt: str, tools: list, mock_responses: Dict[str, Any] = None, system_prompt: str = None, mock_response_types: Dict[str, str] = None, no_mock_tools: set = None, enable_planning: bool = True, run_llm_client=None, vault_ctx: Dict[str, Any] = None, max_turns: int = None) -> Dict[str, Any]:
         """
         Run multi-turn tool calling loop with mock execution.
         
@@ -1385,6 +1559,15 @@ class EvaluationEngine:
 
         # Read max tool iterations from DB (respects web UI override)
         max_tool_iterations = int(db.get_setting('max_tool_iterations', str(MAX_TOOL_ITERATIONS)))
+        if vault_ctx:
+            # Vault tests mirror the production organizer: no plan, no duplicate-call
+            # shield, no state compaction, no forced answer — only the per-step cap.
+            max_tool_iterations = int(vault_ctx['max_turns'])
+            enable_planning = False
+
+        if max_turns:
+            max_tool_iterations = min(max_tool_iterations, int(max_turns))
+        workspace = dict(DEFAULT_WORKSPACE)
 
         messages = []
         if system_prompt:
@@ -1450,6 +1633,7 @@ class EvaluationEngine:
             )
             messages.append({"role": "user", "content": plan_msg})
 
+        stop_reason = 'max_turns'  # overwritten below when the loop ends any other way
         for iteration in range(max_tool_iterations):
             # Estimate prompt tokens from messages (rough: 1 token ≈ 4 chars)
             prompt_chars = sum(len(m.get("content", "") or "") for m in messages)
@@ -1487,6 +1671,7 @@ class EvaluationEngine:
                             turn_log["thinking"] = reasoning
                             thinking_content = thinking_content or reasoning
                 self._log(f'[TOOL-LOOP] Breaking due to LLM error after {iteration + 1} iterations')
+                stop_reason = f'llm_error:{error_type}'
                 conversation_log.append(turn_log)
                 break
 
@@ -1528,8 +1713,14 @@ class EvaluationEngine:
                 turn_log["response"] = response_content
                 conversation_log.append(turn_log)
                 self._log(f'[TOOL-LOOP] Final answer received (no more tool calls)')
+                stop_reason = 'final'
                 break
             
+            # Same per-step cap as llm_loop.py: extra calls are dropped before they run.
+            if vault_ctx and vault_ctx.get('max_calls') and len(tool_calls) > vault_ctx['max_calls']:
+                self._log(f'[TOOL-LOOP] Dropping {len(tool_calls) - vault_ctx["max_calls"]} tool call(s) over the per-step cap')
+                tool_calls = tool_calls[:vault_ctx['max_calls']]
+
             # Process tool calls
             self._log(f'[TOOL-LOOP] Got {len(tool_calls)} tool call(s)')
             iteration_has_new_call = False
@@ -1559,7 +1750,7 @@ class EvaluationEngine:
 
                 # --- Duplicate tool call detection ---
                 call_key = f"{func_name}:{json.dumps(func_args, sort_keys=True) if isinstance(func_args, dict) else func_args_str}"
-                if call_key in seen_tool_calls:
+                if call_key in seen_tool_calls and not vault_ctx:
                     cached_preview = seen_tool_calls[call_key]
                     result_str = (
                         f"[DUPLICATE SEARCH] You already searched this exact query. Previous top results:\n"
@@ -1587,8 +1778,13 @@ class EvaluationEngine:
                 if no_mock_tools and func_name in no_mock_tools:
                     from backend.tools.registry import ToolRegistry
                     _registry = ToolRegistry()
-                    _module = _registry._load_tool_module(func_name)
-                    if _module is None:
+                    _skill_id = 'direxplorer' if vault_ctx and func_name in ('Grep', 'Glob') else None
+                    _module = _registry._load_tool_module(func_name, skill_id=_skill_id)
+                    _escape = self._vault_guard(vault_ctx, func_name, func_args) if vault_ctx else None
+                    if _escape:
+                        mock_result_data = _escape
+                        self._log(f'[VAULT] blocked {func_name}: path escapes the vault')
+                    elif _module is None:
                         mock_result_data = {"error": f"No backend implementation for tool: {func_name}"}
                         self._log(f'[BACKEND] ERROR: no backend found for {func_name}')
                     elif not hasattr(_module, 'execute'):
@@ -1596,7 +1792,7 @@ class EvaluationEngine:
                         self._log(f'[BACKEND] ERROR: {func_name}.execute() not found')
                     else:
                         try:
-                            mock_result_data = _module.execute({}, func_args)
+                            mock_result_data = _module.execute(vault_ctx['agent'] if vault_ctx else {}, func_args)
                         except Exception as e:
                             mock_result_data = {"error": f"Backend execution error: {str(e)}"}
                             self._log(f'[BACKEND] ERROR executing {func_name}: {e}')
@@ -1604,7 +1800,8 @@ class EvaluationEngine:
                         "tool_call_id": tc_id,
                         "function_name": func_name,
                         "result": mock_result_data,
-                        "success": "error" not in mock_result_data
+                        "success": not (mock_result_data.get("error") if isinstance(mock_result_data, dict)
+                                  else str(mock_result_data).startswith("Error"))
                     }
                 elif mock_responses and func_name in mock_responses:
                     mock_value = mock_responses[func_name]
@@ -1614,7 +1811,7 @@ class EvaluationEngine:
                         mock_result_data = self._execute_js_mock(mock_value, func_args)
                         self._log(f'[MOCK] Executed JS mock for {func_name}')
                     elif mock_type == 'python' and isinstance(mock_value, str):
-                        mock_result_data = self._execute_python_mock(mock_value, func_args)
+                        mock_result_data = self._execute_python_mock(mock_value, func_args, workspace)
                         self._log(f'[MOCK] Executed Python mock for {func_name}')
                     else:
                         mock_result_data = mock_value
@@ -1709,6 +1906,7 @@ class EvaluationEngine:
                 consecutive_dupes += 1
                 if consecutive_dupes >= 2:
                     self._log(f'[TOOL-LOOP] Breaking: {consecutive_dupes} consecutive duplicate-only iterations')
+                    stop_reason = 'duplicate_loop'
                     break
 
             # --- Context management: State Machine compaction (zero LLM calls) ---
@@ -1721,7 +1919,7 @@ class EvaluationEngine:
             _STATE_MARKER = "## Agent State"
             prompt_chars = sum(len(m.get("content", "") or "") for m in messages)
             est_tokens = prompt_chars // 4
-            if est_tokens > COMPACT_THRESHOLD:
+            if est_tokens > COMPACT_THRESHOLD and not vault_ctx:
                 # --- Build state table from search history ---
                 table_lines = ["| # | Query | Top Results |", "|---|-------|-------------|"]
                 for i, (query, top_3) in enumerate(agent_state_searches, 1):
@@ -1782,7 +1980,7 @@ class EvaluationEngine:
                 self._log(f'[TOOL-LOOP] State compacted: {est_tokens}tok → ~{state_chars//4}tok ({len(agent_state_searches)} searches)')
                 self._log(f'[TOOL-LOOP] State:\n{state_content[:500]}...')
 
-        if not final_response and all_tool_calls:
+        if not final_response and all_tool_calls and not vault_ctx:
             self._log(f'[TOOL-LOOP] No final response yet — forcing output with agent state')
 
             # Build plan summary for forced output
@@ -1848,7 +2046,8 @@ class EvaluationEngine:
             "total_tokens": total_tokens,
             "thinking": thinking_content,
             "conversation_log": conversation_log,
-            "messages": messages
+            "messages": messages,
+            "stop_reason": stop_reason,
         }
     
     def _run_single_domain_level(self, run_id: int, model_name: str, domain_id: str,
@@ -2093,6 +2292,8 @@ class EvaluationEngine:
         # Count completed individual tests for accurate progress
         individual_results = db.get_individual_test_results(run_id)
         completed_tests = len(individual_results)
+        attach_level_points(matrix, individual_results)
+        totals = calculate_points(individual_results)
 
         return {
             "domains": matrix,
@@ -2101,6 +2302,9 @@ class EvaluationEngine:
             "status": status,
             "completed_tests": completed_tests,
             "overall_score": run_info.get("overall_score") if run_info else None,
+            "total_points": totals['total'],
+            "score": run_score(totals['total']),
+            "max_points": totals['max_points'],
             "tok_per_sec": round(tok_per_sec, 1) if tok_per_sec else None,
             "total_tokens": self.total_tokens,
             "total_duration_ms": self.total_duration_ms,

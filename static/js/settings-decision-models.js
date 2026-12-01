@@ -92,7 +92,7 @@ window.decisionModels = {
         </article>`;
     },
 
-    isBuiltin(key) { return ["safety.command", "agent.task_complexity", "agent.path_boundary", "agent.goal_completion"].includes(key); },
+    isBuiltin(key) { return ["safety.command", "agent.task_complexity", "agent.path_boundary", "agent.goal_completion", "agent.skill_worthiness"].includes(key); },
     escape(value) { const el = document.createElement("div"); el.textContent = value == null ? "" : String(value); return el.innerHTML; },
 
     // Label with the model name only; ids and upstream names stay out of pickers.
@@ -100,10 +100,10 @@ window.decisionModels = {
         return String(model.name || model.model_name || model.id || "");
     },
 
-    modelOptions(selected, includeEmpty) {
+    modelOptions(selected, emptyLabel) {
         const compatible = this.compatibleModels();
         const options = compatible.map((model) => `<option value="${this.escape(model.id)}" ${model.id === selected ? "selected" : ""}>${this.escape(this.modelLabel(model))}</option>`);
-        return (includeEmpty ? '<option value="">No fallback</option>' : '<option value="" disabled selected>Select a compatible model</option>') + options.join("");
+        return `<option value="">${this.escape(emptyLabel)}</option>` + options.join("");
     },
 
     openCreate() {
@@ -111,8 +111,9 @@ window.decisionModels = {
         document.getElementById("decision-profile-modal-title").textContent = "New Decision Profile";
         document.getElementById("decision-profile-revision").value = "";
         document.getElementById("decision-profile-key").disabled = false;
-        document.getElementById("decision-profile-primary").innerHTML = this.modelOptions(null, false);
-        document.getElementById("decision-profile-fallback").innerHTML = this.modelOptions(null, true);
+        document.getElementById("decision-profile-primary").innerHTML = this.modelOptions(null, "Use default decision models");
+        document.getElementById("decision-profile-fallback").innerHTML = this.modelOptions(null, "No fallback");
+        this.showMoreFallbacks([]);
         document.getElementById("decision-profile-schema").value = JSON.stringify({version: "decision-schema/v1", fields: [{key: "approved", kind: "boolean"}]}, null, 2);
         this.clearError();
         openModal("decision-profile-modal");
@@ -127,14 +128,24 @@ window.decisionModels = {
         Object.entries(fields).forEach(([id, field]) => document.getElementById(id).value = profile[field] || "");
         document.getElementById("decision-profile-key").disabled = true;
         document.getElementById("decision-profile-enabled").checked = profile.enabled;
-        document.getElementById("decision-profile-primary").innerHTML = this.modelOptions(profile.primary_model_id, false);
-        document.getElementById("decision-profile-fallback").innerHTML = this.modelOptions(profile.fallback_model_id, true);
+        document.getElementById("decision-profile-primary").innerHTML = this.modelOptions(profile.primary_model_id, "Use default decision models");
+        document.getElementById("decision-profile-fallback").innerHTML = this.modelOptions(profile.fallback_model_id, "No fallback");
+        this.showMoreFallbacks(profile.fallback_model_ids || []);
         document.getElementById("decision-profile-timeout").value = profile.timeout_ms;
         document.getElementById("decision-profile-retries").value = profile.retry_limit;
         document.getElementById("decision-profile-confidence").value = profile.minimum_confidence;
         document.getElementById("decision-profile-schema").value = JSON.stringify(profile.schema, null, 2);
         this.clearError();
         openModal("decision-profile-modal");
+    },
+
+    // The editor sets the first fallback; the rest of a longer chain (set through the API) is kept on save.
+    showMoreFallbacks(ids) {
+        const el = document.getElementById("decision-profile-fallback-more");
+        const rest = ids.slice(1);
+        const names = rest.map((id) => { const model = this.models.find((item) => item.id === id); return model ? this.modelLabel(model) : id; });
+        el.textContent = rest.length ? "Then " + names.join(", then ") + " (kept when you save)." : "";
+        el.classList.toggle("hidden", !rest.length);
     },
 
     payload() {

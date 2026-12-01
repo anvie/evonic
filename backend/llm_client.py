@@ -8,6 +8,8 @@ including standard XML thinking tags, Gemma 4, and Qwen formats.
 
 import contextvars
 import json
+import logging
+import os
 import re
 import socket
 import threading
@@ -22,14 +24,43 @@ from backend.normalizer import normalize_llm_text
 from evaluator.api_logger import log_api_call
 from evaluator.gemma4_parser import is_gemma4_format, strip_gemma4_thinking
 
+_logger = logging.getLogger(__name__)
+
 # Read timeout (seconds between bytes, not total) when a model sets none, so a
 # stalled provider cannot hang an agent thread forever.
 DEFAULT_READ_TIMEOUT = 900
+
+# A thinking model spends max_tokens on chain-of-thought before it answers, so the
+# request budget is doubled when no thinking_budget is set. The doubled value is
+# capped (never below the configured base): doubling an already large base (e.g.
+# 64k -> 128k) let a runaway reasoner burn ~40 minutes in one call.
+THINKING_MAX_EFFECTIVE_OUTPUT = int(os.environ.get("EVONIC_THINKING_MAX_EFFECTIVE_OUTPUT", "32768"))
+# Abort a stream that has produced this many (estimated) reasoning tokens and
+# still no answer/tool call; reported as generation_timeout. 0 disables.
+REASONING_ONLY_ABORT_TOKENS = int(os.environ.get("EVONIC_REASONING_ONLY_ABORT_TOKENS", "24000"))
+
+
+def effective_output_tokens(max_tokens, thinking, enable_thinking, thinking_budget):
+    """The ``max_tokens`` actually sent to the provider for a call.
+
+    Single source of truth shared with the request budget planner so the output
+    reserve it subtracts matches the request. ``None`` passes through (the client
+    then falls back to the model's configured value).
+    """
+    if max_tokens is None:
+        return None
+    if thinking and enable_thinking and not thinking_budget:
+        return max(max_tokens, min(max_tokens * 2, THINKING_MAX_EFFECTIVE_OUTPUT))
+    return max_tokens
 
 # ── Centralized error formatting ──────────────────────────────────────────────
 
 _LLM_ERROR_MESSAGES = {
     "api_error": "The LLM API is temporarily unavailable.",
+    "request_shape_error": (
+        "The model rejected the request as malformed for tool calling. "
+        "This is a deterministic request-shape problem, not a temporary outage."
+    ),
     "rate_limit_error": "API rate limit exceeded. Please wait and try again.",
     "auth_error": "API authentication failed. Check your API key.",
     "timeout_error": "Request timed out. The service may be slow or unavailable.",
@@ -105,6 +136,49 @@ def _format_llm_error(error_type: str, context: Optional[Dict[str, Any]] = None)
         if context.get("session_id"):
             user_msg += f" (Session: {context['session_id']})"
     return user_msg
+
+
+# ── Request-shape failures (deterministic, not an outage) ─────────────────────
+# A 400/422 whose body says the *request itself* is malformed (bad role, bad
+# schema, a missing provider-required field such as Google's ``thought_signature``
+# on replayed functionCall parts) is not transient: replaying the identical
+# request regenerates the identical rejection, and the conversation shape stays
+# broken on the next turn too. Retrying wastes a round trip and silently
+# degrading to a fallback hides the real defect (Kanban #933).
+_REQUEST_SHAPE_STATUS_CODES = frozenset((400, 422))
+
+# Markers are matched case-insensitively against the raw error body. Keep them
+# specific to *request validation* wording: a 400 that merely carries an HTTP
+# status but describes auth/quota/model availability must stay ``api_error``.
+_REQUEST_SHAPE_MARKERS = (
+    "thought_signature",
+    "functioncall",
+    "invalid_request_error",
+    "invalid request",
+    "invalid role",
+    "unsupported role",
+    "invalid schema",
+    "schema validation",
+    "missing required parameter",
+    "invalid value for",
+    "request contains an invalid argument",
+)
+
+
+def is_request_shape_error(status_code: int, body_text: Optional[str]) -> bool:
+    """True when a non-200 response describes a malformed request, not an outage.
+
+    Args:
+        status_code: HTTP status returned by the provider.
+        body_text: Raw response body (or its leading portion).
+
+    Returns:
+        ``True`` for a 400/422 whose body names a request-shape violation.
+    """
+    if status_code not in _REQUEST_SHAPE_STATUS_CODES:
+        return False
+    text = (body_text or "").lower()
+    return any(marker in text for marker in _REQUEST_SHAPE_MARKERS)
 
 
 def _parse_sse_error_frame(raw_text: str) -> Optional[Dict[str, str]]:
@@ -215,6 +289,37 @@ def strip_thinking_tags(content: str) -> Tuple[str, Optional[str]]:
         return _fix_bold(cleaned_text) or content.replace(close_tag, "").strip(), None
 
     return cleaned, thinking_content
+
+
+_VIDEO_OMITTED_NOTE = (
+    "[Video omitted: inline video input is not supported. "
+    "If it was saved as an attachment, use the `describe_video` tool on its path.]"
+)
+
+
+def _strip_video_parts(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Replace inline ``video_url`` parts with a text note.
+
+    No configured model accepts inline video, and providers reject the whole
+    request (HTTP 422) on an unknown content part. History rebuilds can still
+    carry ``video_url`` from older messages, so this is the single guard.
+    Returns ``messages`` itself when nothing needs changing.
+    """
+    def _has_video(msg: Dict[str, Any]) -> bool:
+        content = msg.get("content")
+        return isinstance(content, list) and any(
+            isinstance(p, dict) and p.get("type") == "video_url" for p in content)
+
+    if not any(_has_video(m) for m in messages):
+        return messages
+    return [
+        {**m, "content": [
+            {"type": "text", "text": _VIDEO_OMITTED_NOTE}
+            if isinstance(p, dict) and p.get("type") == "video_url" else p
+            for p in m["content"]]}
+        if _has_video(m) else m
+        for m in messages
+    ]
 
 
 def _convert_multimodal_to_claude(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -356,9 +461,133 @@ def _iter_sse_lines(response: Any):
         yield buf.rstrip(b"\r")
 
 
+# ── Provider extension fields on tool calls ──────────────────────────────────
+# A tool call returned by a provider is not always just {id, type, function}.
+# Thinking models attach provider-specific top-level keys — Google/Gemini sends
+# ``extra_content.google.thought_signature`` — and those fields MUST be replayed
+# verbatim: Gemini rejects the follow-up request with HTTP 400 ("Function call is
+# missing a thought_signature in functionCall parts") when the history ends with
+# a tool result whose functionCall lost its signature (Kanban #932).
+#
+# Keys are wire-level field names; nothing is hardcoded to one provider beyond
+# the ownership map, so a new extension travels end to end without touching the
+# parser.
+_TOOL_CALL_CORE_KEYS = frozenset(("index", "id", "type", "function"))
+
+# Extension key -> provider family that produced (and can validate) it. An
+# extension with no registered owner is preserved: it cannot be attributed, and
+# dropping it would break the provider that emitted it.
+TOOL_CALL_EXTENSION_OWNERS = {
+    "extra_content": "google",
+}
+
+
+def provider_family(provider: Optional[str] = None,
+                    model_name: Optional[str] = None) -> str:
+    """Coarse provider family used to decide tool-call extension ownership.
+
+    Derived from the model name first because a router (OpenRouter, custom
+    gateways) may front a Gemini model behind a non-Google provider id; the
+    model is what actually emits and validates the signature.
+    """
+    name = (model_name or "").lower()
+    if "gemini" in name or "gemma" in name:
+        return "google"
+    prov = (provider or "").lower()
+    if "gemini" in prov or prov in ("google", "google-gemini", "googleai"):
+        return "google"
+    return prov or "unknown"
+
+
+def _merge_extension_value(current: Any, incoming: Any) -> Any:
+    """Merge one streamed extension value into the value assembled so far.
+
+    Streaming may split a value across deltas (dicts piecewise, strings as
+    fragments), and some servers repeat the complete value in later frames.
+    Dicts merge recursively, lists concatenate, strings append unless the
+    incoming frame is identical (a resend) or empty.
+    """
+    if current is None:
+        return incoming
+    if isinstance(current, dict) and isinstance(incoming, dict):
+        merged = dict(current)
+        for key, value in incoming.items():
+            merged[key] = _merge_extension_value(merged.get(key), value)
+        return merged
+    if isinstance(current, list) and isinstance(incoming, list):
+        return current + incoming
+    if isinstance(current, str) and isinstance(incoming, str):
+        if not incoming or incoming == current:
+            return current
+        return current + incoming
+    return incoming
+
+
+def _merge_tool_call_extensions(slot: Dict[str, Any],
+                                delta_tool_call: Dict[str, Any]) -> None:
+    """Carry every non-core tool-call key from a stream delta onto ``slot``."""
+    for key, value in delta_tool_call.items():
+        if key in _TOOL_CALL_CORE_KEYS or value is None:
+            continue
+        slot[key] = _merge_extension_value(slot.get(key), value)
+
+
+def strip_foreign_tool_call_extensions(
+    messages: List[Dict[str, Any]],
+    owner: str,
+) -> List[Dict[str, Any]]:
+    """Drop tool-call extension fields the target provider does not own.
+
+    ``owner`` is the provider family (or raw provider id) of the request target.
+    A tool call tagged with a known-but-foreign extension (e.g. Google's
+    ``extra_content`` replayed to llama.cpp or Cerebras) is rewritten without it,
+    because strict OpenAI-compatible validators may reject the unknown field with
+    HTTP 400 — which is the very fallback path this bug already triggers.
+    Per-message ownership metadata (``tool_call_provider`` / ``provider``) wins
+    over the target when present.
+
+    Messages without extensions are returned unchanged (same objects), so the
+    hot path allocates nothing in the common case.
+    """
+    target = provider_family(owner)
+    result: List[Dict[str, Any]] = []
+    for msg in messages:
+        tool_calls = msg.get("tool_calls")
+        if not tool_calls:
+            result.append(msg)
+            continue
+        declared = msg.get("tool_call_provider") or msg.get("provider")
+        msg_owner = provider_family(str(declared)) if declared else target
+        dropped = []
+        new_calls = []
+        for call in tool_calls:
+            if not isinstance(call, dict):
+                new_calls.append(call)
+                continue
+            kept = {}
+            for key, value in call.items():
+                known_owner = TOOL_CALL_EXTENSION_OWNERS.get(key)
+                if known_owner is not None and known_owner != msg_owner:
+                    dropped.append(key)
+                    continue
+                kept[key] = value
+            new_calls.append(kept)
+        if not dropped:
+            result.append(msg)
+            continue
+        _logger.debug(
+            "Stripping foreign tool-call extension(s) %s for provider family %r",
+            sorted(set(dropped)), target)
+        cleaned = dict(msg)
+        cleaned["tool_calls"] = new_calls
+        result.append(cleaned)
+    return result
+
+
 def _consume_openai_stream(
     response: Any,
     on_delta: Optional[Callable[[str, str], None]] = None,
+    reasoning_only_abort_tokens: int = 0,
 ) -> Dict[str, Any]:
     """Consume an OpenAI-compatible SSE chat-completion stream.
 
@@ -369,6 +598,11 @@ def _consume_openai_stream(
 
     ``on_delta(kind, text)`` is called as text arrives; ``kind`` is
     ``"thinking"`` for reasoning deltas (``reasoning_content`` / ``reasoning``).
+
+    ``reasoning_only_abort_tokens`` (>0): once the reasoning alone reaches this many
+    estimated tokens with no content and no tool call yet, stop reading, close the
+    connection and report ``finish_reason="length"`` with empty content, which the
+    caller already treats as ``generation_timeout`` (a runaway reasoner).
 
     A frame carrying an ``error`` object returns ``{"error": ...}`` (handled by
     the caller like a non-streaming error body).  A stream that ends without a
@@ -383,6 +617,7 @@ def _consume_openai_stream(
     model = None
     resp_id = None
     done = False
+    reasoning_chars = 0
 
     for raw in _iter_sse_lines(response):
         if not raw:
@@ -419,11 +654,23 @@ def _consume_openai_stream(
         reasoning = delta.get("reasoning_content") or delta.get("reasoning")
         if reasoning:
             reasoning_parts.append(reasoning)
+            reasoning_chars += len(reasoning)
             if on_delta:
                 try:
                     on_delta("thinking", reasoning)
                 except Exception:
                     pass
+            if (reasoning_only_abort_tokens and not content_parts and not tool_calls
+                    and reasoning_chars // 3 >= reasoning_only_abort_tokens):
+                _logger.warning(
+                    "Aborting stream: ~%d reasoning tokens and no answer yet (limit %d)",
+                    reasoning_chars // 3, reasoning_only_abort_tokens)
+                finish_reason = "length"
+                try:
+                    response.close()
+                except Exception:
+                    pass
+                break
         text = delta.get("content")
         if text:
             content_parts.append(text)
@@ -441,6 +688,10 @@ def _consume_openai_stream(
                 slot["function"]["name"] += fn["name"]
             if fn.get("arguments"):
                 slot["function"]["arguments"] += fn["arguments"]
+            # Provider extensions (e.g. Google's thought_signature) must be
+            # replayed on the next request, so carry every unknown top-level key
+            # across deltas instead of rebuilding the slot from scratch.
+            _merge_tool_call_extensions(slot, tc)
 
     if not done and finish_reason is None:
         raise requests.exceptions.ConnectionError("LLM stream ended unexpectedly")
@@ -500,6 +751,10 @@ class LLMClient:
                          fallback unless this client uses the global default.
         """
         self.provider = None
+        # Resolved provider kind ("local" vs "remote"); used to decide whether an
+        # OpenAI-compatible endpoint is self-hosted (llama.cpp/vLLM) and can be
+        # told to skip chain-of-thought via chat_template_kwargs.
+        self.provider_type = None
         self.service_tier = model_config.get("service_tier") if model_config else None
         # Opt-in escape hatch for OpenAI-compatible servers that expose chat
         # template switches (llama.cpp/vLLM: {"enable_thinking": false}).
@@ -518,6 +773,7 @@ class LLMClient:
             except Exception:
                 pass
             self.provider = model_config.get("provider")
+            self.provider_type = model_config.get("provider_type")
             self.base_url = model_config.get("base_url")
             self.api_key = model_config.get("api_key")
             self.model = model_config.get("model_name")
@@ -539,6 +795,7 @@ class LLMClient:
                     self._model_api_key_override = bool(dm.get("api_key"))
                     dm = db.resolve_model_config(dm)
                     self.provider = dm.get("provider")
+                    self.provider_type = dm.get("provider_type")
                     self.base_url = dm.get("base_url")
                     self.api_key = dm.get("api_key")
                     self.model = dm.get("model_name")
@@ -583,11 +840,11 @@ class LLMClient:
         # Fallback model support: retried once when the primary call fails.
         # An explicit model_config means the caller chose this model, so no
         # fallback is added implicitly; a client built with the global default
-        # (model_config=None) resolves `default_model_fallback_id` instead.
+        # (model_config=None) resolves the global fallback chain instead.
         self._explicit_model_config = model_config
         self._fallback_config = fallback_model_config
         self._allow_fallback = _allow_fallback
-        self._fallback_client: Optional["LLMClient"] = None
+        self._fallback_clients: List["LLMClient"] = []
         # Cache for global LLM settings (avoids repeated DB reads in hot path).
         # TTL-based, simple dict — intentionally lock-free (worst case: 1 extra DB read).
         # Optional per-call retry override. When set (not None), it takes
@@ -597,6 +854,55 @@ class LLMClient:
         self.max_retries: Optional[int] = None
         self._settings_cache = {}
         self._settings_cache_time = 0
+
+    # OpenAI-compatible servers that forward chat_template_kwargs to the chat
+    # template and therefore accept llama.cpp/vLLM's ``enable_thinking`` switch.
+    _CHAT_TEMPLATE_PROVIDERS = frozenset(
+        {"llama.cpp", "llama-cpp", "llamacpp", "vllm"})
+
+    def tool_call_extension_family(self) -> str:
+        """Provider family that owns this client's tool-call extension fields.
+
+        Used to decide which replayed tool-call extensions are safe to send:
+        the target's own are kept verbatim, foreign ones are stripped because
+        strict OpenAI-compatible validators may reject unknown fields.
+        ``getattr`` keeps hand-built/partial clients (tests, dry runs) working.
+        """
+        return provider_family(
+            getattr(self, "provider", None),
+            getattr(self, "_cached_model_name", None) or getattr(self, "model", None))
+
+    def supports_thinking_toggle(self) -> bool:
+        """Whether this provider can be told to skip chain-of-thought on the wire.
+
+        llama.cpp and vLLM pass ``chat_template_kwargs`` into the chat template,
+        so ``{"enable_thinking": False}`` actually changes what the model
+        generates. Anthropic, Ollama and the Responses API speak their own
+        protocols and never see that key, so "thinking off" is unrepresentable
+        there and an identical retry is guaranteed to fail the same way.
+
+        Callers that must decide between retrying and falling back (see
+        ``generation_timeout`` handling in the agent loop) use this instead of
+        guessing from the model name.
+        """
+        adapter_key = getattr(self, "adapter_key", None) or {
+            "codex": "codex.responses.v1",
+            "ollama": "ollama.chat.v1",
+            "anthropic": "anthropic.messages.v1",
+        }.get(getattr(self, "api_format", "openai"), "openai.chat_completions.v1")
+        if adapter_key != "openai.chat_completions.v1":
+            return False
+        # An explicit static config is the operator declaring that the endpoint
+        # supports the switch (e.g. a custom server behind the "custom" provider).
+        if getattr(self, "chat_template_kwargs", None):
+            return True
+        provider = (getattr(self, "provider", "") or "").strip().lower()
+        if provider in self._CHAT_TEMPLATE_PROVIDERS:
+            return True
+        if getattr(self, "provider_type", None) == "local":
+            return True
+        base_url = (getattr(self, "base_url", "") or "").lower()
+        return any(host in base_url for host in ("localhost", "127.0.0.1", "[::1]"))
 
     def _get_cached_setting(self, cache_key: str, db_func, *args) -> Any:
         """Return a cached setting value with a 30-second TTL.
@@ -907,60 +1213,70 @@ class LLMClient:
                 or result.get("error_type") == "stopped"):
             return result
 
-        fallback = self._get_fallback_client()
-        if fallback is None:
-            return result
-
-        fallback_result = fallback._chat_completion_once(
-            messages=messages,
-            tools=tools,
-            temperature=temperature,
-            enable_thinking=enable_thinking,
-            max_tokens=max_tokens,
-            log_file=log_file,
-            tool_choice=tool_choice,
-            stream_callback=stream_callback,
-        )
-        if not fallback_result.get("success"):
-            return result
-
-        fallback_result["fallback_used"] = True
-        fallback_result["primary_model"] = self.model
-        fallback_result["primary_error_type"] = result.get("error_type")
-        return fallback_result
+        for fallback in self._get_fallback_clients():
+            fallback_result = fallback._chat_completion_once(
+                messages=messages,
+                tools=tools,
+                temperature=temperature,
+                enable_thinking=enable_thinking,
+                max_tokens=max_tokens,
+                log_file=log_file,
+                tool_choice=tool_choice,
+                stream_callback=stream_callback,
+            )
+            if fallback_result.get("error_type") == "stopped":
+                return fallback_result
+            if not fallback_result.get("success"):
+                continue
+            fallback_result["fallback_used"] = True
+            fallback_result["fallback_model"] = fallback.model
+            fallback_result["primary_model"] = self.model
+            fallback_result["primary_error_type"] = result.get("error_type")
+            return fallback_result
+        return result
 
     def _get_fallback_client(self) -> Optional["LLMClient"]:
-        """Return a client for the fallback model, or None when none applies.
+        """Return the first fallback client, or None when none applies."""
+        clients = self._get_fallback_clients()
+        return clients[0] if clients else None
 
-        An explicitly configured fallback wins.  A client created without an
-        explicit model config (the global default model) resolves the
-        ``default_model_fallback_id`` setting instead, so shared callers get
-        the same failover agents have.  A model identical to the primary is
-        skipped to avoid retrying the same endpoint.  Positive resolutions are
-        cached; the None case is recomputed so a later setting change applies.
+    def _get_fallback_clients(self) -> List["LLMClient"]:
+        """Return the fallback clients to try in order (possibly empty).
+
+        An explicitly configured fallback wins and is the only one tried.  A
+        client created without an explicit model config (the global default
+        model) resolves the global fallback chain (``default_model_fallback_ids``)
+        instead, so shared callers get the same failover agents have.  Models
+        identical to the primary, or repeated in the chain, are skipped to avoid
+        retrying the same endpoint.  Positive resolutions are cached; the empty
+        case is recomputed so a later setting change applies.
         """
-        if self._fallback_client is not None:
-            return self._fallback_client
+        if self._fallback_clients:
+            return self._fallback_clients
         try:
-            config = self._fallback_config
-            if config is None and self._explicit_model_config is None:
+            if self._fallback_config is not None:
+                configs = [self._fallback_config]
+            elif self._explicit_model_config is None:
                 from models.db import db
-                fallback_id = db.get_setting("default_model_fallback_id", "")
-                config = db.get_model_by_id(fallback_id) if fallback_id else None
-            if not config or not config.get("enabled", True):
-                return None
-            same_target = (
-                config.get("model_name") == self.model
-                and (config.get("base_url") or "") == (self.base_url or "")
-            )
-            if same_target:
-                return None
-            self._fallback_client = LLMClient(
-                model_config=config, _allow_fallback=False)
+                from backend.default_model_chain import get_fallback_models
+                configs = get_fallback_models(db)
+            else:
+                configs = []
+            seen = {(self.model, self.base_url or "")}
+            clients: List["LLMClient"] = []
+            for config in configs:
+                if not config or not config.get("enabled", True):
+                    continue
+                target = (config.get("model_name"), config.get("base_url") or "")
+                if target in seen:
+                    continue
+                seen.add(target)
+                clients.append(LLMClient(model_config=config, _allow_fallback=False))
+            self._fallback_clients = clients
         except Exception as exc:
             print(f"[llm_client] could not build fallback client: {exc}")
-            return None
-        return self._fallback_client
+            return []
+        return self._fallback_clients
 
     def _is_opencode_provider(self) -> bool:
         """Return True for OpenCode Go/Zen endpoints.
@@ -1028,7 +1344,12 @@ class LLMClient:
             exponential backoff (max 60s between retries). Configurable
             retry count via llm_max_retries setting (DB default: 5).
         """
-        provider_messages = _normalize_system_messages(messages)
+        provider_messages = _strip_video_parts(_normalize_system_messages(messages))
+        # Replaying another provider's tool-call extension (e.g. Google's
+        # thought_signature onto llama.cpp/Cerebras) can be rejected outright,
+        # so keep only the fields this target owns (Kanban #932).
+        provider_messages = strip_foreign_tool_call_extensions(
+            provider_messages, self.tool_call_extension_family())
         if self.api_format == "claude_cli":
             return self._claude_cli_chat_completion(
                 provider_messages, tools, log_file, tool_choice)
@@ -1073,8 +1394,8 @@ class LLMClient:
         # so actual output isn't crowded out by heavy reasoning. Only applied when thinking
         # is enabled and no explicit thinking_budget cap is configured (thinking_budget > 0
         # means the caller already sized the budget intentionally).
-        if self.thinking and enable_thinking and not self.thinking_budget:
-            max_tokens = max_tokens * 2
+        max_tokens = effective_output_tokens(
+            max_tokens, self.thinking, enable_thinking, self.thinking_budget)
         try:
             from models.db import db as _db
 
@@ -1209,13 +1530,25 @@ class LLMClient:
                 if tool_choice:
                     payload["tool_choice"] = {
                         "type": "function", "function": {"name": tool_choice}}
-            # Opt-in only (model_config["chat_template_kwargs"]). Self-hosted
-            # OpenAI-compatible servers (llama.cpp/vLLM) use it to switch the
-            # chat template, e.g. {"enable_thinking": false} to stop a thinking
-            # model from spending the whole budget on chain-of-thought.
+            # Self-hosted OpenAI-compatible servers (llama.cpp/vLLM) switch the
+            # chat template via chat_template_kwargs, e.g.
+            # {"enable_thinking": false} to stop a thinking model from spending
+            # the whole output budget on chain-of-thought.
+            #
+            # The static model_config value is the opt-in baseline. A call-time
+            # ``enable_thinking=False`` must win for that key: previously only
+            # the static config reached the wire, so a generation_timeout retry
+            # asking for "thinking off" replayed the identical request and
+            # exhausted the same budget again (Kanban #928).
             # Anthropic and Ollama have their own protocols and never see it.
-            if getattr(self, "chat_template_kwargs", None):
-                payload["chat_template_kwargs"] = dict(self.chat_template_kwargs)
+            _chat_template_kwargs = (
+                dict(self.chat_template_kwargs)
+                if getattr(self, "chat_template_kwargs", None) else None)
+            if not enable_thinking and self.supports_thinking_toggle():
+                _chat_template_kwargs = dict(_chat_template_kwargs or {})
+                _chat_template_kwargs["enable_thinking"] = False
+            if _chat_template_kwargs:
+                payload["chat_template_kwargs"] = _chat_template_kwargs
             # Opt-in only (model_config["reasoning_effort"]). OpenAI-compatible
             # providers such as DeepSeek accept "low"/"medium"/"high"/"max";
             # an unset value omits the key so the provider default applies.
@@ -1314,17 +1647,31 @@ class LLMClient:
                     return last_error_result
 
                 if response.status_code != 200:
+                    _raw_body = response.text or ""
                     error_msg = (
-                        f"LLM API error: {response.status_code} - {response.text[:200]}"
+                        f"LLM API error: {response.status_code} - {_raw_body[:200]}"
                     )
+                    # Distinguish a deterministic request-shape rejection from a
+                    # transient API failure. The caller (agent loop) must not
+                    # persist a fallback for the former, because the primary's
+                    # request will be valid again on the next turn (Kanban #933).
+                    _err_type = (
+                        "request_shape_error"
+                        if is_request_shape_error(response.status_code, _raw_body)
+                        else "api_error"
+                    )
+                    if _err_type == "request_shape_error":
+                        _logger.warning(
+                            "LLM request rejected as malformed (%s): %s",
+                            response.status_code, _raw_body[:300])
                     log_api_call(
                         messages, None, duration_ms, error=error_msg, log_file=log_file
                     )
                     return {
-                        "response": {"error": _format_llm_error("api_error")},
+                        "response": {"error": _format_llm_error(_err_type)},
                         "duration_ms": duration_ms,
                         "success": False,
-                        "error_type": "api_error",
+                        "error_type": _err_type,
                         "error_detail": error_msg,
                     }
 
@@ -1337,7 +1684,9 @@ class LLMClient:
                             args=(response, _cancel, _finished), daemon=True,
                         ).start()
                     try:
-                        result = _consume_openai_stream(response, stream_callback)
+                        result = _consume_openai_stream(
+                            response, stream_callback,
+                            reasoning_only_abort_tokens=REASONING_ONLY_ABORT_TOKENS)
                     except Exception:
                         if _cancel is not None and _cancel.is_set():
                             return _stopped_result(int((time.time() - start_time) * 1000))

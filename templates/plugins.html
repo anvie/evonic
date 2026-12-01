@@ -219,7 +219,19 @@ async function uploadPlugin() {
             return;
         }
         closeUploadModal();
-        loadPlugins();
+        await loadPlugins();
+
+        // Freshly installed plugins start disabled — offer to turn it on right away.
+        const plugin = data.plugin || {};
+        if (plugin.id && await showConfirm({
+            title: 'Enable Plugin?',
+            message: `${plugin.name || plugin.id} was installed but is not active yet. Enable it now?`,
+            confirmText: 'Enable',
+            cancelText: 'Not now',
+            danger: false
+        })) {
+            await togglePlugin(plugin.id, true);
+        }
     } catch (e) {
         alert('Upload failed: ' + e.message);
     } finally {

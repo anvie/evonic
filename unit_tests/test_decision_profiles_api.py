@@ -61,7 +61,7 @@ def test_schema_is_created_idempotently_and_profile_round_trips():
     assert created["revision"] == 1
 
     with sqlite3.connect(db.db_path) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM decision_profiles").fetchone()[0] == 3
+        assert conn.execute("SELECT COUNT(*) FROM decision_profiles").fetchone()[0] == 4
 
 
 def test_builtin_agent_profiles_are_seeded_disabled_and_idempotent():
@@ -101,7 +101,8 @@ def test_api_crud_disable_conflict_and_secret_free_model_reference(client):
     stale = client.put("/api/admin/decision-profiles/application.example", json=update)
     assert stale.status_code == 409
     assert stale.get_json()["error"]["code"] == "conflict"
-    assert client.get("/api/admin/decision-profiles?enabled_only=1").get_json()["profiles"] == []
+    enabled = client.get("/api/admin/decision-profiles?enabled_only=1").get_json()["profiles"]
+    assert [profile["profile_key"] for profile in enabled] == ["agent.skill_worthiness"]
 
 
 def test_api_rejects_invalid_values_and_unknown_model_with_actionable_errors(client):
@@ -249,3 +250,84 @@ def test_existing_database_gains_the_sample_column():
         cols = {row[1] for row in conn.execute("PRAGMA table_info(decision_profiles)")}
     assert "sample_input_json" in cols
     db._init_tables()                      # idempotent
+
+
+def test_a_fallback_chain_round_trips_and_mirrors_its_first_entry():
+    for mid in ("test/profile-primary", "test/fb-1", "test/fb-2", "test/fb-3"):
+        _model(mid)
+    created = db.create_decision_profile(_payload("application.chain",
+                                                  fallback_model_ids=["test/fb-1", "test/fb-2"]))
+    assert created["fallback_model_ids"] == ["test/fb-1", "test/fb-2"]
+    assert created["fallback_model_id"] == "test/fb-1"
+    # A write with only fallback_model_id (the single-fallback editor) replaces the first and keeps the rest.
+    data = {k: v for k, v in created.items() if k != "fallback_model_ids"}
+    data["fallback_model_id"] = "test/fb-3"
+    updated = db.update_decision_profile("application.chain", data, created["revision"])
+    assert updated["fallback_model_ids"] == ["test/fb-3", "test/fb-2"]
+    # Clearing it clears the chain.
+    data = {k: v for k, v in updated.items() if k != "fallback_model_ids"}
+    data["fallback_model_id"] = None
+    cleared = db.update_decision_profile("application.chain", data, updated["revision"])
+    assert cleared["fallback_model_ids"] == [] and cleared["fallback_model_id"] is None
+
+
+def test_a_fallback_chain_is_validated():
+    from models.mixins.decision_profiles import DecisionProfileValidationError
+    for mid in ("test/profile-primary", "test/fb-1"):
+        _model(mid)
+    for ids, code in ((["test/fb-1", "test/fb-1"], "duplicate_fallback_model"),
+                      (["test/profile-primary"], "duplicate_fallback_model"),
+                      (["test/missing"], "unknown_model"),
+                      (["test/fb-1"] * 6, "too_many_fallback_models")):
+        with pytest.raises(DecisionProfileValidationError) as err:
+            db.validate_decision_profile(_payload("application.bad", fallback_model_ids=ids))
+        assert err.value.code == code
+
+
+def test_a_model_deep_in_a_fallback_chain_is_still_referenced():
+    for mid in ("test/profile-primary", "test/fb-1", "test/fb-2"):
+        _model(mid)
+    db.create_decision_profile(_payload("application.refs", fallback_model_ids=["test/fb-1", "test/fb-2"]))
+    assert "application.refs" in db.get_model_references("test/fb-2")["profiles"]
+    with db._connect() as conn:
+        assert db._model_is_referenced(conn.cursor(), "test/fb-2")
+
+
+def test_skill_worthiness_is_seeded_active_on_the_default_models():
+    db._init_tables()
+    profile = db.get_decision_profile("agent.skill_worthiness")
+    assert profile["enabled"] is True
+    assert profile["mode"] == "enforce"
+    assert profile["primary_model_id"] == ""
+
+
+def test_default_models_chain_round_trips_and_is_validated(client):
+    for index in range(6):
+        _model(f"test/default-{index}")
+    assert client.get("/api/admin/decision-default-models").get_json() == {"model_ids": []}
+
+    chain = [f"test/default-{index}" for index in range(5)]
+    saved = client.put("/api/admin/decision-default-models", json={"model_ids": chain})
+    assert saved.get_json() == {"success": True, "model_ids": chain}
+    assert client.get("/api/admin/decision-default-models").get_json() == {"model_ids": chain}
+
+    for bad, code in ((chain + ["test/default-5"], "too_many_default_models"),
+                      (["test/default-0", "test/default-0"], "duplicate_default_model"),
+                      (["missing/model"], "unknown_model")):
+        response = client.put("/api/admin/decision-default-models", json={"model_ids": bad})
+        assert response.status_code == 400
+        assert response.get_json()["error"]["code"] == code
+    assert db.get_default_decision_model_ids() == chain
+
+
+def test_active_profile_without_a_model_needs_the_default_chain(client):
+    _model()
+    missing = client.post("/api/admin/decision-profiles", json=_payload(primary_model_id=""))
+    assert missing.status_code == 400
+    assert missing.get_json()["error"]["path"] == "primary_model_id"
+
+    db.set_default_decision_model_ids(["test/profile-primary"])
+    created = client.post("/api/admin/decision-profiles", json=_payload(primary_model_id=""))
+    assert created.status_code == 201
+    assert created.get_json()["profile"]["primary_model_id"] == ""
+    assert created.get_json()["profile"]["fallback_model_ids"] == []

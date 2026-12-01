@@ -233,25 +233,46 @@ def test_elevenlabs_sends_mp3_request_with_voice_settings(tts_tool, monkeypatch)
     assert tts_tool.execute({"id": "el"}, {"text": "hi"})["error_code"] == "provider_configuration"
 
 
-def test_elevenlabs_enforces_voice_and_model_allowlists(tts_tool, monkeypatch):
-    providers = tts_tool._providers
-    captured = {}
-
+def _elevenlabs_capture(captured):
     def fake_request(self, method, path, *, body=None, headers=None, max_bytes=0):
         captured.update(path=path)
         return b"ID3\x04\x00\x00" + b"\x00" * 64, "audio/mpeg"
 
-    monkeypatch.setattr(providers.elevenlabs.BoundedHttpClient, "request", fake_request)
-    config = _elevenlabs_config()
+    return fake_request
+
+
+def test_elevenlabs_empty_allowlist_accepts_any_account_voice(tts_tool, monkeypatch):
+    """An empty "Other Allowed Voices" field trusts every voice of the account."""
+    providers = tts_tool._providers
+    captured = {}
+    monkeypatch.setattr(providers.elevenlabs.BoundedHttpClient, "request", _elevenlabs_capture(captured))
+    config = _elevenlabs_config(elevenlabs_allowed_voices="")
     monkeypatch.setattr("backend.skills_manager.skills_manager.get_skill_config", lambda _id: config)
 
-    rejected = tts_tool.execute({"id": "ev"}, {"text": "hi", "voice": "CustomVoice123"})
-    assert rejected["error_code"] == "invalid_request"
-    assert "Approved voices:" in rejected["error"] and "o5s6XRBkPSTD4syv6mZg" in rejected["error"]
+    # A voice that exists only in the account (not in the dropdown) is forwarded as-is.
+    account_voice = "d15jrIAARvF899pDoC6T"
+    ok = tts_tool.execute({"id": "ev"}, {"text": "hi", "voice": account_voice})
+    assert ok["status"] == "success", ok
+    assert ok["voice"] == account_voice
+    assert captured["path"].startswith(f"/v1/text-to-speech/{account_voice}?")
+
+    # The allowlist being disabled does not relax ID shape or the model allowlist.
     assert tts_tool.execute({"id": "ev"}, {"text": "hi", "voice": "../x"})["error_code"] == "invalid_request"
     assert tts_tool.execute({"id": "ev"}, {"text": "hi", "model": "eleven_unknown"})["error_code"] == "invalid_request"
 
-    config["elevenlabs_allowed_voices"] = "CustomVoice123, OtherVoice"
+
+def test_elevenlabs_enforces_voice_allowlist_when_populated(tts_tool, monkeypatch):
+    providers = tts_tool._providers
+    captured = {}
+    monkeypatch.setattr(providers.elevenlabs.BoundedHttpClient, "request", _elevenlabs_capture(captured))
+    config = _elevenlabs_config(elevenlabs_allowed_voices="CustomVoice123, OtherVoice")
+    monkeypatch.setattr("backend.skills_manager.skills_manager.get_skill_config", lambda _id: config)
+
+    rejected = tts_tool.execute({"id": "ev"}, {"text": "hi", "voice": "d15jrIAARvF899pDoC6T"})
+    assert rejected["error_code"] == "invalid_request"
+    assert "Approved voices:" in rejected["error"] and "o5s6XRBkPSTD4syv6mZg" in rejected["error"]
+    assert "CustomVoice123" in rejected["error"]
+
     ok = tts_tool.execute({"id": "ev"}, {"text": "hi", "voice": "CustomVoice123"})
     assert ok["status"] == "success", ok
     assert captured["path"].startswith("/v1/text-to-speech/CustomVoice123?")
@@ -396,3 +417,37 @@ def test_agent_overrides_are_ignored_unless_allowed(tts_tool, monkeypatch):
     config["allow_agent_overrides"] = True
     free = tts_tool.execute({"id": "lock"}, {"text": "hi", "voice": "Zephyr"})
     assert free["voice"] == "Zephyr" and "warnings" not in free
+
+
+def test_provider_edits_apply_without_a_restart(tts_tool, tmp_path, monkeypatch):
+    """A provider source change must reach a process that already imported it.
+
+    The tool module is reloaded by Evonic when its own file changes, but the
+    providers package is imported once by path.  Without invalidation a fix in
+    elevenlabs.py silently stayed inactive until the whole server restarted.
+    """
+    import os
+    import shutil
+    import time
+
+    live_dir = tts_tool._PROVIDERS_DIR
+    copy_dir = tmp_path / "providers"
+    shutil.copytree(live_dir, copy_dir, ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setattr(tts_tool, "_PROVIDERS_DIR", str(copy_dir))
+    try:
+        first = tts_tool._load_providers(force=True)
+        assert not hasattr(first, "HOT_RELOAD_MARKER")
+
+        package_init = copy_dir / "__init__.py"
+        package_init.write_text(package_init.read_text() + "\nHOT_RELOAD_MARKER = \"refreshed\"\n")
+        os.utime(package_init, (time.time() + 5, time.time() + 5))
+
+        second = tts_tool._load_providers()
+        assert second is not first
+        assert second.HOT_RELOAD_MARKER == "refreshed"
+        # Callers keep using the live package, not the one imported at startup.
+        assert tts_tool.provider_registry is second.provider_registry
+        assert tts_tool.SpeechGenerationError is second.SpeechGenerationError
+    finally:
+        monkeypatch.setattr(tts_tool, "_PROVIDERS_DIR", live_dir)
+        tts_tool._load_providers(force=True)

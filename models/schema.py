@@ -21,6 +21,14 @@ def _migrate_db_to_subdir(target_path: str):
         shutil.move(root_db, target_path)
 
 
+def _has_fallback_chain(cursor) -> bool:
+    """True when decision_profiles has the fallback chain column (older databases may not yet)."""
+    try:
+        return "fallback_model_ids_json" in {row[1] for row in cursor.execute("PRAGMA table_info(decision_profiles)")}
+    except Exception:
+        return False
+
+
 class SchemaMixin:
     """Database schema initialization and migrations. Requires self._connect() from the host class."""
 
@@ -353,6 +361,36 @@ class SchemaMixin:
                 cursor.execute("ALTER TABLE evaluation_runs ADD COLUMN selected_domains TEXT")
             except sqlite3.OperationalError:
                 pass
+
+            # Absolute point scoring columns
+            for table, column, decl in (
+                ('individual_test_results', 'max_points', 'REAL'),
+                ('individual_test_results', 'points', 'REAL'),
+                ('individual_test_results', 'weight', 'REAL'),
+                ('individual_test_results', 'evaluator_id', 'TEXT'),
+                ('individual_test_results', 'definition_hash', 'TEXT'),
+                ('evaluation_runs', 'total_points', 'REAL'),
+                ('evaluation_runs', 'max_points', 'REAL'),
+                ('evaluation_runs', 'tests_run', 'INTEGER'),
+                ('evaluation_runs', 'test_set_hash', 'TEXT'),
+            ):
+                try:
+                    cursor.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+                except sqlite3.OperationalError:
+                    pass
+
+            # level_scores used a plain INSERT, so resume left duplicates behind
+            cursor.execute("""
+                DELETE FROM level_scores WHERE id NOT IN (
+                    SELECT MAX(id) FROM level_scores GROUP BY run_id, domain, level
+                )
+            """)
+            cursor.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_level_scores_unique "
+                "ON level_scores(run_id, domain, level)"
+            )
+
+            self._backfill_points(cursor)
 
             # ==================== Agentic Platform Tables ====================
 
@@ -1225,6 +1263,12 @@ class SchemaMixin:
                 cursor.execute("DELETE FROM app_settings WHERE key = 'plugin_enabled:ask_user'")
             except sqlite3.OperationalError:
                 pass
+            # Migration: add learned_skills_enabled column (1 = the agent may write
+            # and use its own learned skills; see backend/learned_skills.py)
+            try:
+                cursor.execute("ALTER TABLE agents ADD COLUMN learned_skills_enabled BOOLEAN DEFAULT 0")
+            except sqlite3.OperationalError:
+                pass
             # Migration: move assignments of renamed tools to their new id
             # TODO(cleanup): obsolete together with LEGACY_TOOL_IDS entries; remove when it is empty.
             for old_id, new_id in LEGACY_TOOL_IDS.items():
@@ -1420,6 +1464,26 @@ class SchemaMixin:
             """)
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_session_flags_expiry ON session_flags(expires_at)")
 
+            # Detached background jobs, kept across restarts (see mixins/background_jobs.py).
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS background_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    session_name TEXT,
+                    log_file TEXT,
+                    pid_file TEXT,
+                    command TEXT,
+                    kind TEXT,
+                    pgrep_pattern TEXT,
+                    backend_ctx TEXT,
+                    status TEXT NOT NULL DEFAULT 'running',
+                    exit_code INTEGER,
+                    started_at REAL,
+                    finished_at REAL
+                )
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_background_jobs_session ON background_jobs(session_id)")
+
             # ==================== System Alerts Table ====================
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS system_alerts (
@@ -1464,8 +1528,12 @@ class SchemaMixin:
                            "ON decision_profiles(enabled, profile_key)")
             # Optional example input_context, shown prefilled when the profile is opened in the Playground.
             cursor.execute("PRAGMA table_info(decision_profiles)")
-            if "sample_input_json" not in {row[1] for row in cursor.fetchall()}:
+            _profile_columns = {row[1] for row in cursor.fetchall()}
+            if "sample_input_json" not in _profile_columns:
                 cursor.execute("ALTER TABLE decision_profiles ADD COLUMN sample_input_json TEXT")
+            # Ordered fallback chain (JSON list); fallback_model_id mirrors its first entry.
+            if "fallback_model_ids_json" not in _profile_columns:
+                cursor.execute("ALTER TABLE decision_profiles ADD COLUMN fallback_model_ids_json TEXT")
 
             # Built-in agent profiles must be visible from a fresh installation,
             # even before an administrator has configured a Decision Models-capable
@@ -1500,6 +1568,28 @@ class SchemaMixin:
                     fallback_model_id, timeout_ms, retry_limit, minimum_confidence
                 ) VALUES (?, ?, ?, 0, 'off', 'decision-schema/v1', '1', ?, '', NULL, 3000, 0, 0.0)""",
                 builtin_agent_profiles,
+            )
+            # The learned-skill gate is active from the start: it names no model
+            # and runs on the default decision models (System > General >
+            # Models & Routing). Until those are set it has no effect and the
+            # skill learner falls back to its own heuristic.
+            cursor.execute(
+                """INSERT OR IGNORE INTO decision_profiles (
+                    profile_key, display_name, description, enabled, mode,
+                    schema_version, policy_version, schema_json, primary_model_id,
+                    fallback_model_id, timeout_ms, retry_limit, minimum_confidence
+                ) VALUES (?, ?, ?, 1, 'enforce', 'decision-schema/v1', '1', ?, '', NULL, 15000, 0, 0.0)""",
+                (
+                    "agent.skill_worthiness",
+                    "Learned Skill Gate",
+                    "Decides whether a finished turn is worth keeping as a learned skill for the agent.",
+                    json.dumps({"version": "decision-schema/v1", "fields": [{
+                        "key": "action", "kind": "choice",
+                        "description": "Whether the finished turn is worth keeping as a reusable learned skill: "
+                                       "create a new one, update an existing one, or skip.",
+                        "choices": ["skip", "create", "update"],
+                    }]}, sort_keys=True, separators=(",", ":")),
+                ),
             )
 
             # Decision Activity holds diagnostic metadata and, unless switched off, the
@@ -1582,6 +1672,39 @@ class SchemaMixin:
         ("detection_type", "TEXT"),
         ("detection_command", "TEXT"),
     )
+
+    def _backfill_points(self, cursor):
+        """Give runs from before absolute scoring their points (idempotent).
+
+        Every weight was 1.0 back then, so max_points is the level and the
+        result matches what a fresh run would have stored.
+        """
+        from evaluator.points import run_set_hash
+
+        cursor.execute("""
+            UPDATE individual_test_results
+            SET weight = 1.0,
+                max_points = level,
+                points = COALESCE(score, 0) * level
+            WHERE max_points IS NULL
+        """)
+        cursor.execute("SELECT run_id FROM evaluation_runs WHERE test_set_hash IS NULL")
+        for (run_id,) in cursor.fetchall():
+            cursor.execute(
+                "SELECT test_id, definition_hash, points, max_points FROM individual_test_results "
+                "WHERE run_id = ? AND status != 'skipped'",
+                (run_id,),
+            )
+            rows = [{'test_id': r[0], 'definition_hash': r[1], 'points': r[2], 'max_points': r[3]}
+                    for r in cursor.fetchall()]
+            if not rows:
+                continue
+            cursor.execute(
+                "UPDATE evaluation_runs SET total_points = ?, max_points = ?, tests_run = ?, "
+                "test_set_hash = ? WHERE run_id = ?",
+                (sum(r['points'] or 0 for r in rows), sum(r['max_points'] or 0 for r in rows),
+                 len(rows), run_set_hash(rows), run_id),
+            )
 
     def _migrate_decim_safety_events(self, cursor):
         """Add telemetry columns that are absent from a pre-existing table."""
@@ -1866,10 +1989,12 @@ class SchemaMixin:
     @staticmethod
     def _model_is_referenced(cursor, model_id):
         """True when a Decision Profile, setting, or agent still points at the model."""
+        chain = _has_fallback_chain(cursor)
         if cursor.execute(
             "SELECT 1 FROM decision_profiles "
-            "WHERE primary_model_id = ? OR fallback_model_id = ? LIMIT 1",
-            (model_id, model_id),
+            "WHERE primary_model_id = ? OR fallback_model_id = ?"
+            + (" OR instr(COALESCE(fallback_model_ids_json, ''), ?) > 0" if chain else "") + " LIMIT 1",
+            (model_id, model_id) + ((json.dumps(model_id),) if chain else ()),
         ).fetchone():
             return True
         if cursor.execute(
@@ -2013,9 +2138,11 @@ class SchemaMixin:
             converted += 1
             if not (is_decision and used_for_chat):
                 continue
+            chain = _has_fallback_chain(cursor)
             referenced = cursor.execute(
-                "SELECT 1 FROM decision_profiles WHERE primary_model_id = ? OR fallback_model_id = ? LIMIT 1",
-                (model["id"], model["id"])).fetchone()
+                "SELECT 1 FROM decision_profiles WHERE primary_model_id = ? OR fallback_model_id = ?"
+                + (" OR instr(COALESCE(fallback_model_ids_json, ''), ?) > 0" if chain else "") + " LIMIT 1",
+                (model["id"], model["id"]) + ((json.dumps(model["id"]),) if chain else ())).fetchone()
             if not referenced:
                 continue
             copy_id = f"{model['id']}-decision"
@@ -2031,6 +2158,11 @@ class SchemaMixin:
                  json.dumps(capabilities_for_type("decision", 0, model["capabilities"]), sort_keys=True)))
             for column in ("primary_model_id", "fallback_model_id"):
                 cursor.execute(f"UPDATE decision_profiles SET {column} = ? WHERE {column} = ?", (copy_id, model["id"]))
+            if chain:
+                cursor.execute(
+                    "UPDATE decision_profiles SET fallback_model_ids_json = replace(fallback_model_ids_json, ?, ?) "
+                    "WHERE instr(COALESCE(fallback_model_ids_json, ''), ?) > 0",
+                    (json.dumps(model["id"]), json.dumps(copy_id), json.dumps(model["id"])))
             split += 1
         return {"models_typed": converted, "decision_copies": split}
 
