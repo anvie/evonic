@@ -26,6 +26,8 @@ patch and re-run the checks.
 | `internal/driver/glfw/loop_desktop.go` | Added `waitEvents()` → `glfw.WaitEventsTimeout`, `wakeEventLoop()` → `glfw.PostEmptyEvent`. | Desktop implementation of the blocking loop. |
 | `internal/driver/glfw/loop_wasm.go` | Added `waitEvents()` → `pollEvents`, `wakeEventLoop()` → no-op. | WebAssembly has no blocking wait. |
 | `internal/driver/glfw/driver.go` | `Quit()` posts an empty event after closing `d.done`. | Otherwise shutdown waits for the event-loop timeout. |
+| `internal/cache/canvases.go` | `SetCanvasForObject()` refreshes TTL (`old.setAlive()`) when an object is already mapped to the same canvas, and overwrites the entry via `canvases.Store()` when moved to a new canvas. | Upstream `LoadOrStore` discarded the new `canvasInfo` without extending TTL. Combined with Evonet's blocking idle loop (`waitEvents(3600.0)`), the first repaint after >60 s idle ran `EnsureMinSize()` then `cache.Clean(true)`, evicting visible widgets (such as the server dropdown) from `canvases` so clicking them crashed with a nil canvas. |
+| `widget/select.go` | `Select.showPopUp()` returns early if `CanvasForObject(...)` is `nil`. | Defensive guard so a detached/evicted `Select` never panics in `NewPopUpMenu(..., nil)` and exits the GUI. |
 | `widget/richtext.go` | `textRenderer.Refresh()` converts each segment to `[]rune` **once per refresh** (cached per segment) instead of once per row. | Fixed the macOS GUI freeze, see below. |
 
 ### `widget/richtext.go` — the GUI freeze fix
@@ -59,6 +61,16 @@ ellipsis and concealed (password) segments still slice the same indices from the
 same rune slice.
 
 ## Regression test
+
+`third_party/fyne/internal/cache/canvases_test.go` adds:
+
+* `TestSetCanvasForObjectRefreshesTTL` — verifies that `SetCanvasForObject`
+  extends the entry's TTL across `Clean(true)` after an idle period longer than
+  `ValidDuration` and updates the stored canvas when an object moves windows.
+
+`internal/gui/fyne_patch_test.go` guards the `richtext.go`, `canvases.go`, and
+`select.go` patches at source level so Linux/headless CI catches accidental
+regressions on future Fyne bumps.
 
 `third_party/fyne/widget/richtext_evonet_test.go` (new file, not upstream) adds:
 

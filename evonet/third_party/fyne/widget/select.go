@@ -270,6 +270,13 @@ func (s *Select) popUpPos() fyne.Position {
 }
 
 func (s *Select) showPopUp() {
+	// Evonet patch: guard against nil canvas (e.g. if the widget is not attached
+	// or was evicted from cache) instead of panicking inside NewPopUpMenu.
+	c := fyne.CurrentApp().Driver().CanvasForObject(s.super())
+	if c == nil {
+		return
+	}
+
 	items := make([]*fyne.MenuItem, len(s.Options))
 	for i := range s.Options {
 		text := s.Options[i] // capture
@@ -279,7 +286,6 @@ func (s *Select) showPopUp() {
 		})
 	}
 
-	c := fyne.CurrentApp().Driver().CanvasForObject(s.super())
 	pop := NewPopUpMenu(fyne.NewMenu("", items...), c)
 	pop.alignment = s.Alignment
 	pop.ShowAtPosition(s.popUpPos())
