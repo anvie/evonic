@@ -1,0 +1,566 @@
+"""Generate and persist validated video artifacts for the Video Generator skill."""
+
+from __future__ import annotations
+
+from collections import defaultdict, deque
+from contextlib import contextmanager
+import hashlib
+import importlib.util
+import ipaddress
+import os
+import re
+import socket
+import sys
+import threading
+import time
+from typing import Any, Iterator, Mapping
+from urllib.parse import urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+_MAX_PROMPT_LENGTH = 4_000
+_MAX_NEGATIVE_PROMPT_LENGTH = 4_000
+_MAX_VIDEOS_PER_REQUEST = 4
+_MAX_FRAME_COUNT = 10_000
+_MAX_OUTPUT_MEGABYTES = 512
+_DEFAULT_OUTPUT_MEGABYTES = 200
+_RATE_LOCK = threading.Lock()
+_RATE_BUCKETS: dict[str, deque[tuple[float, int]]] = defaultdict(deque)
+_ACTIVE_REQUESTS: dict[str, int] = defaultdict(int)
+_SAFE_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_EXTENSION_BY_MIME_TYPE = {
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "video/quicktime": ".mov",
+    "video/x-matroska": ".mkv",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+}
+
+
+def _load_providers():
+    """Import the skill's providers package by path.
+
+    Evonic loads this file under a synthetic package (for example
+    ``skill_tools_video_generator.tools.generate_video``).  Loading the
+    providers package explicitly from disk keeps this tool self-contained and
+    import-safe.
+    """
+    name = "skill_video_generator_providers"
+    module = sys.modules.get(name)
+    if module is not None:
+        return module
+    directory = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "providers"
+    )
+    spec = importlib.util.spec_from_file_location(
+        name,
+        os.path.join(directory, "__init__.py"),
+        submodule_search_locations=[directory],
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
+_providers = _load_providers()
+SafeErrorCode = _providers.SafeErrorCode
+VideoArtifact = _providers.VideoArtifact
+VideoGenerationError = _providers.VideoGenerationError
+VideoGenerationRequest = _providers.VideoGenerationRequest
+provider_registry = _providers.provider_registry
+
+
+def _error(code: SafeErrorCode, message: str) -> dict:
+    return {"status": "error", "error": {"code": code.value, "message": message}}
+
+
+def _audit_event(
+    agent: Mapping[str, Any],
+    outcome: str,
+    *,
+    provider: str | None = None,
+    video_count: int = 0,
+) -> None:
+    """Emit minimal operational telemetry without prompts, credentials, or URLs."""
+    import logging
+
+    logging.getLogger(__name__).info(
+        "video_generation outcome=%s agent=%s provider=%s videos=%d",
+        outcome,
+        _agent_key(agent),
+        provider or "none",
+        video_count,
+    )
+
+
+def _boolean(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+def _provider_enabled(provider_id: str | None, config: Mapping[str, Any]) -> bool:
+    """Return the selected provider's explicit administrator-controlled state."""
+    if not isinstance(provider_id, str) or not provider_id.strip():
+        return False
+    config_key = f"{provider_id.strip().replace('-', '_')}_enabled"
+    return _boolean(config.get(config_key))
+
+
+def _positive_int(
+    value: Any, default: int, field: str, *, maximum: int | None = None
+) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise VideoGenerationError(
+            SafeErrorCode.INVALID_REQUEST, f"{field} must be an integer."
+        )
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise VideoGenerationError(
+            SafeErrorCode.INVALID_REQUEST, f"{field} must be an integer."
+        ) from exc
+    if parsed < 1:
+        raise VideoGenerationError(
+            SafeErrorCode.INVALID_REQUEST, f"{field} must be at least 1."
+        )
+    if maximum is not None and parsed > maximum:
+        raise VideoGenerationError(
+            SafeErrorCode.INVALID_REQUEST, f"{field} exceeds the permitted limit."
+        )
+    return parsed
+
+
+def _agent_key(agent: Mapping[str, Any]) -> str:
+    """Return an opaque per-agent limiter key without putting prompt data in telemetry."""
+    for field in ("id", "agent_id", "name"):
+        value = agent.get(field)
+        if isinstance(value, (str, int)) and str(value):
+            return hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:16]
+    return "unknown-agent"
+
+
+@contextmanager
+def _request_budget(
+    agent: Mapping[str, Any], config: Mapping[str, Any], video_count: int
+) -> Iterator[None]:
+    """Apply in-process per-agent request, video, and concurrency limits."""
+    key = _agent_key(agent)
+    window = _positive_int(
+        config.get("rate_limit_window_seconds"),
+        60,
+        "rate_limit_window_seconds",
+        maximum=3600,
+    )
+    max_requests = _positive_int(
+        config.get("requests_per_minute", config.get("max_requests_per_window")),
+        4,
+        "requests_per_minute",
+        maximum=60,
+    )
+    max_videos = _positive_int(
+        config.get("videos_per_day", config.get("max_videos_per_window")),
+        10,
+        "videos_per_day",
+        maximum=10_000,
+    )
+    max_concurrent = _positive_int(
+        config.get("max_concurrent_requests"), 1, "max_concurrent_requests", maximum=4
+    )
+    now = time.monotonic()
+    with _RATE_LOCK:
+        bucket = _RATE_BUCKETS[key]
+        while bucket and now - bucket[0][0] >= window:
+            bucket.popleft()
+        request_count = len(bucket)
+        video_total = sum(videos for _, videos in bucket)
+        if _ACTIVE_REQUESTS[key] >= max_concurrent:
+            raise VideoGenerationError(
+                SafeErrorCode.RATE_LIMITED,
+                "Too many video generations are already running for this agent.",
+            )
+        if request_count >= max_requests:
+            raise VideoGenerationError(
+                SafeErrorCode.RATE_LIMITED,
+                "Video generation request limit exceeded; retry later.",
+            )
+        if video_total + video_count > max_videos:
+            raise VideoGenerationError(
+                SafeErrorCode.QUOTA_EXCEEDED,
+                "Video generation quota exceeded; retry later.",
+            )
+        _ACTIVE_REQUESTS[key] += 1
+        # Account at admission time so a failed provider call cannot be retried
+        # indefinitely to evade operational rate and cost controls.
+        bucket.append((now, video_count))
+    try:
+        yield
+    finally:
+        with _RATE_LOCK:
+            _ACTIVE_REQUESTS[key] = max(0, _ACTIVE_REQUESTS[key] - 1)
+
+
+def _optional_text(args: Mapping[str, Any], field: str, max_length: int) -> str | None:
+    value = args.get(field)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise VideoGenerationError(
+            SafeErrorCode.INVALID_REQUEST, f"{field} must be text."
+        )
+    value = value.strip()
+    if not value:
+        return None
+    if len(value) > max_length:
+        raise VideoGenerationError(
+            SafeErrorCode.INVALID_REQUEST, f"{field} is too long."
+        )
+    return value
+
+
+def _optional_number(
+    args: Mapping[str, Any], field: str, *, minimum: float, maximum: float
+) -> float | None:
+    value = args.get(field)
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise VideoGenerationError(
+            SafeErrorCode.INVALID_REQUEST, f"{field} must be a number."
+        )
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise VideoGenerationError(
+            SafeErrorCode.INVALID_REQUEST, f"{field} must be a number."
+        ) from exc
+    if not minimum <= parsed <= maximum:
+        raise VideoGenerationError(
+            SafeErrorCode.INVALID_REQUEST, f"{field} is outside the permitted range."
+        )
+    return parsed
+
+
+def _normalize_request(
+    args: Mapping[str, Any], configured_limit: int
+) -> VideoGenerationRequest:
+    prompt = _optional_text(args, "prompt", _MAX_PROMPT_LENGTH)
+    if not prompt:
+        raise VideoGenerationError(
+            SafeErrorCode.INVALID_REQUEST, "A video prompt is required."
+        )
+
+    size = _optional_text(args, "size", 32) or _optional_text(
+        args, "aspect_ratio", 32
+    )
+    if size is not None and not re.fullmatch(r"\d{2,5}x\d{2,5}", size):
+        raise VideoGenerationError(
+            SafeErrorCode.INVALID_REQUEST, "size must use WIDTHxHEIGHT notation."
+        )
+
+    count = _positive_int(args.get("count"), 1, "count", maximum=_MAX_VIDEOS_PER_REQUEST)
+    if count > configured_limit:
+        raise VideoGenerationError(
+            SafeErrorCode.INVALID_REQUEST,
+            "Requested video count exceeds the configured limit.",
+        )
+
+    seed = args.get("seed")
+    if seed is not None:
+        if isinstance(seed, bool):
+            raise VideoGenerationError(
+                SafeErrorCode.INVALID_REQUEST, "seed must be an integer."
+            )
+        try:
+            seed = int(seed)
+        except (TypeError, ValueError) as exc:
+            raise VideoGenerationError(
+                SafeErrorCode.INVALID_REQUEST, "seed must be an integer."
+            ) from exc
+
+    frame_count = None
+    if args.get("frame_count") is not None:
+        frame_count = _positive_int(
+            args.get("frame_count"), 1, "frame_count", maximum=_MAX_FRAME_COUNT
+        )
+
+    output_format = _optional_text(args, "output_format", 16)
+    if output_format is not None:
+        output_format = output_format.lower().lstrip(".")
+        if output_format not in {"mp4", "webm", "mov", "mkv", "gif", "webp"}:
+            raise VideoGenerationError(
+                SafeErrorCode.INVALID_REQUEST,
+                "output_format must be mp4, webm, mov, mkv, gif, or webp.",
+            )
+
+    return VideoGenerationRequest(
+        prompt=prompt,
+        size=size,
+        count=count,
+        fps=_optional_number(args, "fps", minimum=1, maximum=120),
+        frame_count=frame_count,
+        duration_seconds=_optional_number(
+            args, "duration_seconds", minimum=0.1, maximum=60
+        ),
+        negative_prompt=_optional_text(
+            args, "negative_prompt", _MAX_NEGATIVE_PROMPT_LENGTH
+        ),
+        seed=seed,
+        model=_optional_text(args, "model", 256),
+        output_format=output_format,
+    )
+
+
+def _resolve_provider(args: Mapping[str, Any], config: Mapping[str, Any]):
+    explicit = _optional_text(args, "provider", 128)
+    default = str(config.get("default_provider") or "").strip() or None
+    provider = provider_registry.resolve(explicit, default)
+    if not _provider_enabled(provider.id, config):
+        raise VideoGenerationError(
+            SafeErrorCode.PROVIDER_DISABLED,
+            "The selected video provider is not enabled for this skill.",
+        )
+    return provider
+
+
+def _configured_max_bytes(config: Mapping[str, Any]) -> int:
+    megabytes = _positive_int(
+        config.get("max_output_megabytes"),
+        _DEFAULT_OUTPUT_MEGABYTES,
+        "max_output_megabytes",
+        maximum=_MAX_OUTPUT_MEGABYTES,
+    )
+    return megabytes * 1024 * 1024
+
+
+def _validated_filename(filename: str, mime_type: str, index: int) -> str:
+    if not _SAFE_FILENAME.fullmatch(filename) or ".." in filename:
+        raise VideoGenerationError(
+            SafeErrorCode.ARTIFACT_INVALID,
+            "Provider returned an unsafe video filename.",
+        )
+    extension = _EXTENSION_BY_MIME_TYPE.get(mime_type)
+    if not extension:
+        raise VideoGenerationError(
+            SafeErrorCode.ARTIFACT_INVALID,
+            "Provider returned an unsupported video MIME type.",
+        )
+    stem, supplied_extension = os.path.splitext(filename)
+    if supplied_extension.lower() != extension:
+        filename = f"{stem}{extension}"
+    # Providers commonly use deterministic filenames. Add a nanosecond Unix
+    # timestamp so repeated requests can coexist while retaining the provider
+    # filename for human recognition and sortable creation order.
+    return f"generated-video-{index + 1}-{time.time_ns()}-{filename}"
+
+
+def _is_public_https_url(value: str) -> bool:
+    """Allow only HTTPS URLs resolving to publicly routable addresses."""
+    parsed = urlparse(value)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+    ):
+        return False
+    try:
+        addresses = {
+            item[4][0]
+            for item in socket.getaddrinfo(
+                parsed.hostname, parsed.port or 443, type=socket.SOCK_STREAM
+            )
+        }
+        return bool(addresses) and all(
+            not ipaddress.ip_address(address).is_private
+            and not ipaddress.ip_address(address).is_loopback
+            and not ipaddress.ip_address(address).is_link_local
+            and not ipaddress.ip_address(address).is_reserved
+            for address in addresses
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def _download_video(url: str, max_bytes: int) -> bytes:
+    """Download a provider video without following redirects or reaching private networks."""
+    if not _is_public_https_url(url):
+        raise VideoGenerationError(
+            SafeErrorCode.ARTIFACT_INVALID, "Provider returned an unsafe video URL."
+        )
+    opener = build_opener(HTTPRedirectHandler())
+    opener.redirect_request = lambda *_args, **_kwargs: None
+    try:
+        with opener.open(
+            Request(url, headers={"Accept": "video/*,image/webp,image/gif"}),
+            timeout=30,
+        ) as response:
+            content_type = response.headers.get_content_type()
+            if not (
+                content_type.startswith("video/")
+                or content_type in {"image/gif", "image/webp"}
+            ):
+                raise VideoGenerationError(
+                    SafeErrorCode.ARTIFACT_INVALID,
+                    "Provider URL did not return a video.",
+                )
+            data = response.read(max_bytes + 1)
+    except VideoGenerationError:
+        raise
+    except Exception as exc:
+        raise VideoGenerationError(
+            SafeErrorCode.ARTIFACT_INVALID,
+            "Provider video URL could not be retrieved.",
+        ) from exc
+    if len(data) > max_bytes:
+        raise VideoGenerationError(
+            SafeErrorCode.ARTIFACT_INVALID,
+            "Generated video exceeds the maximum artifact size.",
+        )
+    return data
+
+
+def _sniff_video_family(data: bytes) -> str:
+    """Return a coarse container family from magic bytes, or an empty string."""
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        return "video/mp4"
+    if data[:4] == b"\x1a\x45\xdf\xa3":
+        return "video/webm"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return ""
+
+
+def _validate_video_bytes(
+    artifact: VideoArtifact, max_bytes: int
+) -> tuple[bytes, str]:
+    data = (
+        artifact.data if artifact.data is not None else _download_video(artifact.url or "", max_bytes)
+    )
+    if not data:
+        raise VideoGenerationError(
+            SafeErrorCode.ARTIFACT_INVALID, "Provider returned an empty video artifact."
+        )
+    if len(data) > max_bytes:
+        raise VideoGenerationError(
+            SafeErrorCode.ARTIFACT_INVALID,
+            "Generated video exceeds the maximum artifact size.",
+        )
+    mime_type = artifact.mime_type.lower()
+    family = _sniff_video_family(data)
+    if not family:
+        raise VideoGenerationError(
+            SafeErrorCode.ARTIFACT_INVALID,
+            "Provider returned unsafe or unrecognized video data.",
+        )
+    allowed = {
+        "video/mp4": {"video/mp4", "video/quicktime"},
+        "video/webm": {"video/webm", "video/x-matroska"},
+        "image/gif": {"image/gif"},
+        "image/webp": {"image/webp"},
+    }[family]
+    if mime_type not in allowed:
+        raise VideoGenerationError(
+            SafeErrorCode.ARTIFACT_INVALID,
+            "Generated video MIME type does not match its content.",
+        )
+    # Keep the container family precise when the provider used a broad type.
+    if mime_type != family and mime_type not in {"video/quicktime", "video/x-matroska"}:
+        mime_type = family
+    return data, mime_type
+
+
+def _persist_video(agent: Mapping[str, Any], filename: str, data: bytes) -> str:
+    from backend.tools.save_artifact import (
+        _artifacts_dir,
+        _chown_to_run_as,
+        _resolve_run_as_user,
+    )
+    from backend.tools._workspace import effective_agent_id
+
+    agent_id = effective_agent_id(dict(agent))
+    if not agent_id:
+        raise VideoGenerationError(
+            SafeErrorCode.ARTIFACT_INVALID,
+            "Agent context has no artifact destination.",
+        )
+    directory = _artifacts_dir(agent_id, _resolve_run_as_user(dict(agent)))
+    filepath = os.path.join(directory, filename)
+    with open(filepath, "xb") as artifact_file:
+        artifact_file.write(data)
+    _chown_to_run_as(filepath, _resolve_run_as_user(dict(agent)))
+    return filename
+
+
+def execute(agent: dict, args: dict) -> dict:
+    """Generate videos through one configured provider and return artifact metadata."""
+    try:
+        from backend.skills_manager import skills_manager
+
+        config = skills_manager.get_skill_config("video-generator")
+        configured_limit = _positive_int(
+            config.get("max_videos_per_request"),
+            1,
+            "max_videos_per_request",
+            maximum=_MAX_VIDEOS_PER_REQUEST,
+        )
+        request = _normalize_request(args, configured_limit)
+        provider = _resolve_provider(args, config)
+        max_bytes = _configured_max_bytes(config)
+        with _request_budget(agent, config, request.count):
+            result = provider_registry.generate(
+                request, config, provider_id=provider.id
+            )
+            if len(result.artifacts) > request.count:
+                raise VideoGenerationError(
+                    SafeErrorCode.ARTIFACT_INVALID,
+                    "Provider returned more videos than requested.",
+                )
+
+            artifacts = []
+            for index, artifact in enumerate(result.artifacts):
+                data, mime_type = _validate_video_bytes(artifact, max_bytes)
+                filename = _validated_filename(artifact.filename, mime_type, index)
+                stored_filename = _persist_video(agent, filename, data)
+                artifacts.append(
+                    {
+                        "filename": stored_filename,
+                        "mime_type": mime_type,
+                        "size": len(data),
+                    }
+                )
+        _audit_event(
+            agent, "success", provider=result.provider_id, video_count=len(artifacts)
+        )
+        payload = {
+            "status": "success",
+            "provider": result.provider_id,
+            "model": result.model,
+            "artifacts": artifacts,
+        }
+        if result.warnings:
+            payload["warnings"] = list(result.warnings)
+        return payload
+    except VideoGenerationError as exc:
+        _audit_event(agent, exc.code.value)
+        return _error(exc.code, exc.message)
+    except FileExistsError:
+        _audit_event(agent, SafeErrorCode.ARTIFACT_INVALID.value)
+        return _error(
+            SafeErrorCode.ARTIFACT_INVALID,
+            "Generated artifact filename already exists; retry the request.",
+        )
+    except Exception:
+        _audit_event(agent, SafeErrorCode.GENERATION_FAILED.value)
+        return _error(
+            SafeErrorCode.GENERATION_FAILED, "Video generation could not be completed."
+        )

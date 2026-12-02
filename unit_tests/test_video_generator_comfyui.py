@@ -1,0 +1,442 @@
+"""Submission, injection, and safety tests for the ComfyUI video provider.
+
+ComfyUI exposes an administrator-approved *workflow* rather than a fixed
+text-to-video schema, so these tests pin down three things:
+
+* the adapter only fills the provider-neutral prompt/seed/size/fps/frame fields
+  into the approved graph and never accepts free-form graph input from an agent,
+* it submits to ``POST /prompt``, polls ``GET /history/<id>`` and fetches the
+  first video output via ``GET /view``, and
+* the endpoint stays behind administrator configuration and local-endpoint
+  validation.
+"""
+
+import importlib.util
+import json
+import os
+import sys
+
+import pytest
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROVIDERS_DIR = os.path.join(
+    ROOT_DIR, "skills", "video-generator", "backend", "providers"
+)
+
+# Load the skill's providers under a unique package name. Several skills ship a
+# top-level "providers" package, so a plain sys.path import would collide with
+# the Image Generator tests when both suites run in one pytest process.
+_PACKAGE_NAME = "video_generator_providers_test"
+_spec = importlib.util.spec_from_file_location(
+    _PACKAGE_NAME,
+    os.path.join(PROVIDERS_DIR, "__init__.py"),
+    submodule_search_locations=[PROVIDERS_DIR],
+)
+_providers = importlib.util.module_from_spec(_spec)
+sys.modules[_PACKAGE_NAME] = _providers
+assert _spec.loader is not None
+_spec.loader.exec_module(_providers)
+
+SafeErrorCode = _providers.SafeErrorCode
+VideoGenerationError = _providers.VideoGenerationError
+VideoGenerationRequest = _providers.VideoGenerationRequest
+ComfyUiVideoProvider = _providers.ComfyUiVideoProvider
+
+MP4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+WEBM = b"\x1a\x45\xdf\xa3" + b"\x00" * 32
+
+
+def _config(**overrides):
+    config = {
+        "comfyui_endpoint": "http://127.0.0.1:8188",
+        "comfyui_workflow_template": "Anim-H3",
+        "comfyui_timeout_seconds": 900,
+        "comfyui_polling_interval_seconds": 1,
+    }
+    config.update(overrides)
+    return config
+
+
+def _workflow():
+    """A minimal text-to-video graph with discoverable neutral inputs."""
+    return {
+        "1": {
+            "class_type": "CheckpointLoaderSimple",
+            "inputs": {"ckpt_name": "video_model.safetensors"},
+        },
+        "2": {
+            "class_type": "CLIPTextEncode",
+            "inputs": {"text": "template prompt", "clip": ["1", 1]},
+        },
+        "3": {
+            "class_type": "CLIPTextEncode",
+            "inputs": {"text": "blurry, static", "clip": ["1", 1]},
+        },
+        "4": {
+            "class_type": "EmptyLatentVideo",
+            "inputs": {"width": 832, "height": 480, "length": 81},
+        },
+        "5": {
+            "class_type": "KSampler",
+            "inputs": {
+                "seed": 0,
+                "positive": ["2", 0],
+                "negative": ["3", 0],
+                "latent_image": ["4", 0],
+            },
+        },
+        "6": {
+            "class_type": "VAEDecode",
+            "inputs": {"samples": ["5", 0], "vae": ["1", 2]},
+        },
+        "7": {
+            "class_type": "VHS_VideoCombine",
+            "inputs": {
+                "images": ["6", 0],
+                "frame_rate": 24,
+                "save_output": True,
+            },
+        },
+    }
+
+
+def _history(filename="AnimH3_00001.mp4", key="gifs", status=None):
+    entry = {
+        "outputs": {
+            "7": {
+                key: [
+                    {
+                        "filename": filename,
+                        "subfolder": "",
+                        "type": "output",
+                        "format": "video/h264-mp4",
+                    }
+                ]
+            }
+        }
+    }
+    if status is not None:
+        entry["status"] = status
+    return {"job-1": entry}
+
+
+class _Client:
+    """Stand-in for BoundedHttpClient that records every request."""
+
+    def __init__(self, history, content_type="video/mp4", data=MP4):
+        self.calls = []
+        self._history = history
+        self._content_type = content_type
+        self._data = data
+
+    def json(self, method, path, payload=None, *, headers=None):
+        self.calls.append(
+            {
+                "method": method,
+                "path": path,
+                "payload": payload,
+                "headers": dict(headers or {}),
+            }
+        )
+        if path == "/prompt":
+            return {"prompt_id": "job-1"}
+        if path.startswith("/history/"):
+            return self._history
+        raise AssertionError(f"unexpected json path: {path}")
+
+    def request(self, method, path, *, body=None, headers=None, max_bytes=None):
+        self.calls.append(
+            {
+                "method": method,
+                "path": path,
+                "payload": None,
+                "headers": dict(headers or {}),
+                "max_bytes": max_bytes,
+            }
+        )
+        return self._data, self._content_type
+
+
+@pytest.fixture
+def install_workflow(tmp_path, monkeypatch):
+    """Install a workflow template and point the provider at its directory."""
+
+    def _install(workflow, name="Anim-H3"):
+        (tmp_path / f"{name}.json").write_text(json.dumps(workflow), encoding="utf-8")
+        monkeypatch.setattr(
+            ComfyUiVideoProvider,
+            "_workflow_directory",
+            staticmethod(lambda: str(tmp_path)),
+        )
+
+    return _install
+
+
+def _generate(provider, client, request, config=None, monkeypatch=None):
+    if monkeypatch is not None:
+        monkeypatch.setattr(provider, "_client", lambda _config: client)
+    return provider.generate(request, config or _config())
+
+
+def test_comfyui_submits_approved_workflow_and_fetches_video(
+    install_workflow, monkeypatch
+):
+    provider = ComfyUiVideoProvider()
+    install_workflow(_workflow())
+    client = _Client(_history())
+
+    result = _generate(
+        provider,
+        client,
+        VideoGenerationRequest(
+            prompt="a paper boat in the rain",
+            size="512x288",
+            seed=7,
+            fps=12,
+            frame_count=25,
+        ),
+        monkeypatch=monkeypatch,
+    )
+
+    submit = client.calls[0]
+    assert submit["method"] == "POST" and submit["path"] == "/prompt"
+    submitted = submit["payload"]["prompt"]
+    assert isinstance(submit["payload"]["client_id"], str) and submit["payload"]["client_id"]
+
+    # Prompt, seed, dimensions, fps and length land on the approved nodes.
+    assert submitted["2"]["inputs"]["text"] == "a paper boat in the rain"
+    assert submitted["5"]["inputs"]["seed"] == 7
+    assert (
+        submitted["4"]["inputs"]["width"],
+        submitted["4"]["inputs"]["height"],
+    ) == (512, 288)
+    assert submitted["4"]["inputs"]["length"] == 25
+    assert submitted["7"]["inputs"]["frame_rate"] == 12
+
+    # The first video output is fetched through the same-origin /view path.
+    view = client.calls[-1]
+    assert view["method"] == "GET"
+    assert view["path"].startswith("/view?")
+    assert "AnimH3_00001.mp4" in view["path"]
+
+    assert result.provider_id == "comfyui"
+    assert len(result.artifacts) == 1
+    assert result.artifacts[0].data == MP4
+    assert result.artifacts[0].mime_type == "video/mp4"
+    assert result.artifacts[0].filename == "AnimH3_00001.mp4"
+
+
+def test_comfyui_uses_workflow_dimensions_when_size_is_omitted(
+    install_workflow, monkeypatch
+):
+    provider = ComfyUiVideoProvider()
+    install_workflow(_workflow())
+    client = _Client(_history())
+
+    result = _generate(
+        provider,
+        client,
+        VideoGenerationRequest(prompt="a quiet street", seed=3),
+        monkeypatch=monkeypatch,
+    )
+
+    submitted = client.calls[0]["payload"]["prompt"]
+    assert submitted["4"]["inputs"]["width"] == 832
+    assert submitted["4"]["inputs"]["height"] == 480
+    assert not result.warnings
+
+
+def test_comfyui_derives_frame_count_from_workflow_fps(install_workflow, monkeypatch):
+    provider = ComfyUiVideoProvider()
+    install_workflow(_workflow())
+    client = _Client(_history())
+
+    _generate(
+        provider,
+        client,
+        VideoGenerationRequest(prompt="drifting clouds", duration_seconds=2),
+        monkeypatch=monkeypatch,
+    )
+
+    submitted = client.calls[0]["payload"]["prompt"]
+    # The template's frame_rate is 24, so two seconds becomes 48 frames.
+    assert submitted["4"]["inputs"]["length"] == 48
+
+
+def test_comfyui_handles_noise_seed_and_video_length_variants(
+    install_workflow, monkeypatch
+):
+    provider = ComfyUiVideoProvider()
+    workflow = _workflow()
+    workflow["4"] = {
+        "class_type": "EmptyHunyuanLatentVideo",
+        "inputs": {"width": 1280, "height": 720, "video_length": 121},
+    }
+    workflow["5"]["class_type"] = "KSamplerAdvanced"
+    workflow["5"]["inputs"].pop("seed")
+    workflow["5"]["inputs"]["noise_seed"] = 0
+    install_workflow(workflow)
+    client = _Client(_history())
+
+    _generate(
+        provider,
+        client,
+        VideoGenerationRequest(prompt="a slow pan", seed=9, frame_count=33),
+        monkeypatch=monkeypatch,
+    )
+
+    submitted = client.calls[0]["payload"]["prompt"]
+    assert submitted["5"]["inputs"]["noise_seed"] == 9
+    assert submitted["4"]["inputs"]["video_length"] == 33
+
+
+def test_comfyui_reads_core_savevideo_images_key(install_workflow, monkeypatch):
+    provider = ComfyUiVideoProvider()
+    install_workflow(_workflow())
+    client = _Client(
+        _history(filename="AnimH3_00001.webm", key="images"),
+        content_type="video/webm",
+        data=WEBM,
+    )
+
+    result = _generate(
+        provider, client, VideoGenerationRequest(prompt="a lantern"), monkeypatch=monkeypatch
+    )
+
+    assert result.artifacts[0].mime_type == "video/webm"
+    assert result.artifacts[0].filename == "AnimH3_00001.webm"
+
+
+def test_comfyui_rejects_a_job_that_only_returns_png_frames(
+    install_workflow, monkeypatch
+):
+    provider = ComfyUiVideoProvider()
+    install_workflow(_workflow())
+    client = _Client(_history(filename="AnimH3_00001.png", key="images"))
+
+    with pytest.raises(VideoGenerationError) as error:
+        _generate(
+            provider,
+            client,
+            VideoGenerationRequest(prompt="a lantern"),
+            monkeypatch=monkeypatch,
+        )
+
+    assert error.value.code is SafeErrorCode.GENERATION_FAILED
+
+
+def test_comfyui_does_not_mutate_the_approved_template(install_workflow, monkeypatch):
+    provider = ComfyUiVideoProvider()
+    template = _workflow()
+    install_workflow(template)
+    client = _Client(_history())
+
+    _generate(
+        provider,
+        client,
+        VideoGenerationRequest(prompt="a comet", seed=11, size="320x180"),
+        monkeypatch=monkeypatch,
+    )
+
+    assert template["2"]["inputs"]["text"] == "template prompt"
+    assert template["5"]["inputs"]["seed"] == 0
+    assert template["4"]["inputs"]["width"] == 832
+
+
+def test_comfyui_missing_workflow_template_is_reported(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        ComfyUiVideoProvider,
+        "_workflow_directory",
+        staticmethod(lambda: str(tmp_path)),
+    )
+
+    with pytest.raises(VideoGenerationError) as error:
+        ComfyUiVideoProvider._load_workflow(
+            _config(comfyui_workflow_template="Anim-H3")
+        )
+
+    assert error.value.code is SafeErrorCode.PROVIDER_CONFIGURATION
+
+
+def test_comfyui_requires_a_configured_template():
+    with pytest.raises(VideoGenerationError) as error:
+        ComfyUiVideoProvider._load_workflow(
+            _config(comfyui_workflow_template="")
+        )
+
+    assert error.value.code is SafeErrorCode.PROVIDER_CONFIGURATION
+
+
+@pytest.mark.parametrize(
+    "name", ["../evil", "a/b", ".hidden", "bad/name", ".."]
+)
+def test_comfyui_rejects_unsafe_template_names(name):
+    with pytest.raises(VideoGenerationError) as error:
+        ComfyUiVideoProvider._load_workflow(
+            _config(comfyui_workflow_template=name)
+        )
+
+    assert error.value.code is SafeErrorCode.PROVIDER_CONFIGURATION
+
+
+def test_configuration_issues_reports_a_missing_template_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        ComfyUiVideoProvider,
+        "_workflow_directory",
+        staticmethod(lambda: str(tmp_path)),
+    )
+
+    assert ComfyUiVideoProvider.configuration_issues(
+        _config(comfyui_workflow_template="Anim-H3")
+    ) == ["ComfyUI Workflow Template"]
+
+    (tmp_path / "Anim-H3.json").write_text(json.dumps(_workflow()), encoding="utf-8")
+    assert ComfyUiVideoProvider.configuration_issues(
+        _config(comfyui_workflow_template="Anim-H3")
+    ) == []
+
+
+def test_comfyui_polls_until_the_job_finishes(install_workflow, monkeypatch):
+    provider = ComfyUiVideoProvider()
+    install_workflow(_workflow())
+
+    class _PollingClient(_Client):
+        def __init__(self):
+            super().__init__({})
+            self._polls = 0
+
+        def json(self, method, path, payload=None, *, headers=None):
+            if path.startswith("/history/"):
+                self._polls += 1
+                if self._polls < 2:
+                    self.calls.append({"method": method, "path": path, "payload": None})
+                    return {}
+                return _history()
+            return super().json(method, path, payload, headers=headers)
+
+    client = _PollingClient()
+    result = _generate(
+        provider,
+        client,
+        VideoGenerationRequest(prompt="slow render"),
+        monkeypatch=monkeypatch,
+    )
+
+    assert client._polls == 2
+    assert len(result.artifacts) == 1
+
+
+def test_comfyui_reports_workflow_execution_errors(install_workflow, monkeypatch):
+    provider = ComfyUiVideoProvider()
+    install_workflow(_workflow())
+    client = _Client(_history(status={"status_str": "error"}))
+
+    with pytest.raises(VideoGenerationError) as error:
+        _generate(
+            provider,
+            client,
+            VideoGenerationRequest(prompt="a broken render"),
+            monkeypatch=monkeypatch,
+        )
+
+    assert error.value.code is SafeErrorCode.GENERATION_FAILED
