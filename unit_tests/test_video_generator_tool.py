@@ -196,3 +196,129 @@ def test_list_providers_reports_a_missing_comfyui_template(monkeypatch, tmp_path
     assert provider["id"] == "comfyui"
     assert provider["configured"] is False
     assert "ComfyUI Workflow Template" in provider["missing_config"]
+
+
+# -- reference image confinement -----------------------------------------
+
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+
+def _write_png(path: Path, data: bytes = PNG_BYTES) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def test_reference_images_reject_paths_outside_the_agent_roots(video_tool, tmp_path):
+    outside = _write_png(tmp_path / "elsewhere" / "scene.png")
+
+    result = video_tool.execute(
+        {"id": "video-tool-agent-ref"},
+        {"prompt": "A scene", "reference_images": [str(outside)]},
+    )
+
+    assert result["status"] == "error"
+    assert result["error"]["code"] == "permission_denied"
+
+
+def test_reference_images_reject_another_agents_attachments(video_tool, tmp_path):
+    other = _write_png(
+        tmp_path / "data" / "attachments" / "someone-else" / "scene.png"
+    )
+
+    result = video_tool.execute(
+        {"id": "video-tool-agent-ref"},
+        {"prompt": "A scene", "reference_images": [str(other)]},
+    )
+
+    assert result["status"] == "error"
+    assert result["error"]["code"] == "permission_denied"
+
+
+def test_reference_images_from_agent_attachments_reach_the_provider_check(
+    video_tool, tmp_path
+):
+    attachment = _write_png(
+        tmp_path / "data" / "attachments" / "video-tool-agent-ref" / "scene.png"
+    )
+
+    result = video_tool.execute(
+        {"id": "video-tool-agent-ref"},
+        {"prompt": "A scene", "reference_images": [str(attachment)]},
+    )
+
+    # The path is accepted, so the rejection now comes from the mock provider
+    # not advertising reference-image support.
+    assert result["status"] == "error"
+    assert result["error"]["code"] == "invalid_request"
+    assert "does not support reference images" in result["error"]["message"]
+
+
+def test_reference_images_reject_content_that_does_not_match_the_extension(
+    video_tool, tmp_path
+):
+    spoofed = _write_png(
+        tmp_path / "data" / "attachments" / "video-tool-agent-ref" / "scene.png",
+        data=b"\xff\xd8\xff\xe0" + b"\x00" * 32,
+    )
+
+    result = video_tool.execute(
+        {"id": "video-tool-agent-ref"},
+        {"prompt": "A scene", "reference_images": [str(spoofed)]},
+    )
+
+    assert result["status"] == "error"
+    assert result["error"]["code"] == "invalid_request"
+    assert "does not match its file type" in result["error"]["message"]
+
+
+def test_reference_images_are_limited_to_nine_paths(video_tool):
+    result = video_tool.execute(
+        {"id": "video-tool-agent-ref"},
+        {"prompt": "A scene", "reference_images": ["a.png"] * 10},
+    )
+
+    assert result["status"] == "error"
+    assert result["error"]["code"] == "invalid_request"
+    assert "At most 9 reference images" in result["error"]["message"]
+
+
+def test_reference_images_accept_a_repository_relative_path(video_tool, tmp_path):
+    _write_png(
+        tmp_path / "data" / "attachments" / "video-tool-agent-rel" / "scene.png"
+    )
+
+    result = video_tool.execute(
+        {"id": "video-tool-agent-rel"},
+        {
+            "prompt": "A scene",
+            "reference_images": [
+                "data/attachments/video-tool-agent-rel/scene.png"
+            ],
+        },
+    )
+
+    assert result["status"] == "error"
+    # Confinement passed; the mock provider simply cannot use the image.
+    assert result["error"]["code"] == "invalid_request"
+    assert "does not support reference images" in result["error"]["message"]
+
+
+def test_reference_images_accept_a_bare_attachment_filename(video_tool, tmp_path):
+    _write_png(
+        tmp_path
+        / "data"
+        / "attachments"
+        / "video-tool-agent-name"
+        / "session-1"
+        / "scene.png"
+    )
+
+    result = video_tool.execute(
+        {"id": "video-tool-agent-name"},
+        {"prompt": "A scene", "reference_images": ["scene.png"]},
+    )
+
+    assert result["status"] == "error"
+    assert result["error"]["code"] == "invalid_request"
+    assert "does not support reference images" in result["error"]["message"]

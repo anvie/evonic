@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Dict, Iterable, Mapping, Optional
 
 from .base import (
+    MAX_REFERENCE_IMAGES,
     SafeErrorCode,
     VideoGenerationError,
     VideoGenerationRequest,
@@ -137,6 +138,19 @@ class VideoProviderRegistry:
                 SafeErrorCode.INVALID_REQUEST,
                 "The selected provider does not support duration.",
             )
+        if request.reference_images:
+            if not capabilities.supports_reference_images:
+                raise VideoGenerationError(
+                    SafeErrorCode.INVALID_REQUEST,
+                    "The selected provider does not support reference images.",
+                )
+            if len(request.reference_images) > MAX_REFERENCE_IMAGES:
+                raise VideoGenerationError(
+                    SafeErrorCode.INVALID_REQUEST,
+                    "Too many reference images were supplied.",
+                )
+            for image in request.reference_images:
+                image.validate()
 
 
 # Built-in providers remain disabled until an administrator turns on their

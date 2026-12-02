@@ -129,6 +129,51 @@ Known ComfyUI quirks handled automatically:
 
 * `SaveImageExtended` metadata saving is disabled (avoids `KeyError: 'workflow'`).
 
+### Reference images (image-conditioned video)
+
+A workflow can condition a generation on stills: a character sheet, a location
+plate, or a style frame. Pass up to **9** paths in `generate_video`'s
+`reference_images` argument:
+
+```json
+{
+  "prompt": "<Picture 1> walks through <Picture 2>, saying \"Subhanallah...\"",
+  "reference_images": ["data/attachments/<agent>/.../location.png"],
+  "duration_seconds": 8,
+  "fps": 24,
+  "seed": 42
+}
+```
+
+The adapter then:
+
+1. validates each file (PNG, JPEG or WebP, ≤ 10 MB, magic-byte checked),
+2. uploads it to ComfyUI with `POST /upload/image`, storing it under a
+   content-hashed name (`evonic-ref-<n>-<hash>.<ext>`) so repeated runs reuse the
+   same upload,
+3. wires the uploaded name into the conditioning node:
+   * `MiniMaxH3ReferenceToVideo` → `ref_images.ref_image_<n>`,
+   * `MiniMaxH3ImageToVideo` → `first_frame`.
+
+Uploaded images are **appended after** the reference slots the template already
+wires, so an administrator-provided character reference keeps `<Picture 1>` and
+the first agent image becomes `<Picture 2>`. Reference tags in the prompt must
+match that order.
+
+Two constraints matter:
+
+* **Path confinement.** Agents may only reference their own chat attachments
+  (`data/attachments/<agent>/`) or their own artifact directory. Absolute paths
+  elsewhere, `..` traversal, and other agents' files are rejected with
+  `permission_denied`. Paths are resolved on the **Evonic host**: a relative
+  path is taken from the repository root and a bare filename is looked up inside
+  the agent's own roots, so agents can pass either the path they were shown or
+  just the attachment's filename.
+* **Template support.** If the workflow has neither a
+  `*ReferenceToVideo` nor a `*ImageToVideo` node, the request fails with
+  `invalid_request` instead of silently dropping the images. Providers without
+  the `supports_reference_images` capability reject the argument outright.
+
 ### Supported output nodes
 
 The provider reads the first supported file from the ComfyUI history entry under

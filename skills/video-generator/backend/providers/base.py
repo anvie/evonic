@@ -42,6 +42,49 @@ class VideoGenerationError(Exception):
         return {"code": self.code.value, "message": self.message}
 
 
+# Reference images condition a generation on agent-supplied artwork (a
+# character sheet, a location plate, a style frame).  They are held in memory
+# rather than as paths so providers never read arbitrary host files.
+MAX_REFERENCE_IMAGES = 9
+MAX_REFERENCE_IMAGE_BYTES = 10 * 1024 * 1024
+SUPPORTED_REFERENCE_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/webp"})
+
+
+@dataclass(frozen=True)
+class ReferenceImage:
+    """One validated still image supplied as generation conditioning."""
+
+    filename: str
+    mime_type: str
+    data: bytes
+
+    def validate(self) -> None:
+        if (
+            not self.filename
+            or "/" in self.filename
+            or "\\" in self.filename
+            or self.filename.startswith(".")
+        ):
+            raise VideoGenerationError(
+                SafeErrorCode.INVALID_REQUEST,
+                "A reference image has an unsafe filename.",
+            )
+        if self.mime_type.lower() not in SUPPORTED_REFERENCE_MIME_TYPES:
+            raise VideoGenerationError(
+                SafeErrorCode.INVALID_REQUEST,
+                "Reference images must be PNG, JPEG, or WebP.",
+            )
+        if not self.data:
+            raise VideoGenerationError(
+                SafeErrorCode.INVALID_REQUEST, "A reference image is empty."
+            )
+        if len(self.data) > MAX_REFERENCE_IMAGE_BYTES:
+            raise VideoGenerationError(
+                SafeErrorCode.INVALID_REQUEST,
+                "A reference image exceeds the permitted size.",
+            )
+
+
 @dataclass(frozen=True)
 class ProviderConfigField:
     """Declarative schema for provider-specific configuration fields."""
@@ -83,6 +126,7 @@ class VideoProviderCapabilities:
     supports_fps: bool = False
     supports_frame_count: bool = False
     supports_duration: bool = False
+    supports_reference_images: bool = False
     allows_custom_sizes: bool = False
 
 
@@ -100,6 +144,9 @@ class VideoGenerationRequest:
     seed: Optional[int] = None
     model: Optional[str] = None
     output_format: Optional[str] = None
+    # Ordered conditioning stills; a provider that supports them maps index 0 to
+    # ``<Picture 1>`` and so on.
+    reference_images: Sequence[ReferenceImage] = ()
     provider_options: Mapping[str, Any] = field(default_factory=dict)
 
 

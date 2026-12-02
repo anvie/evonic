@@ -3,7 +3,7 @@
     "type": "function",
     "function": {
       "name": "generate_video",
-      "description": "Generate a validated video artifact through an enabled Video Generator provider. The ComfyUI provider submits an administrator-approved workflow template. Specify provider to override the configured default.",
+      "description": "Generate a validated video artifact through an enabled Video Generator provider. The ComfyUI provider submits an administrator-approved workflow template and can condition on reference images supplied by path. Specify provider to override the configured default.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -53,19 +53,36 @@
           },
           "output_format": {
             "type": "string",
-            "enum": ["mp4", "webm", "mov", "mkv", "gif", "webp"],
+            "enum": [
+              "mp4",
+              "webm",
+              "mov",
+              "mkv",
+              "gif",
+              "webp"
+            ],
             "description": "Requested output container when supported by the selected provider."
           },
           "negative_prompt": {
             "type": "string",
             "description": "Optional content to exclude when supported by the selected provider."
           },
+          "reference_images": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 9,
+            "description": "Optional reference image file paths for image-conditioned generation. Each path must resolve inside the calling agent's own attachments or artifact directory. Supported providers upload the images and append them after any references already wired in the workflow, so the first supplied image becomes the next <Picture N> tag. PNG, JPEG, or WebP, up to 10 MB each, at most 9 images."
+          },
           "seed": {
             "type": "integer",
             "description": "Optional deterministic seed when supported by the selected provider."
           }
         },
-        "required": ["prompt"]
+        "required": [
+          "prompt"
+        ]
       }
     }
   },

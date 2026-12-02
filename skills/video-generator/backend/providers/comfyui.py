@@ -20,6 +20,7 @@ Security posture:
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import random
@@ -31,6 +32,7 @@ from urllib.parse import urlencode
 
 from .base import (
     ProviderConfigField,
+    ReferenceImage,
     SafeErrorCode,
     VideoArtifact,
     VideoGenerationError,
@@ -76,6 +78,20 @@ _EXTENSION_BY_MIME = {
 }
 _MIME_BY_EXTENSION = {extension: mime for mime, extension in _EXTENSION_BY_MIME.items()}
 _VIDEO_EXTENSIONS = frozenset(_MIME_BY_EXTENSION)
+
+# Still images may be uploaded into ComfyUI's ``input`` directory so a workflow
+# node such as ``LoadImage`` can consume them as reference conditioning.
+_REFERENCE_EXTENSION_BY_MIME = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+}
+# ComfyUI caps the image upload response at a small JSON document; the bound
+# here only guards against a misbehaving or hostile server.
+_MAX_UPLOAD_RESPONSE_BYTES = 1024 * 1024
+# Reference slot keys exposed by the MiniMax H3 reference-to-video node, e.g.
+# ``ref_images.ref_image_0``.
+_REFERENCE_SLOT = re.compile(r"^ref_images\.ref_image_(\d+)$")
 
 # Node seeds are typically 64-bit; keeping requests well inside that range keeps
 # the workflow JSON round-trippable through ComfyUI's JSON API.
@@ -133,6 +149,7 @@ class ComfyUiVideoProvider(VideoProvider):
         supports_fps=True,
         supports_frame_count=True,
         supports_duration=True,
+        supports_reference_images=True,
         allows_custom_sizes=True,
     )
     config_fields: Sequence[ProviderConfigField] = (
@@ -307,12 +324,17 @@ class ComfyUiVideoProvider(VideoProvider):
 
     @classmethod
     def _prepare_workflow(
-        cls, workflow: Mapping[str, Any], request: VideoGenerationRequest, seed: int
+        cls,
+        workflow: Mapping[str, Any],
+        request: VideoGenerationRequest,
+        seed: int,
+        reference_names: Sequence[str] = (),
     ) -> Tuple[Dict[str, Any], List[str]]:
         """Return an isolated workflow copy tuned for a single submission."""
         prepared = copy.deepcopy(dict(workflow))
         warnings: List[str] = []
         cls._apply_known_quirks(prepared)
+        warnings.extend(cls._apply_reference_images(prepared, reference_names))
 
         prompt_inputs, prompt_key = cls._prompt_inputs(prepared)
         prompt_inputs[prompt_key] = request.prompt
@@ -405,6 +427,193 @@ class ComfyUiVideoProvider(VideoProvider):
                 and "save_metadata" in inputs
             ):
                 inputs["save_metadata"] = False
+
+    # -- reference images ------------------------------------------------
+
+    @staticmethod
+    def _next_node_id(workflow: Mapping[str, Any]) -> int:
+        """Return an unused numeric node id for a node added at runtime."""
+        numeric = [int(key) for key in workflow if str(key).isdigit()]
+        return (max(numeric) if numeric else 0) + 1
+
+    @classmethod
+    def _upload_reference_image(
+        cls,
+        client: BoundedHttpClient,
+        headers: Mapping[str, str],
+        image: ReferenceImage,
+        index: int,
+    ) -> str:
+        """Upload one still into ComfyUI's input store and return its usable name.
+
+        ComfyUI workflow nodes can only read files from its own ``input``
+        directory, so a reference image has to be uploaded before it can be
+        wired into a ``LoadImage`` node.  The stored name is derived from a
+        content hash, which keeps repeated runs from filling the directory and
+        stops an agent-supplied filename from influencing the server path.
+        """
+        image.validate()
+        extension = _REFERENCE_EXTENSION_BY_MIME.get(image.mime_type.lower())
+        if not extension:
+            raise VideoGenerationError(
+                SafeErrorCode.INVALID_REQUEST,
+                "Reference images must be PNG, JPEG, or WebP.",
+            )
+        digest = hashlib.sha256(image.data).hexdigest()[:16]
+        filename = f"evonic-ref-{index + 1}-{digest}{extension}"
+        boundary = f"----evonic{uuid.uuid4().hex}"
+        body = b"".join(
+            (
+                f"--{boundary}\r\n".encode("ascii"),
+                (
+                    'Content-Disposition: form-data; name="image"; '
+                    f'filename="{filename}"\r\n'
+                ).encode("ascii"),
+                f"Content-Type: {image.mime_type.lower()}\r\n\r\n".encode("ascii"),
+                image.data,
+                b"\r\n",
+                f"--{boundary}\r\n".encode("ascii"),
+                b'Content-Disposition: form-data; name="type"\r\n\r\ninput\r\n',
+                f"--{boundary}\r\n".encode("ascii"),
+                b'Content-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n',
+                f"--{boundary}--\r\n".encode("ascii"),
+            )
+        )
+        request_headers = {
+            "Accept": "application/json",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        }
+        request_headers.update(dict(headers))
+        raw, _ = client.request(
+            "POST",
+            "/upload/image",
+            body=body,
+            headers=request_headers,
+            max_bytes=_MAX_UPLOAD_RESPONSE_BYTES,
+        )
+        try:
+            payload = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise VideoGenerationError(
+                SafeErrorCode.GENERATION_FAILED,
+                "ComfyUI returned an invalid response to the image upload.",
+            ) from exc
+        name = payload.get("name") if isinstance(payload, Mapping) else None
+        subfolder = payload.get("subfolder") if isinstance(payload, Mapping) else None
+        if (
+            not isinstance(name, str)
+            or not name
+            or "/" in name
+            or "\\" in name
+            or ".." in name
+        ):
+            raise VideoGenerationError(
+                SafeErrorCode.GENERATION_FAILED,
+                "ComfyUI did not accept the reference image upload.",
+            )
+        if isinstance(subfolder, str) and subfolder.strip():
+            return f"{subfolder.strip().strip('/')}/{name}"
+        return name
+
+    @staticmethod
+    def _load_image_node(workflow: Mapping[str, Any], node_id: Any) -> Optional[Dict[str, Any]]:
+        """Return the referenced node when it is a writable ``LoadImage``."""
+        target = workflow.get(str(node_id))
+        if isinstance(target, Mapping) and str(target.get("class_type")) == "LoadImage":
+            return target
+        return None
+
+    @classmethod
+    def _apply_reference_images(
+        cls, workflow: Dict[str, Any], names: Sequence[str]
+    ) -> List[str]:
+        """Wire uploaded images into the graph's conditioning node.
+
+        Uploaded images are appended *after* the reference slots the template
+        already wired, so an administrator-provided character reference keeps
+        its ``<Picture 1>`` tag and agent images start at ``<Picture 2>``.
+        """
+        if not names:
+            return []
+        warnings: List[str] = []
+
+        for node in workflow.values():
+            if not isinstance(node, Mapping):
+                continue
+            if "referencetovideo" not in str(node.get("class_type") or "").lower():
+                continue
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                break
+            slots: Dict[int, str] = {}
+            for key in list(inputs):
+                match = _REFERENCE_SLOT.match(str(key))
+                if match:
+                    slots[int(match.group(1))] = str(key)
+            start = max(slots) + 1 if slots else 0
+            reusable = {
+                index: str(inputs[key][0])
+                for index, key in slots.items()
+                if isinstance(inputs.get(key), (list, tuple))
+                and inputs[key]
+                and cls._load_image_node(workflow, inputs[key][0]) is not None
+            }
+            next_id = cls._next_node_id(workflow)
+            for offset, name in enumerate(names):
+                index = start + offset
+                node_id = reusable.get(index)
+                if node_id is None:
+                    node_id = str(next_id)
+                    next_id += 1
+                    workflow[node_id] = {
+                        "class_type": "LoadImage",
+                        "inputs": {"image": name},
+                        "_meta": {"title": f"<Picture {index + 1}>"},
+                    }
+                else:
+                    workflow[node_id]["inputs"]["image"] = name
+                inputs[f"ref_images.ref_image_{index}"] = [node_id, 0]
+            return warnings
+
+        for node in workflow.values():
+            if not isinstance(node, Mapping):
+                continue
+            class_type = str(node.get("class_type") or "").lower()
+            if "imagetovideo" not in class_type:
+                continue
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                continue
+            # ``first_frame`` is optional, so a saved graph may omit the key
+            # entirely; the MiniMax H3 node still accepts it.
+            if "first_frame" not in inputs and class_type != "minimaxh3imagetovideo":
+                continue
+            link = inputs.get("first_frame")
+            node_id = None
+            if isinstance(link, (list, tuple)) and link:
+                if cls._load_image_node(workflow, link[0]) is not None:
+                    node_id = str(link[0])
+            if node_id is None:
+                node_id = str(cls._next_node_id(workflow))
+                workflow[node_id] = {
+                    "class_type": "LoadImage",
+                    "inputs": {"image": names[0]},
+                    "_meta": {"title": "<Picture 1>"},
+                }
+            else:
+                workflow[node_id]["inputs"]["image"] = names[0]
+            inputs["first_frame"] = [node_id, 0]
+            if len(names) > 1:
+                warnings.append(
+                    "This workflow conditions on a single first frame; only the "
+                    "first reference image was used."
+                )
+            return warnings
+
+        raise VideoGenerationError(
+            SafeErrorCode.INVALID_REQUEST,
+            "The configured ComfyUI workflow cannot accept reference images.",
+        )
 
     @staticmethod
     def _prompt_inputs(workflow: Mapping[str, Any]) -> Tuple[Dict[str, Any], str]:
@@ -869,12 +1078,19 @@ class ComfyUiVideoProvider(VideoProvider):
         interval_seconds = self._poll_interval(config)
         max_bytes = self._max_output_bytes(config)
 
+        # Reference images are uploaded once and reused by every video in the
+        # request; the names are content-hashed so repeats are stable.
+        reference_names: List[str] = [
+            self._upload_reference_image(client, headers, image, index)
+            for index, image in enumerate(request.reference_images)
+        ]
+
         artifacts: List[VideoArtifact] = []
         warnings: List[str] = []
         for index in range(request.count):
             seed = self._seed_for(request.seed, index)
             prepared, request_warnings = self._prepare_workflow(
-                workflow, request, seed
+                workflow, request, seed, reference_names
             )
             for warning in request_warnings:
                 if warning not in warnings:

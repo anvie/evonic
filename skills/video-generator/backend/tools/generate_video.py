@@ -23,10 +23,18 @@ _MAX_VIDEOS_PER_REQUEST = 4
 _MAX_FRAME_COUNT = 10_000
 _MAX_OUTPUT_MEGABYTES = 512
 _DEFAULT_OUTPUT_MEGABYTES = 200
+_MAX_REFERENCE_IMAGES = 9
+_MAX_REFERENCE_IMAGE_BYTES = 10 * 1024 * 1024
 _RATE_LOCK = threading.Lock()
 _RATE_BUCKETS: dict[str, deque[tuple[float, int]]] = defaultdict(deque)
 _ACTIVE_REQUESTS: dict[str, int] = defaultdict(int)
 _SAFE_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_REFERENCE_MIME_BY_EXTENSION = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
 _EXTENSION_BY_MIME_TYPE = {
     "video/mp4": ".mp4",
     "video/webm": ".webm",
@@ -37,42 +45,100 @@ _EXTENSION_BY_MIME_TYPE = {
 }
 
 
-def _load_providers():
-    """Import the skill's providers package by path.
+_PROVIDERS_PACKAGE = "skill_video_generator_providers"
+_providers = None
+_providers_signature = None
+
+
+def _providers_directory() -> str:
+    """Return this skill's providers package directory."""
+    return os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "providers"
+    )
+
+
+def _provider_source_signature(directory: str) -> tuple:
+    """Fingerprint provider sources so edits are noticed without a restart."""
+    entries = []
+    for root, _directories, files in os.walk(directory):
+        if "__pycache__" in root:
+            continue
+        for filename in files:
+            if not filename.endswith(".py"):
+                continue
+            path = os.path.join(root, filename)
+            try:
+                entries.append(
+                    (os.path.relpath(path, directory), os.path.getmtime(path))
+                )
+            except OSError:
+                continue
+    return tuple(sorted(entries))
+
+
+def _import_providers():
+    """Import the skill's providers package from disk.
 
     Evonic loads this file under a synthetic package (for example
     ``skill_tools_video_generator.tools.generate_video``).  Loading the
     providers package explicitly from disk keeps this tool self-contained and
     import-safe.
     """
-    name = "skill_video_generator_providers"
-    module = sys.modules.get(name)
-    if module is not None:
-        return module
-    directory = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "providers"
-    )
+    directory = _providers_directory()
     spec = importlib.util.spec_from_file_location(
-        name,
+        _PROVIDERS_PACKAGE,
         os.path.join(directory, "__init__.py"),
         submodule_search_locations=[directory],
     )
     module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
+    sys.modules[_PROVIDERS_PACKAGE] = module
     try:
         spec.loader.exec_module(module)
     except Exception:
-        sys.modules.pop(name, None)
+        sys.modules.pop(_PROVIDERS_PACKAGE, None)
         raise
     return module
 
 
-_providers = _load_providers()
-SafeErrorCode = _providers.SafeErrorCode
-VideoArtifact = _providers.VideoArtifact
-VideoGenerationError = _providers.VideoGenerationError
-VideoGenerationRequest = _providers.VideoGenerationRequest
-provider_registry = _providers.provider_registry
+def _bind_providers(module) -> None:
+    """Re-point this module's provider aliases at a freshly imported package."""
+    global SafeErrorCode, ReferenceImage, VideoArtifact
+    global VideoGenerationError, VideoGenerationRequest, provider_registry
+    SafeErrorCode = module.SafeErrorCode
+    ReferenceImage = module.ReferenceImage
+    VideoArtifact = module.VideoArtifact
+    VideoGenerationError = module.VideoGenerationError
+    VideoGenerationRequest = module.VideoGenerationRequest
+    provider_registry = module.provider_registry
+
+
+def _refresh_providers():
+    """Re-import the providers package when its sources changed on disk.
+
+    Evonic caches a skill's tool module by file modification time, but a tool
+    that pins its own provider package in ``sys.modules`` would otherwise keep
+    running stale provider code until the server restarts.  Comparing source
+    mtimes here makes provider changes take effect on the next call, matching
+    how Evonic already reloads tool modules.
+    """
+    global _providers, _providers_signature
+    signature = _provider_source_signature(_providers_directory())
+    if _providers is not None and signature == _providers_signature:
+        return _providers
+    for name in [
+        entry
+        for entry in sys.modules
+        if entry == _PROVIDERS_PACKAGE or entry.startswith(f"{_PROVIDERS_PACKAGE}.")
+    ]:
+        del sys.modules[name]
+    module = _import_providers()
+    _bind_providers(module)
+    _providers = module
+    _providers_signature = signature
+    return module
+
+
+_refresh_providers()
 
 
 def _error(code: SafeErrorCode, message: str) -> dict:
@@ -145,6 +211,184 @@ def _agent_key(agent: Mapping[str, Any]) -> str:
         if isinstance(value, (str, int)) and str(value):
             return hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:16]
     return "unknown-agent"
+
+
+def _repo_root() -> str:
+    """Return the Evonic repository root for this skill's tool file."""
+    return os.path.abspath(
+        os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", ".."
+        )
+    )
+
+
+def _reference_roots(agent: Mapping[str, Any]) -> list[str]:
+    """Directories an agent may read reference images from.
+
+    An agent may only condition a generation on files Evonic itself handed to
+    it: its own chat attachments and its own artifact directory.  Everything
+    else on the host stays unreadable.
+    """
+    from backend.tools import save_artifact as artifact_tool
+    from backend.tools._workspace import effective_agent_id
+
+    agent_id = effective_agent_id(dict(agent))
+    if not agent_id:
+        return []
+    base_dir = getattr(artifact_tool, "BASE_DIR", None) or _repo_root()
+    roots = [os.path.join(base_dir, "data", "attachments", agent_id)]
+    try:
+        roots.append(
+            artifact_tool._artifacts_dir(
+                agent_id, artifact_tool._resolve_run_as_user(dict(agent))
+            )
+        )
+    except Exception:
+        # The artifact directory is best-effort: attachments remain usable.
+        pass
+    return roots
+
+
+def _is_within(path: str, root: str) -> bool:
+    """Return whether ``path`` resolves inside ``root``."""
+    resolved_root = os.path.realpath(root)
+    try:
+        return (
+            os.path.commonpath([os.path.realpath(path), resolved_root])
+            == resolved_root
+        )
+    except ValueError:
+        return False
+
+
+def _sniff_image_mime(data: bytes) -> str:
+    """Return the still-image MIME type implied by the leading bytes."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return ""
+
+
+def _resolve_reference_path(entry: str, roots: list[str]) -> str:
+    """Resolve an agent-supplied reference path inside its own roots.
+
+    Agents usually know an attachment by the path or filename Evonic showed
+    them, which may be a sandbox mount rather than the host path.  A relative
+    path is resolved against the repository root, and a bare filename is looked
+    up inside the agent's own roots, so both forms land on a host-readable file.
+    """
+    from backend.tools import save_artifact as artifact_tool
+
+    base_dir = getattr(artifact_tool, "BASE_DIR", None) or _repo_root()
+    candidate = os.path.expanduser(entry.strip())
+    if not os.path.isabs(candidate):
+        candidate = os.path.join(base_dir, candidate)
+    resolved = os.path.realpath(candidate)
+    if os.path.isfile(resolved):
+        return resolved
+
+    # Fall back to a filename lookup inside the agent's own directories only.
+    basename = os.path.basename(entry.strip())
+    if not basename or basename in {".", ".."}:
+        return resolved
+    matches = []
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for directory, _subdirectories, files in os.walk(root):
+            if basename in files:
+                matches.append(os.path.realpath(os.path.join(directory, basename)))
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise VideoGenerationError(
+            SafeErrorCode.INVALID_REQUEST,
+            "A reference image filename matches more than one file; pass a relative path instead.",
+        )
+    return resolved
+
+
+def _reference_images(
+    args: Mapping[str, Any], agent: Mapping[str, Any]
+) -> tuple[Any, ...]:
+    """Load validated reference images from the agent's own file roots."""
+    raw = args.get("reference_images")
+    if raw is None:
+        return ()
+    if isinstance(raw, str) or not isinstance(raw, (list, tuple)):
+        raise VideoGenerationError(
+            SafeErrorCode.INVALID_REQUEST,
+            "reference_images must be a list of file paths.",
+        )
+    if len(raw) > _MAX_REFERENCE_IMAGES:
+        raise VideoGenerationError(
+            SafeErrorCode.INVALID_REQUEST,
+            f"At most {_MAX_REFERENCE_IMAGES} reference images are allowed.",
+        )
+    roots = [root for root in _reference_roots(agent) if root]
+    if not roots:
+        raise VideoGenerationError(
+            SafeErrorCode.PERMISSION_DENIED,
+            "Reference images cannot be resolved for this agent.",
+        )
+
+    images = []
+    for entry in raw:
+        if not isinstance(entry, str) or not entry.strip():
+            raise VideoGenerationError(
+                SafeErrorCode.INVALID_REQUEST,
+                "Each reference image must be a file path.",
+            )
+        path = _resolve_reference_path(entry, roots)
+        if not any(_is_within(path, root) for root in roots):
+            raise VideoGenerationError(
+                SafeErrorCode.PERMISSION_DENIED,
+                "Reference images must come from the agent's own attachments "
+                "or artifacts.",
+            )
+        if not os.path.isfile(path):
+            raise VideoGenerationError(
+                SafeErrorCode.INVALID_REQUEST,
+                "A reference image path is not a readable file.",
+            )
+        expected_mime = _REFERENCE_MIME_BY_EXTENSION.get(
+            os.path.splitext(path)[1].lower()
+        )
+        if not expected_mime:
+            raise VideoGenerationError(
+                SafeErrorCode.INVALID_REQUEST,
+                "Reference images must be PNG, JPEG, or WebP.",
+            )
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read(_MAX_REFERENCE_IMAGE_BYTES + 1)
+        except OSError as exc:
+            raise VideoGenerationError(
+                SafeErrorCode.INVALID_REQUEST,
+                "A reference image could not be read.",
+            ) from exc
+        if len(data) > _MAX_REFERENCE_IMAGE_BYTES:
+            raise VideoGenerationError(
+                SafeErrorCode.INVALID_REQUEST,
+                "A reference image exceeds the permitted size.",
+            )
+        sniffed_mime = _sniff_image_mime(data)
+        if sniffed_mime != expected_mime:
+            raise VideoGenerationError(
+                SafeErrorCode.INVALID_REQUEST,
+                "A reference image's content does not match its file type.",
+            )
+        images.append(
+            ReferenceImage(
+                filename=os.path.basename(path),
+                mime_type=sniffed_mime,
+                data=data,
+            )
+        )
+    return tuple(images)
 
 
 @contextmanager
@@ -249,7 +493,7 @@ def _optional_number(
 
 
 def _normalize_request(
-    args: Mapping[str, Any], configured_limit: int
+    args: Mapping[str, Any], configured_limit: int, agent: Mapping[str, Any]
 ) -> VideoGenerationRequest:
     prompt = _optional_text(args, "prompt", _MAX_PROMPT_LENGTH)
     if not prompt:
@@ -315,6 +559,7 @@ def _normalize_request(
         seed=seed,
         model=_optional_text(args, "model", 256),
         output_format=output_format,
+        reference_images=_reference_images(args, agent),
     )
 
 
@@ -506,6 +751,8 @@ def execute(agent: dict, args: dict) -> dict:
     try:
         from backend.skills_manager import skills_manager
 
+        # Pick up provider fixes made while the server is running.
+        _refresh_providers()
         config = skills_manager.get_skill_config("video-generator")
         configured_limit = _positive_int(
             config.get("max_videos_per_request"),
@@ -513,7 +760,7 @@ def execute(agent: dict, args: dict) -> dict:
             "max_videos_per_request",
             maximum=_MAX_VIDEOS_PER_REQUEST,
         )
-        request = _normalize_request(args, configured_limit)
+        request = _normalize_request(args, configured_limit, agent)
         provider = _resolve_provider(args, config)
         max_bytes = _configured_max_bytes(config)
         with _request_budget(agent, config, request.count):

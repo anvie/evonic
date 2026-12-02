@@ -38,8 +38,10 @@ assert _spec.loader is not None
 _spec.loader.exec_module(_providers)
 
 SafeErrorCode = _providers.SafeErrorCode
+ReferenceImage = _providers.ReferenceImage
 VideoGenerationError = _providers.VideoGenerationError
 VideoGenerationRequest = _providers.VideoGenerationRequest
+provider_registry = _providers.provider_registry
 ComfyUiVideoProvider = _providers.ComfyUiVideoProvider
 
 MP4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
@@ -152,8 +154,16 @@ class _Client:
                 "payload": None,
                 "headers": dict(headers or {}),
                 "max_bytes": max_bytes,
+                "body": body,
             }
         )
+        if path == "/upload/image":
+            return (
+                json.dumps(
+                    {"name": "evonic-ref-1-abc123.png", "subfolder": "", "type": "input"}
+                ).encode("utf-8"),
+                "application/json",
+            )
         return self._data, self._content_type
 
 
@@ -480,3 +490,165 @@ def test_comfyui_reports_workflow_execution_errors(install_workflow, monkeypatch
         )
 
     assert error.value.code is SafeErrorCode.GENERATION_FAILED
+
+
+# -- reference images ----------------------------------------------------
+
+REFERENCE_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+
+def _reference_workflow():
+    """A MiniMax-H3-shaped graph with one template-wired reference slot."""
+    return {
+        "1": {
+            "class_type": "CheckpointLoaderSimple",
+            "inputs": {"ckpt_name": "video_model.safetensors"},
+        },
+        "2": {
+            "class_type": "CLIPTextEncode",
+            "inputs": {"text": "template prompt", "clip": ["1", 1]},
+        },
+        "4": {
+            "class_type": "EmptyLatentVideo",
+            "inputs": {"width": 832, "height": 480, "length": 81},
+        },
+        "5": {
+            "class_type": "KSampler",
+            "inputs": {
+                "seed": 0,
+                "positive": ["2", 0],
+                "negative": ["2", 0],
+                "latent_image": ["4", 0],
+            },
+        },
+        "6": {
+            "class_type": "VAEDecode",
+            "inputs": {"samples": ["5", 0], "vae": ["1", 2]},
+        },
+        "7": {
+            "class_type": "VHS_VideoCombine",
+            "inputs": {"images": ["6", 0], "frame_rate": 24, "save_output": True},
+        },
+        "10": {
+            "class_type": "MiniMaxH3ReferenceToVideo",
+            "inputs": {"prompt": ["2", 0], "ref_images.ref_image_0": ["11", 0]},
+        },
+        "11": {"class_type": "LoadImage", "inputs": {"image": "Aksa Nuwaira.png"}},
+    }
+
+
+def _reference_image(name="scene.png"):
+    return ReferenceImage(
+        filename=name, mime_type="image/png", data=REFERENCE_PNG
+    )
+
+
+def test_comfyui_uploads_reference_image_and_appends_a_new_picture_slot(
+    install_workflow, monkeypatch
+):
+    provider = ComfyUiVideoProvider()
+    install_workflow(_reference_workflow())
+    client = _Client(_history())
+
+    _generate(
+        provider,
+        client,
+        VideoGenerationRequest(
+            prompt="<Picture 1> walks through <Picture 2>",
+            frame_count=25,
+            reference_images=(_reference_image(),),
+        ),
+        monkeypatch=monkeypatch,
+    )
+
+    upload = client.calls[0]
+    assert upload["method"] == "POST"
+    assert upload["path"] == "/upload/image"
+    assert upload["headers"]["Content-Type"].startswith("multipart/form-data; boundary=")
+    assert b'name="image"' in upload["body"]
+    assert b'name="type"' in upload["body"]
+    assert REFERENCE_PNG in upload["body"]
+    # The stored name is hashed, so an agent filename never reaches the server.
+    assert b"scene.png" not in upload["body"]
+
+    submitted = client.calls[1]["payload"]["prompt"]
+    node = submitted["10"]["inputs"]
+    # The administrator-wired character reference keeps slot 0 ...
+    assert node["ref_images.ref_image_0"] == ["11", 0]
+    assert submitted["11"]["inputs"]["image"] == "Aksa Nuwaira.png"
+    # ... and the uploaded scene is appended as the next picture.
+    appended_id = node["ref_images.ref_image_1"][0]
+    assert submitted[appended_id]["class_type"] == "LoadImage"
+    assert submitted[appended_id]["inputs"]["image"] == "evonic-ref-1-abc123.png"
+
+
+def test_comfyui_rejects_reference_images_when_the_graph_cannot_take_them(
+    install_workflow, monkeypatch
+):
+    provider = ComfyUiVideoProvider()
+    install_workflow(_workflow())
+    client = _Client(_history())
+
+    with pytest.raises(VideoGenerationError) as error:
+        _generate(
+            provider,
+            client,
+            VideoGenerationRequest(
+                prompt="a poster frame", reference_images=(_reference_image(),)
+            ),
+            monkeypatch=monkeypatch,
+        )
+
+    assert error.value.code is SafeErrorCode.INVALID_REQUEST
+    assert "cannot accept reference images" in error.value.message
+
+
+def test_comfyui_wires_a_first_frame_for_image_to_video(
+    install_workflow, monkeypatch
+):
+    workflow = {
+        "2": {
+            "class_type": "CLIPTextEncode",
+            "inputs": {"text": "template", "clip": ["1", 1]},
+        },
+        "5": {
+            "class_type": "KSampler",
+            "inputs": {"seed": 0, "positive": ["2", 0]},
+        },
+        "7": {
+            "class_type": "VHS_VideoCombine",
+            "inputs": {"images": ["6", 0], "frame_rate": 24},
+        },
+        "8": {
+            "class_type": "MiniMaxH3ImageToVideo",
+            "inputs": {"prompt": ["2", 0]},
+        },
+    }
+    install_workflow(workflow)
+    provider = ComfyUiVideoProvider()
+    client = _Client(_history())
+
+    _generate(
+        provider,
+        client,
+        VideoGenerationRequest(prompt="first frame", reference_images=(_reference_image(),)),
+        monkeypatch=monkeypatch,
+    )
+
+    submitted = client.calls[1]["payload"]["prompt"]
+    first_frame_id = submitted["8"]["inputs"]["first_frame"][0]
+    assert submitted[first_frame_id]["class_type"] == "LoadImage"
+    assert submitted[first_frame_id]["inputs"]["image"] == "evonic-ref-1-abc123.png"
+
+
+def test_registry_rejects_reference_images_for_unsupported_providers():
+    mock = provider_registry.get("mock")
+
+    with pytest.raises(VideoGenerationError) as error:
+        provider_registry._validate_request(
+            VideoGenerationRequest(prompt="a clip", reference_images=(_reference_image(),)),
+            mock,
+        )
+
+    assert error.value.code is SafeErrorCode.INVALID_REQUEST
+    assert "does not support reference images" in error.value.message
