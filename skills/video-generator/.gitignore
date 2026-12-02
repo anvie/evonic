@@ -1,0 +1,11 @@
+# ---------------------------------------------------------------------------
+# ComfyUI workflow templates: per-installation data, never source
+# ---------------------------------------------------------------------------
+# An exported API-format graph references model filenames, absolute paths, and
+# custom nodes that exist only on one ComfyUI host. Templates therefore must
+# never be committed to the repository.
+#
+# Keep the directory and its documentation; ignore every workflow graph placed
+# inside it (JSON templates, previews, or any other file).
+backend/providers/workflows/*
+!backend/providers/workflows/README.md

@@ -57,9 +57,14 @@ Workflows that only save PNG/JPEG frames are rejected.
 ## Version control
 
 Workflow files are specific to one ComfyUI installation (model names, paths,
-custom nodes), so do not commit your exported template. Keep the bundled
-documentation tracked but exclude the real graph:
+custom nodes), so never commit your exported template. The skill ships a
+`.gitignore` at its root that ignores everything in this directory except this
+README:
 
-```bash
-printf '%s\n' 'skills/video-generator/backend/providers/workflows/Anim-H3.json' >> .git/info/exclude
+```gitignore
+backend/providers/workflows/*
+!backend/providers/workflows/README.md
 ```
+
+Exported graphs such as `Anim-H3.json` therefore stay local automatically, and
+`git status` no longer reports them. Do not force-add them.
