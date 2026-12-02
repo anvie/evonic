@@ -290,6 +290,46 @@ def test_comfyui_handles_noise_seed_and_video_length_variants(
     assert submitted["4"]["inputs"]["video_length"] == 33
 
 
+def test_comfyui_applies_duration_to_a_titled_duration_knob(
+    install_workflow, monkeypatch
+):
+    provider = ComfyUiVideoProvider()
+    workflow = _workflow()
+    # Mimic MiniMax H3 graphs: the length is linked through a math expression
+    # to a float primitive titled as the duration, whose literal lives upstream.
+    workflow["4"] = {
+        "class_type": "EmptyLatentVideo",
+        "inputs": {"width": 832, "height": 480, "length": ["8", 1]},
+    }
+    workflow["8"] = {
+        "class_type": "ComfyMathExpression",
+        "inputs": {"expression": "round(a * 24)", "values.a": ["9", 0]},
+    }
+    workflow["9"] = {
+        "class_type": "PrimitiveFloat",
+        "_meta": {"title": "Float (Duration)"},
+        "inputs": {"value": ["10", 0]},
+    }
+    workflow["10"] = {
+        "class_type": "easy float",
+        "_meta": {"title": "Float"},
+        "inputs": {"value": 15},
+    }
+    install_workflow(workflow)
+    client = _Client(_history())
+
+    result = _generate(
+        provider,
+        client,
+        VideoGenerationRequest(prompt="a five second test", duration_seconds=5),
+        monkeypatch=monkeypatch,
+    )
+
+    submitted = client.calls[0]["payload"]["prompt"]
+    assert submitted["10"]["inputs"]["value"] == 5.0
+    assert not result.warnings
+
+
 def test_comfyui_reads_core_savevideo_images_key(install_workflow, monkeypatch):
     provider = ComfyUiVideoProvider()
     install_workflow(_workflow())

@@ -346,11 +346,24 @@ class ComfyUiVideoProvider(VideoProvider):
         frame_count = cls._requested_frame_count(prepared, request, fps_value)
         if frame_count is not None:
             frame_inputs = cls._frame_inputs(prepared)
+            duration_inputs = cls._duration_inputs(prepared)
             if frame_inputs is not None:
                 frame_inputs[cls._frame_key(frame_inputs)] = int(frame_count)
+            elif duration_inputs is not None:
+                duration_seconds = cls._requested_duration_seconds(
+                    prepared, request, frame_count, fps_value
+                )
+                if duration_seconds is None:
+                    warnings.append(
+                        "The workflow exposes only a duration input and no frame rate; "
+                        "the requested length was not applied."
+                    )
+                else:
+                    duration_inputs["value"] = float(duration_seconds)
             else:
                 warnings.append(
-                    "The workflow has no discoverable frame-count input; the requested length was not applied."
+                    "The workflow has no discoverable frame-count or duration input; "
+                    "the requested length was not applied."
                 )
         return prepared, warnings
 
@@ -588,6 +601,74 @@ class ComfyUiVideoProvider(VideoProvider):
             ):
                 return inputs
         return candidates[0][1] if candidates else None
+
+    @staticmethod
+    def _duration_inputs(workflow: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+        """Locate an administrator-titled duration knob expressed in seconds.
+
+        Some video templates (for example MiniMax H3 graphs) drive their frame
+        length through a float primitive titled ``Float (Duration)`` rather than
+        a literal ``length`` integer.  Only a node whose title explicitly names a
+        duration is selected, so unrelated float inputs such as CFG or denoise
+        are never overwritten.
+        """
+        for node in workflow.values():
+            if not isinstance(node, Mapping):
+                continue
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                continue
+            meta = node.get("_meta")
+            title = (
+                str(meta.get("title") or "").lower()
+                if isinstance(meta, Mapping)
+                else ""
+            )
+            if "duration" not in title:
+                continue
+            value = inputs.get("value")
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return inputs
+            # A titled duration node may itself be a converter (for example
+            # ``PrimitiveFloat``) whose value is linked to a numeric primitive.
+            seen = set()
+            while isinstance(value, (list, tuple)) and value:
+                node_id = str(value[0])
+                if node_id in seen:
+                    break
+                seen.add(node_id)
+                target = workflow.get(node_id)
+                target_inputs = (
+                    target.get("inputs") if isinstance(target, Mapping) else None
+                )
+                if not isinstance(target_inputs, dict):
+                    break
+                value = target_inputs.get("value")
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    return target_inputs
+        return None
+
+    @classmethod
+    def _requested_duration_seconds(
+        cls,
+        workflow: Mapping[str, Any],
+        request: VideoGenerationRequest,
+        frame_count: int,
+        requested_fps: Optional[float],
+    ) -> Optional[float]:
+        """Translate a requested length into seconds for a duration-only knob."""
+        if request.duration_seconds is not None:
+            return float(request.duration_seconds)
+        fps = requested_fps
+        if fps is None:
+            fps_inputs = cls._fps_inputs(workflow)
+            if fps_inputs is not None:
+                keys = cls._fps_keys(fps_inputs)
+                if keys:
+                    fps = float(fps_inputs[keys[0]])
+        if fps is None or float(fps) <= 0:
+            return None
+        return float(frame_count) / float(fps)
 
     @classmethod
     def _requested_frame_count(

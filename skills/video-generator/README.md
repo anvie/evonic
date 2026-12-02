@@ -115,10 +115,11 @@ agent input never reaches arbitrary nodes.
 | Input | Target selection |
 | --- | --- |
 | Prompt | The text node linked from the first sampler's `positive` input; else the first text-encoding node with a literal `text`; else a string node titled **"User Prompt"** (or an unambiguous single string node). |
-| Seed | The first sampler / seed / noise node exposing `inputs.seed`. If the request omits a seed, one is generated per requested video. |
+| Seed | The first sampler / seed / noise node exposing `seed` or `noise_seed`. If the request omits a seed, one is generated per requested video. |
 | Size | The first latent/video node exposing `width`/`height`. If the request omits `size`, the workflow's own dimensions are used. |
 | FPS | The first node exposing `frame_rate`, `fps`, `frame_rate_value`, `fps_value`, or `frame_rate_float`, preferring video/create/combine nodes. |
-| Frame count | The first node exposing `length`, `frame_count`, `num_frames`, `video_frames`, `frame_num`, or `frames`, preferring video/latent/sampler nodes. `duration_seconds` is converted to a frame count using the requested fps or the workflow's frame rate. |
+| Frame count | The first node exposing `length`, `frame_count`, `num_frames`, `video_frames`, `frame_num`, `frames`, `video_length`, or `num_video_frames`, preferring video/latent/sampler nodes. `duration_seconds` is converted to a frame count using the requested fps or the workflow's frame rate. |
+| Duration | When no literal frame-count input exists, a numeric `value` on a node titled with **"Duration"** (for example `Float (Duration)` in MiniMax H3 graphs) receives the requested seconds. A request that only sets `frame_count` is converted back to seconds using the workflow's frame rate. |
 
 If a requested value has no discoverable target, the provider leaves the
 workflow untouched and returns a `warnings` entry in the tool result rather than
