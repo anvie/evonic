@@ -48,8 +48,8 @@
           "count": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 4,
-            "description": "Number of videos to generate. Subject to the configured per-request limit."
+            "maximum": 8,
+            "description": "Number of videos to generate (up to 8 in one call). More than one provider request holds (the configured per-request limit) is queued and made in batches, one after another; the call returns when all are done."
           },
           "output_format": {
             "type": "string",

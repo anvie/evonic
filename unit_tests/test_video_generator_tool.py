@@ -322,3 +322,158 @@ def test_reference_images_accept_a_bare_attachment_filename(video_tool, tmp_path
     assert result["status"] == "error"
     assert result["error"]["code"] == "invalid_request"
     assert "does not support reference images" in result["error"]["message"]
+
+
+# --------------------------------------------------------------- queueing
+
+
+def _config(monkeypatch, **extra):
+    config = {"default_provider": "mock", "mock_enabled": True, "max_videos_per_request": 2, **extra}
+    monkeypatch.setattr("backend.skills_manager.skills_manager.get_skill_config", lambda _skill_id: config)
+
+
+def _slow(video_tool, monkeypatch, seconds, log, fail_on=None):
+    """Make every provider request take `seconds`, noting when each starts and ends. Like a real provider (the mock
+    makes one video whatever the count) it returns `count` videos. `fail_on`: the number of the request that fails."""
+    import time
+    from dataclasses import replace
+
+    real = video_tool.provider_registry.generate
+
+    def generate(request, config, provider_id=None):
+        log.append(("start", request.count, time.monotonic()))
+        try:
+            time.sleep(seconds)
+            if fail_on is not None and sum(1 for k, _, _ in log if k == "start") == fail_on:
+                raise video_tool.VideoGenerationError(video_tool.SafeErrorCode.GENERATION_FAILED, "ComfyUI went away")
+            result = real(request, config, provider_id=provider_id)
+            first = result.artifacts[0]
+            videos = tuple(replace(first, filename=f"{n}-{first.filename}") for n in range(request.count))
+            return replace(result, artifacts=videos)
+        finally:
+            log.append(("end", request.count, time.monotonic()))
+
+    monkeypatch.setattr(video_tool.provider_registry, "generate", generate)
+
+
+_REQUEST = {"prompt": "A paper boat", "size": "256x256", "frame_count": 2, "output_format": "gif"}
+
+
+def test_a_count_over_the_request_limit_is_queued_in_batches_not_refused(video_tool, monkeypatch):
+    log = []
+    _slow(video_tool, monkeypatch, 0, log)
+    result = video_tool.execute({"id": "queue-agent-batches"}, {**_REQUEST, "count": 5, "seed": 7})
+
+    assert result["status"] == "success"
+    assert len(result["artifacts"]) == 5
+    assert result["batches"] == 3
+    # the mock provider takes 2 per request: 2 + 2 + 1, one after another
+    assert [count for kind, count, _ in log if kind == "start"] == [2, 2, 1]
+    assert len({a["filename"] for a in result["artifacts"]}) == 5
+
+
+def test_the_limit_is_the_smaller_of_the_setting_and_the_provider(video_tool, monkeypatch):
+    log = []
+    _config(monkeypatch, max_videos_per_request=1)
+    _slow(video_tool, monkeypatch, 0, log)
+    result = video_tool.execute({"id": "queue-agent-one"}, {**_REQUEST, "count": 3})
+    assert result["status"] == "success" and len(result["artifacts"]) == 3
+    assert [count for kind, count, _ in log if kind == "start"] == [1, 1, 1]
+
+
+def test_a_second_generation_waits_for_the_running_one_instead_of_failing(video_tool, monkeypatch):
+    import threading
+
+    log = []
+    _slow(video_tool, monkeypatch, 0.4, log)
+    agent = {"id": "queue-agent-concurrent"}
+    results = {}
+
+    def run(name):
+        results[name] = video_tool.execute(agent, _REQUEST)
+
+    threads = [threading.Thread(target=run, args=(n,)) for n in ("a", "b", "c")]
+    for t in threads:
+        t.start()
+        # arrive in a known order
+        import time
+
+        time.sleep(0.05)
+    for t in threads:
+        t.join(10)
+
+    assert all(r["status"] == "success" for r in results.values()), results
+    starts = [t for kind, _, t in log if kind == "start"]
+    ends = [t for kind, _, t in log if kind == "end"]
+    # max_concurrent_requests is 1: each one starts only after the previous one ended
+    assert starts[1] >= ends[0] and starts[2] >= ends[1]
+
+
+def test_other_agents_do_not_wait_for_each_other(video_tool, monkeypatch):
+    import threading
+    import time
+
+    log = []
+    _slow(video_tool, monkeypatch, 0.4, log)
+    started = time.monotonic()
+    threads = [threading.Thread(target=video_tool.execute, args=({"id": f"queue-agent-own-{i}"}, _REQUEST)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert time.monotonic() - started < 0.75
+
+
+def test_a_request_over_the_rate_limit_waits_for_the_window(video_tool, monkeypatch):
+    import time
+
+    _config(monkeypatch, requests_per_minute=1, rate_limit_window_seconds=1)
+    agent = {"id": "queue-agent-rate"}
+    assert video_tool.execute(agent, _REQUEST)["status"] == "success"
+    started = time.monotonic()
+    second = video_tool.execute(agent, _REQUEST)
+    assert second["status"] == "success"
+    assert time.monotonic() - started >= 0.8
+
+
+def test_a_request_is_refused_only_when_the_queue_wait_runs_out(video_tool, monkeypatch):
+    import threading
+    import time
+
+    log = []
+    _config(monkeypatch, queue_wait_seconds=1)
+    _slow(video_tool, monkeypatch, 2.0, log)
+    agent = {"id": "queue-agent-timeout"}
+    first = threading.Thread(target=video_tool.execute, args=(agent, _REQUEST))
+    first.start()
+    time.sleep(0.1)
+    started = time.monotonic()
+    refused = video_tool.execute(agent, _REQUEST)
+    assert refused["status"] == "error"
+    assert refused["error"]["code"] == "rate_limited"
+    assert 0.8 <= time.monotonic() - started < 1.8
+    first.join(10)
+
+
+def test_a_quota_smaller_than_the_request_is_refused_at_once(video_tool, monkeypatch):
+    _config(monkeypatch, videos_per_day=1)
+    refused = video_tool.execute({"id": "queue-agent-quota"}, {**_REQUEST, "count": 2})
+    assert refused["status"] == "error"
+    assert refused["error"]["code"] == "quota_exceeded"
+
+
+def test_what_earlier_batches_made_is_kept_when_a_later_one_fails(video_tool, monkeypatch):
+    log = []
+    _slow(video_tool, monkeypatch, 0, log, fail_on=2)
+    result = video_tool.execute({"id": "queue-agent-partial"}, {**_REQUEST, "count": 4})
+    assert result["status"] == "success"
+    assert len(result["artifacts"]) == 2
+    assert "ComfyUI went away" in result["warnings"][0]
+    assert "2 video(s) were not made" in result["warnings"][0]
+
+
+def test_when_the_first_batch_fails_the_call_fails(video_tool, monkeypatch):
+    log = []
+    _slow(video_tool, monkeypatch, 0, log, fail_on=1)
+    result = video_tool.execute({"id": "queue-agent-first-fails"}, {**_REQUEST, "count": 4})
+    assert result["status"] == "error"

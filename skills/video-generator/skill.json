@@ -26,7 +26,7 @@
           "label": "Deterministic Mock"
         }
       ],
-      "empty_label": "\u2014 No default provider \u2014"
+      "empty_label": "— No default provider —"
     },
     {
       "name": "comfyui_enabled",
@@ -92,7 +92,7 @@
       "label": "Maximum Videos Per Request",
       "type": "number",
       "default": 1,
-      "description": "Upper limit for videos requested in a single generation call (1 through 4).",
+      "description": "Largest number of videos made in one provider request (1 through 4). A call that asks for more is not refused: the rest is queued and made in batches of this size, one after another.",
       "section": "global"
     },
     {
@@ -100,7 +100,7 @@
       "label": "Requests Per Minute Per Agent",
       "type": "number",
       "default": 4,
-      "description": "Per-agent rolling request cap. Set from 1 through 60 for a controlled pilot.",
+      "description": "Per-agent rolling request cap (1 through 60). A request over the cap waits in the queue until the window frees up (up to Queue Wait), instead of being refused.",
       "section": "global",
       "advanced": true
     },
@@ -109,8 +109,16 @@
       "label": "Maximum Concurrent Requests Per Agent",
       "type": "number",
       "default": 1,
-      "description": "Per-agent in-flight generation cap (1 through 4).",
+      "description": "Per-agent in-flight generation cap (1 through 4). Further requests wait in the queue, first come first served, until a running one finishes (up to Queue Wait), instead of being refused.",
       "section": "global",
+      "advanced": true
+    },
+    {
+      "name": "queue_wait_seconds",
+      "label": "Queue Wait (seconds)",
+      "type": "number",
+      "default": 3600,
+      "description": "How long a request may wait in the queue (for a free slot, the rate window, or the quota) before it is refused as rate limited, from 1 through 86400 seconds.",
       "advanced": true
     },
     {
@@ -137,7 +145,7 @@
     "provider_selector": {
       "label": "Provider",
       "description": "Choose the provider you want to configure. Your unsaved values are retained while you switch providers.",
-      "empty_label": "\u2014 Select a provider \u2014",
+      "empty_label": "— Select a provider —",
       "providers": [
         {
           "id": "comfyui",

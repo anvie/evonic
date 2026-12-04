@@ -13,6 +13,7 @@ import socket
 import sys
 import threading
 import time
+from dataclasses import replace
 from typing import Any, Iterator, Mapping
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -20,12 +21,20 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 _MAX_PROMPT_LENGTH = 4_000
 _MAX_NEGATIVE_PROMPT_LENGTH = 4_000
 _MAX_VIDEOS_PER_REQUEST = 4
+# One call may ask for more videos than a provider takes in one request (or than the administrator allows per request):
+# the rest is queued and made in batches, one after another, so this only caps how many a single call may line up.
+_MAX_VIDEOS_PER_CALL = 8
+_DEFAULT_QUEUE_WAIT_SECONDS = 3600
+_MAX_QUEUE_WAIT_SECONDS = 86_400
 _MAX_FRAME_COUNT = 10_000
 _MAX_OUTPUT_MEGABYTES = 512
 _DEFAULT_OUTPUT_MEGABYTES = 200
 _MAX_REFERENCE_IMAGES = 9
 _MAX_REFERENCE_IMAGE_BYTES = 10 * 1024 * 1024
 _RATE_LOCK = threading.Lock()
+# Requests that cannot start yet wait here, first come first served per agent, until a slot or the rate window frees up.
+_RATE_COND = threading.Condition(_RATE_LOCK)
+_WAITERS: dict[str, deque] = defaultdict(deque)
 _RATE_BUCKETS: dict[str, deque[tuple[float, int]]] = defaultdict(deque)
 _ACTIVE_REQUESTS: dict[str, int] = defaultdict(int)
 _SAFE_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -395,7 +404,10 @@ def _reference_images(
 def _request_budget(
     agent: Mapping[str, Any], config: Mapping[str, Any], video_count: int
 ) -> Iterator[None]:
-    """Apply in-process per-agent request, video, and concurrency limits."""
+    """Apply in-process per-agent request, video, and concurrency limits.
+
+    A request over a limit waits its turn (up to ``queue_wait_seconds``) instead of being refused; it is refused only
+    when the limit will not clear in time."""
     key = _agent_key(agent)
     window = _positive_int(
         config.get("rate_limit_window_seconds"),
@@ -418,37 +430,87 @@ def _request_budget(
     max_concurrent = _positive_int(
         config.get("max_concurrent_requests"), 1, "max_concurrent_requests", maximum=4
     )
-    now = time.monotonic()
-    with _RATE_LOCK:
-        bucket = _RATE_BUCKETS[key]
-        while bucket and now - bucket[0][0] >= window:
-            bucket.popleft()
-        request_count = len(bucket)
-        video_total = sum(videos for _, videos in bucket)
-        if _ACTIVE_REQUESTS[key] >= max_concurrent:
-            raise VideoGenerationError(
-                SafeErrorCode.RATE_LIMITED,
-                "Too many video generations are already running for this agent.",
-            )
-        if request_count >= max_requests:
-            raise VideoGenerationError(
-                SafeErrorCode.RATE_LIMITED,
-                "Video generation request limit exceeded; retry later.",
-            )
-        if video_total + video_count > max_videos:
-            raise VideoGenerationError(
-                SafeErrorCode.QUOTA_EXCEEDED,
-                "Video generation quota exceeded; retry later.",
-            )
-        _ACTIVE_REQUESTS[key] += 1
-        # Account at admission time so a failed provider call cannot be retried
-        # indefinitely to evade operational rate and cost controls.
-        bucket.append((now, video_count))
+    queue_wait = _positive_int(
+        config.get("queue_wait_seconds"),
+        _DEFAULT_QUEUE_WAIT_SECONDS,
+        "queue_wait_seconds",
+        maximum=_MAX_QUEUE_WAIT_SECONDS,
+    )
+    deadline = time.monotonic() + queue_wait
+    ticket = object()
+    with _RATE_COND:
+        waiters = _WAITERS[key]
+        waiters.append(ticket)
+        try:
+            while True:
+                now = time.monotonic()
+                bucket = _RATE_BUCKETS[key]
+                while bucket and now - bucket[0][0] >= window:
+                    bucket.popleft()
+                remaining = deadline - now
+                if waiters[0] is not ticket:
+                    # an earlier request goes first
+                    if remaining <= 0:
+                        raise VideoGenerationError(
+                            SafeErrorCode.RATE_LIMITED,
+                            "Video generation stayed queued too long; retry later.",
+                        )
+                    _RATE_COND.wait(timeout=remaining)
+                    continue
+                if video_count > max_videos:
+                    raise VideoGenerationError(
+                        SafeErrorCode.QUOTA_EXCEEDED,
+                        "Video generation quota is smaller than this request; lower the count.",
+                    )
+                # What stops this request from starting now: a code and message, and how long until it
+                # clears (None: when another generation of this agent finishes).
+                blocked: tuple[SafeErrorCode, str, float | None] | None = None
+                video_total = sum(videos for _, videos in bucket)
+                if _ACTIVE_REQUESTS[key] >= max_concurrent:
+                    blocked = (
+                        SafeErrorCode.RATE_LIMITED,
+                        "Too many video generations are already running for this agent.",
+                        None,
+                    )
+                elif len(bucket) >= max_requests:
+                    blocked = (
+                        SafeErrorCode.RATE_LIMITED,
+                        "Video generation request limit exceeded; retry later.",
+                        bucket[0][0] + window - now,
+                    )
+                elif video_total + video_count > max_videos:
+                    need, freed, until = video_total + video_count - max_videos, 0, window
+                    for stamp, videos in bucket:
+                        freed += videos
+                        if freed >= need:
+                            until = stamp + window - now
+                            break
+                    blocked = (
+                        SafeErrorCode.QUOTA_EXCEEDED,
+                        "Video generation quota exceeded; retry later.",
+                        until,
+                    )
+                if blocked is None:
+                    _ACTIVE_REQUESTS[key] += 1
+                    # Account at admission time so a failed provider call cannot be retried
+                    # indefinitely to evade operational rate and cost controls.
+                    bucket.append((now, video_count))
+                    break
+                code, message, clears_in = blocked
+                if remaining <= 0 or (clears_in is not None and clears_in > remaining):
+                    raise VideoGenerationError(code, message)
+                _RATE_COND.wait(
+                    timeout=min(remaining, clears_in) if clears_in is not None else remaining
+                )
+        finally:
+            waiters.remove(ticket)
+            _RATE_COND.notify_all()
     try:
         yield
     finally:
-        with _RATE_LOCK:
+        with _RATE_COND:
             _ACTIVE_REQUESTS[key] = max(0, _ACTIVE_REQUESTS[key] - 1)
+            _RATE_COND.notify_all()
 
 
 def _optional_text(args: Mapping[str, Any], field: str, max_length: int) -> str | None:
@@ -509,12 +571,8 @@ def _normalize_request(
             SafeErrorCode.INVALID_REQUEST, "size must use WIDTHxHEIGHT notation."
         )
 
-    count = _positive_int(args.get("count"), 1, "count", maximum=_MAX_VIDEOS_PER_REQUEST)
-    if count > configured_limit:
-        raise VideoGenerationError(
-            SafeErrorCode.INVALID_REQUEST,
-            "Requested video count exceeds the configured limit.",
-        )
+    # More than one request holds is not refused: execute() queues the rest in batches.
+    count = _positive_int(args.get("count"), 1, "count", maximum=_MAX_VIDEOS_PER_CALL)
 
     seed = args.get("seed")
     if seed is not None:
@@ -763,39 +821,74 @@ def execute(agent: dict, args: dict) -> dict:
         request = _normalize_request(args, configured_limit, agent)
         provider = _resolve_provider(args, config)
         max_bytes = _configured_max_bytes(config)
-        with _request_budget(agent, config, request.count):
-            result = provider_registry.generate(
-                request, config, provider_id=provider.id
-            )
-            if len(result.artifacts) > request.count:
-                raise VideoGenerationError(
-                    SafeErrorCode.ARTIFACT_INVALID,
-                    "Provider returned more videos than requested.",
-                )
-
-            artifacts = []
-            for index, artifact in enumerate(result.artifacts):
-                data, mime_type = _validate_video_bytes(artifact, max_bytes)
-                filename = _validated_filename(artifact.filename, mime_type, index)
-                stored_filename = _persist_video(agent, filename, data)
-                artifacts.append(
-                    {
-                        "filename": stored_filename,
-                        "mime_type": mime_type,
-                        "size": len(data),
-                    }
-                )
-        _audit_event(
-            agent, "success", provider=result.provider_id, video_count=len(artifacts)
+        # A provider request holds at most this many videos (the administrator's limit, or less when the provider
+        # takes fewer); a call for more is made in batches, each waiting its turn in the queue.
+        batch_limit = max(
+            1, min(configured_limit, int(provider.capabilities.max_videos_per_request))
         )
+        batches = [
+            min(batch_limit, request.count - start)
+            for start in range(0, request.count, batch_limit)
+        ]
+
+        artifacts: list[dict] = []
+        warnings: list[str] = []
+        provider_id, model = provider.id, None
+        for batch_number, batch_count in enumerate(batches, start=1):
+            batch = replace(
+                request,
+                count=batch_count,
+                # the same seed would make the same video again
+                seed=None if request.seed is None else request.seed + len(artifacts),
+            )
+            try:
+                with _request_budget(agent, config, batch_count):
+                    result = provider_registry.generate(
+                        batch, config, provider_id=provider.id
+                    )
+                    if len(result.artifacts) > batch_count:
+                        raise VideoGenerationError(
+                            SafeErrorCode.ARTIFACT_INVALID,
+                            "Provider returned more videos than requested.",
+                        )
+                    made = []
+                    for artifact in result.artifacts:
+                        data, mime_type = _validate_video_bytes(artifact, max_bytes)
+                        filename = _validated_filename(
+                            artifact.filename, mime_type, len(artifacts) + len(made)
+                        )
+                        stored_filename = _persist_video(agent, filename, data)
+                        made.append(
+                            {
+                                "filename": stored_filename,
+                                "mime_type": mime_type,
+                                "size": len(data),
+                            }
+                        )
+            except VideoGenerationError as exc:
+                if not artifacts:
+                    raise
+                # keep what the earlier batches made, and say what did not come
+                _audit_event(agent, exc.code.value)
+                warnings.append(
+                    f"Batch {batch_number} of {len(batches)} failed ({exc.message}); "
+                    f"{request.count - len(artifacts)} video(s) were not made."
+                )
+                break
+            artifacts.extend(made)
+            provider_id, model = result.provider_id, result.model
+            warnings.extend(result.warnings or ())
+        _audit_event(agent, "success", provider=provider_id, video_count=len(artifacts))
         payload = {
             "status": "success",
-            "provider": result.provider_id,
-            "model": result.model,
+            "provider": provider_id,
+            "model": model,
             "artifacts": artifacts,
         }
-        if result.warnings:
-            payload["warnings"] = list(result.warnings)
+        if len(batches) > 1:
+            payload["batches"] = len(batches)
+        if warnings:
+            payload["warnings"] = warnings
         return payload
     except VideoGenerationError as exc:
         _audit_event(agent, exc.code.value)
