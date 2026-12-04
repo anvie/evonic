@@ -149,3 +149,56 @@ def test_parity_runtime_vs_prefetch_invocation():
     runtime_view = assembler.build_history(log, summary, ms.cmp)
     prefetch_view = assembler.build_history(log, summary, ms.cmp)
     assert runtime_view == prefetch_view
+
+
+# ── Burst boundary keeps attachments in the active path's window ────────────
+
+_IMAGE_ENTRY = {
+    'type': 'user', 'ts': 2100, 'session_id': 's',
+    'content': '[Image]\n[Attached: nota.jpg (image/jpeg, 66.9 KB) id=1005 '
+               'path=data/attachments/a/nota.jpg]',
+}
+_CAPTION_ENTRY = {
+    'type': 'user', 'ts': 2126, 'session_id': 's',
+    'content': 'ada pembelian aset company PT. TNT seharga ini',
+}
+
+
+def _burst_log(session):
+    log = _chatlog(session)
+    log.append({'type': 'user', 'ts': 1100, 'content': 'ringkas berita',
+                'session_id': 's'})
+    log.append({'type': 'final', 'ts': 1400, 'content': 'ringkasan',
+                'session_id': 's'})
+    log.append(dict(_IMAGE_ENTRY))
+    log.append(dict(_CAPTION_ENTRY))
+    return log
+
+
+def test_burst_boundary_keeps_attachment_in_active_path():
+    """Regression for the forwarded WhatsApp image: the path boundary must be
+    cut at the FIRST message of the debounced burst so the image entry and its
+    `[Attached: … id=…]` marker stay inside the active path's history."""
+    log = _burst_log('sess-burst-ok')
+    ms = AgentState(mode='execute')
+    ms.cmp = store.new_cmp(ms, title='news digest', now_ts=1100)
+    store.create_path(ms.cmp, ms, 'asset purchase', now_ts=2100)  # burst start
+
+    text = ' '.join(str(m.get('content')) for m in
+                    assembler.build_history(log, None, ms.cmp))
+    assert 'ada pembelian aset' in text
+    assert 'id=1005' in text          # attachment marker survived
+
+
+def test_last_entry_boundary_drops_attachment_locks_regression():
+    """The old boundary (cut at the caption) leaves the image in the previous
+    path's closed segment — documented here so it cannot come back."""
+    log = _burst_log('sess-burst-bad')
+    ms = AgentState(mode='execute')
+    ms.cmp = store.new_cmp(ms, title='news digest', now_ts=1100)
+    store.create_path(ms.cmp, ms, 'asset purchase', now_ts=2126)  # old cut
+
+    text = ' '.join(str(m.get('content')) for m in
+                    assembler.build_history(log, None, ms.cmp))
+    assert 'ada pembelian aset' in text
+    assert 'id=1005' not in text
