@@ -477,3 +477,63 @@ def test_when_the_first_batch_fails_the_call_fails(video_tool, monkeypatch):
     _slow(video_tool, monkeypatch, 0, log, fail_on=1)
     result = video_tool.execute({"id": "queue-agent-first-fails"}, {**_REQUEST, "count": 4})
     assert result["status"] == "error"
+
+
+def test_a_concurrency_setting_above_the_cap_is_held_to_the_cap_not_refused(video_tool, monkeypatch):
+    for value in (5, 40, "9"):
+        _config(monkeypatch, max_concurrent_requests=value)
+        result = video_tool.execute({"id": f"cap-agent-{value}"}, _REQUEST)
+        assert result["status"] == "success", (value, result)
+    _config(monkeypatch, max_concurrent_requests="many")
+    assert video_tool.execute({"id": "cap-agent-bad"}, _REQUEST)["status"] != "success"
+
+
+def test_every_setting_above_its_cap_is_held_to_the_cap_not_refused(video_tool, monkeypatch):
+    _config(
+        monkeypatch,
+        max_videos_per_request=9,
+        requests_per_minute=500,
+        videos_per_day=10**9,
+        rate_limit_window_seconds=10**6,
+        queue_wait_seconds=10**9,
+        max_output_megabytes=99999,
+        max_concurrent_requests=8,
+    )
+    _slow(video_tool, monkeypatch, 0, [])
+    result = video_tool.execute({"id": "cap-agent-all"}, {**_REQUEST, "count": 3})
+    assert result["status"] == "success", result
+    assert len(result["artifacts"]) == 3
+    # a setting that is not a positive integer is still reported, naming the setting
+    for field, value in (("requests_per_minute", 0), ("videos_per_day", "lots"), ("queue_wait_seconds", -5)):
+        _config(monkeypatch, **{field: value})
+        refused = video_tool.execute({"id": f"cap-agent-bad-{field}"}, _REQUEST)
+        assert refused["status"] == "error" and field in refused["error"]["message"]
+
+
+def test_the_in_flight_counter_returns_to_zero_after_success_failure_and_a_queue_timeout(video_tool, monkeypatch):
+    import threading
+    import time
+
+    agent = {"id": "counter-agent"}
+    key = video_tool._agent_key(agent)
+    assert video_tool.execute(agent, _REQUEST)["status"] == "success"
+    assert video_tool._ACTIVE_REQUESTS[key] == 0
+
+    log = []
+    _slow(video_tool, monkeypatch, 0, log, fail_on=1)
+    assert video_tool.execute(agent, _REQUEST)["status"] == "error"
+    assert video_tool._ACTIVE_REQUESTS[key] == 0
+
+    # a request that waited in the queue and gave up took no slot, and the one it waited for gives its slot back
+    _config(monkeypatch, queue_wait_seconds=1)
+    _slow(video_tool, monkeypatch, 1.5, [])
+    first = threading.Thread(target=video_tool.execute, args=(agent, _REQUEST))
+    first.start()
+    time.sleep(0.1)
+    assert video_tool.execute(agent, _REQUEST)["error"]["code"] == "rate_limited"
+    first.join(10)
+    assert video_tool._ACTIVE_REQUESTS[key] == 0
+    assert not video_tool._WAITERS[key]
+    # and the next request goes straight through
+    _slow(video_tool, monkeypatch, 0, [])
+    assert video_tool.execute(agent, _REQUEST)["status"] == "success"

@@ -24,6 +24,7 @@ _MAX_VIDEOS_PER_REQUEST = 4
 # One call may ask for more videos than a provider takes in one request (or than the administrator allows per request):
 # the rest is queued and made in batches, one after another, so this only caps how many a single call may line up.
 _MAX_VIDEOS_PER_CALL = 8
+_MAX_CONCURRENT_REQUESTS = 4
 _DEFAULT_QUEUE_WAIT_SECONDS = 3600
 _MAX_QUEUE_WAIT_SECONDS = 86_400
 _MAX_FRAME_COUNT = 10_000
@@ -211,6 +212,12 @@ def _positive_int(
             SafeErrorCode.INVALID_REQUEST, f"{field} exceeds the permitted limit."
         )
     return parsed
+
+
+def _setting_int(value: Any, default: int, field: str, *, maximum: int) -> int:
+    """An administrator's setting. Above its cap it is held to the cap: a stale or hand-edited value must not make every
+    request fail ("max_concurrent_requests exceeds the permitted limit"). What is not a positive integer is still an error."""
+    return min(_positive_int(value, default, field), maximum)
 
 
 def _agent_key(agent: Mapping[str, Any]) -> str:
@@ -409,28 +416,28 @@ def _request_budget(
     A request over a limit waits its turn (up to ``queue_wait_seconds``) instead of being refused; it is refused only
     when the limit will not clear in time."""
     key = _agent_key(agent)
-    window = _positive_int(
-        config.get("rate_limit_window_seconds"),
-        60,
-        "rate_limit_window_seconds",
-        maximum=3600,
+    window = _setting_int(
+        config.get("rate_limit_window_seconds"), 60, "rate_limit_window_seconds", maximum=3600
     )
-    max_requests = _positive_int(
+    max_requests = _setting_int(
         config.get("requests_per_minute", config.get("max_requests_per_window")),
         4,
         "requests_per_minute",
         maximum=60,
     )
-    max_videos = _positive_int(
+    max_videos = _setting_int(
         config.get("videos_per_day", config.get("max_videos_per_window")),
         10,
         "videos_per_day",
         maximum=10_000,
     )
-    max_concurrent = _positive_int(
-        config.get("max_concurrent_requests"), 1, "max_concurrent_requests", maximum=4
+    max_concurrent = _setting_int(
+        config.get("max_concurrent_requests"),
+        1,
+        "max_concurrent_requests",
+        maximum=_MAX_CONCURRENT_REQUESTS,
     )
-    queue_wait = _positive_int(
+    queue_wait = _setting_int(
         config.get("queue_wait_seconds"),
         _DEFAULT_QUEUE_WAIT_SECONDS,
         "queue_wait_seconds",
@@ -634,7 +641,7 @@ def _resolve_provider(args: Mapping[str, Any], config: Mapping[str, Any]):
 
 
 def _configured_max_bytes(config: Mapping[str, Any]) -> int:
-    megabytes = _positive_int(
+    megabytes = _setting_int(
         config.get("max_output_megabytes"),
         _DEFAULT_OUTPUT_MEGABYTES,
         "max_output_megabytes",
@@ -812,7 +819,7 @@ def execute(agent: dict, args: dict) -> dict:
         # Pick up provider fixes made while the server is running.
         _refresh_providers()
         config = skills_manager.get_skill_config("video-generator")
-        configured_limit = _positive_int(
+        configured_limit = _setting_int(
             config.get("max_videos_per_request"),
             1,
             "max_videos_per_request",

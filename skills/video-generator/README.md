@@ -105,6 +105,9 @@ Global settings that affect all providers:
 | **Queue Wait (seconds)** | How long a request may wait in the queue before it is refused as rate limited, `1`–`86400`. Default `3600`. |
 | **Maximum Output Size (MB)** | Accepted artifact size, `1`–`512`. Default `200`. |
 
+> A setting above its cap (for example Maximum Concurrent Requests above `4`) is held to the cap instead of making every
+> request fail; a value that is not a positive number is still reported, naming the setting.
+
 > A queued call blocks until its turn comes and its videos are made, so the caller should run it in the background
 > (the Videra App plugin's `start_video` does) rather than hold a chat turn open.
 
