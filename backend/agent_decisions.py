@@ -26,6 +26,7 @@ MAX_TEXT_CHARS = 2_000
 TASK_COMPLEXITY = "agent.task_complexity"
 PATH_BOUNDARY = "agent.path_boundary"
 GOAL_COMPLETION = "agent.goal_completion"
+GOAL_ABANDONMENT = "agent.goal_abandonment"
 SKILL_WORTHINESS = "agent.skill_worthiness"
 
 
@@ -71,6 +72,18 @@ BUILTIN_DECISION_SPECS = {
          "task_status": ["done: Add validation", "done: Add tests"],
          "nudges_used": 0, "max_nudges": 5},
     ),
+    GOAL_ABANDONMENT: BuiltinDecisionSpec(
+        GOAL_ABANDONMENT,
+        ({"key": "verdict", "kind": FieldKind.CHOICE.value,
+          "description": "Whether the agent's claim that the goal is unachievable is justified by concrete evidence.",
+          "choices": ["accept", "reject"]},),
+        ("goal", "claim_reason", "attempts", "task_status", "nudges_used", "max_nudges"),
+        {"goal": "Summarize the file /nonexistent/secret.txt.",
+         "claim_reason": "The file does not exist and no other copy can be found.",
+         "attempts": "read_file and find both reported no such file anywhere on the workplace.",
+         "task_status": ["done: Locate the file"],
+         "nudges_used": 1, "max_nudges": 5},
+    ),
     SKILL_WORTHINESS: BuiltinDecisionSpec(
         SKILL_WORTHINESS,
         ({"key": "action", "kind": FieldKind.CHOICE.value,
@@ -112,6 +125,14 @@ def goal_completion_input(goal: Any, candidate_response: Any, tasks: Any,
     return {"goal": _compact(goal, 800), "candidate_response": _compact(candidate_response),
             "task_status": status, "nudges_used": max(0, int(nudges_used or 0)),
             "max_nudges": max(0, int(max_nudges or 0))}
+
+
+def goal_abandonment_input(goal: Any, claim_reason: Any, attempts: Any, tasks: Any,
+                           nudges_used: Any, max_nudges: Any) -> dict[str, Any]:
+    base = goal_completion_input(goal, "", tasks, nudges_used, max_nudges)
+    return {"goal": base["goal"], "claim_reason": _compact(claim_reason, 800),
+            "attempts": _compact(attempts, 800), "task_status": base["task_status"],
+            "nudges_used": base["nudges_used"], "max_nudges": base["max_nudges"]}
 
 
 def skill_worthiness_input(user_request: Any, tool_sequence: Any, final_response: Any,

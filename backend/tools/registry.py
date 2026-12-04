@@ -49,6 +49,8 @@ class ToolRegistry:
         self._builtins['builtin:set_mode'] = _builtin_set_mode_factory
         self._builtins['builtin:update_tasks'] = _builtin_update_tasks_factory
         self._builtins['builtin:save_plan'] = _builtin_save_plan_factory
+        # Verified give-up on a /goal — exposed only while a goal is active
+        self._builtins['builtin:abandon_goal'] = _builtin_abandon_goal_factory
         # CMP session-path navigation — exposed only when agent_context['enable_cmp']
         self._builtins['builtin:switch_path'] = _builtin_switch_path_factory
         self._builtins['builtin:new_path'] = _builtin_new_path_factory
@@ -297,6 +299,9 @@ class ToolRegistry:
         if builtin_id in ('builtin:switch_path', 'builtin:new_path',
                           'builtin:read_transcript', 'builtin:forget_memory'):
             return bool(agent_context.get('enable_cmp'))
+        if builtin_id == 'builtin:abandon_goal':
+            ms = agent_context.get('agent_state')
+            return bool(getattr(ms, 'active_goal', None))
         if builtin_id == 'builtin:switch_workplace':
             return bool(agent_context.get('workplace_switch_enabled'))
         return True
@@ -616,6 +621,49 @@ def _builtin_set_mode_factory(agent_context: dict):
         return ms.set_mode(
             arguments.get('mode', ''),
             reason=arguments.get('reason'),
+            session_id=agent_context.get('session_id'),
+            agent_id=agent_context.get('id'),
+        )
+
+    return tool_def, executor
+
+
+def _builtin_abandon_goal_factory(agent_context: dict):
+    """Factory for the built-in 'abandon_goal' tool (verified give-up on a /goal)."""
+    tool_def = {
+        "type": "function",
+        "function": {
+            "name": "abandon_goal",
+            "description": (
+                "Stop the active goal because it is genuinely impossible after real attempts. "
+                "The claim is verified: if it is rejected, keep working on the goal."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reason": {
+                        "type": "string",
+                        "description": "Why the goal cannot be achieved."
+                    },
+                    "attempts": {
+                        "type": "string",
+                        "description": "What you tried and how each attempt failed."
+                    }
+                },
+                "required": ["reason", "attempts"]
+            }
+        }
+    }
+
+    def executor(arguments: dict) -> dict:
+        ms = agent_context.get('agent_state')
+        if ms is None or not getattr(ms, 'active_goal', None):
+            return {"error": "There is no active goal to abandon."}
+        from backend.goal_runtime import request_goal_abandonment
+        return request_goal_abandonment(
+            ms=ms,
+            reason=arguments.get('reason', ''),
+            attempts=arguments.get('attempts', ''),
             session_id=agent_context.get('session_id'),
             agent_id=agent_context.get('id'),
         )

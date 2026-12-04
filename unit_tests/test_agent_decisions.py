@@ -5,10 +5,12 @@ import pytest
 
 from backend.agent_decisions import (
     BUILTIN_DECISION_SPECS,
+    GOAL_ABANDONMENT,
     GOAL_COMPLETION,
     PATH_BOUNDARY,
     TASK_COMPLEXITY,
     BuiltinDecisionRunner,
+    goal_abandonment_input,
     goal_completion_input,
     path_boundary_input,
     task_complexity_input,
@@ -50,6 +52,7 @@ class Runtime:
     (TASK_COMPLEXITY, task_complexity_input("Small documentation change"), {"complexity": "trivial"}),
     (PATH_BOUNDARY, path_boundary_input("Add one more test", "Add tests", "Tests"), {"belongs_to_current": True}),
     (GOAL_COMPLETION, goal_completion_input("Ship feature", "Done", [], 0, 5), {"decision": "complete"}),
+    (GOAL_ABANDONMENT, goal_abandonment_input("Goal", "Impossible", "Tried", [], 1, 5), {"verdict": "accept"}),
 ])
 def test_enabled_profiles_return_only_expected_normalized_fields(key, context, expected):
     runtime = Runtime(expected)
@@ -64,6 +67,7 @@ def test_enabled_profiles_return_only_expected_normalized_fields(key, context, e
     (TASK_COMPLEXITY, task_complexity_input("Ambiguous request")),
     (PATH_BOUNDARY, path_boundary_input("Could you help?", "Current goal", "Current")),
     (GOAL_COMPLETION, goal_completion_input("Goal", "Candidate", [], 0, 5)),
+    (GOAL_ABANDONMENT, goal_abandonment_input("Goal", "Impossible", "Tried", [], 1, 5)),
 ])
 @pytest.mark.parametrize("profile", [None, "disabled", "shadow"])
 def test_disabled_or_missing_profiles_never_invoke_and_fall_back(key, context, profile):
@@ -79,6 +83,7 @@ def test_disabled_or_missing_profiles_never_invoke_and_fall_back(key, context, p
     (TASK_COMPLEXITY, task_complexity_input("Ambiguous request"), {"wrong": "trivial"}),
     (PATH_BOUNDARY, path_boundary_input("Other task", "Current", "Current"), {"wrong": True}),
     (GOAL_COMPLETION, goal_completion_input("Goal", "Candidate", [], 0, 5), {"wrong": "complete"}),
+    (GOAL_ABANDONMENT, goal_abandonment_input("Goal", "Impossible", "Tried", [], 1, 5), {"wrong": "accept"}),
 ])
 def test_malformed_or_provider_failures_fall_back(key, context, fields):
     malformed = BuiltinDecisionRunner(db_provider=lambda: FakeDB(_profile(key)), runtime_factory=lambda: Runtime(fields))

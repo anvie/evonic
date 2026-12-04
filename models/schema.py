@@ -1591,6 +1591,26 @@ class SchemaMixin:
                     }]}, sort_keys=True, separators=(",", ":")),
                 ),
             )
+            # Verifies an agent's claim that its /goal is unachievable. Active from
+            # the start on the default decision models; until those are set the
+            # goal evaluator's LLM verifier is used instead.
+            cursor.execute(
+                """INSERT OR IGNORE INTO decision_profiles (
+                    profile_key, display_name, description, enabled, mode,
+                    schema_version, policy_version, schema_json, primary_model_id,
+                    fallback_model_id, timeout_ms, retry_limit, minimum_confidence
+                ) VALUES (?, ?, ?, 1, 'enforce', 'decision-schema/v1', '1', ?, '', NULL, 15000, 0, 0.0)""",
+                (
+                    "agent.goal_abandonment",
+                    "Goal Abandonment Check",
+                    "Verifies an agent's claim that its active goal is unachievable before the goal is stopped.",
+                    json.dumps({"version": "decision-schema/v1", "fields": [{
+                        "key": "verdict", "kind": "choice",
+                        "description": "Whether the agent's claim that the goal is unachievable is justified by concrete evidence.",
+                        "choices": ["accept", "reject"],
+                    }]}, sort_keys=True, separators=(",", ":")),
+                ),
+            )
 
             # Decision Activity holds diagnostic metadata and, unless switched off, the
             # validated, secret-free input of each invocation (bounded; redactable). It never
