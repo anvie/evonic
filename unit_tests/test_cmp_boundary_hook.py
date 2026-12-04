@@ -272,3 +272,64 @@ def test_lifecycle_archives_then_prunes_on_turn_boundaries():
                          FakeChatlog(user_ts=t_prune),
                          'lanjutkan lagi kerjaan server config ini ya')
     assert 'A1' not in ms.cmp['paths']
+
+
+# ── Burst boundary: a debounced burst belongs to ONE path ───────────────────
+
+def _burst_entries():
+    """Previous turn finished, then a forwarded image + its caption arrive."""
+    return [
+        {'type': 'user', 'ts': 1100, 'content': 'ringkas berita hari ini'},
+        {'type': 'turn_begin', 'ts': 1150},
+        {'type': 'final', 'ts': 1200, 'content': 'ini ringkasannya'},
+        {'type': 'turn_end', 'ts': 1200},
+        {'type': 'user', 'ts': 2100,
+         'content': '[Image]\n[Attached: nota.jpg (image/jpeg, 66.9 KB) id=1005 '
+                    'path=data/attachments/a/nota.jpg]'},
+        {'type': 'user', 'ts': 2126,
+         'content': 'ada pembelian aset company PT. TNT seharga ini'},
+    ]
+
+
+def test_branch_boundary_starts_at_first_message_of_burst():
+    """Regression: the forwarded image (ts 2100) must open the new path, not
+    the caption (ts 2126). Cutting at the caption left the image — and its
+    [Attached: … id=…] marker — inside the previous path's closed segment, so
+    the agent answered a caption whose image it could not see."""
+    ms = _session_with_two_paths()
+    chatlog = FakeChatlog(user_ts=2126, entries=_burst_entries())
+    with _detect('indep_branch'):
+        on_turn_boundary(AGENT, ms, chatlog,
+                         'ada pembelian aset company PT. TNT seharga ini')
+
+    new = ms.cmp['paths'][ms.cmp['active_id']]
+    assert new['segments'] == [[2099, None]]
+    # previous path closed just before the burst, keeping the burst intact
+    prev = ms.cmp['paths']['A2']
+    assert prev['segments'][-1][1] == 2099
+
+
+def test_switch_boundary_starts_at_first_message_of_burst():
+    ms = _session_with_two_paths()
+    chatlog = FakeChatlog(user_ts=2126, entries=_burst_entries())
+    with _detect('return', target='A1'):
+        on_turn_boundary(AGENT, ms, chatlog,
+                         'ada pembelian aset company PT. TNT seharga ini')
+
+    target = ms.cmp['paths']['A1']
+    assert target['segments'][-1] == [2099, None]
+
+
+def test_slash_command_never_widens_the_burst_boundary():
+    entries = [
+        {'type': 'user', 'ts': 1100, 'content': '/clear',
+         'metadata': {'slash_command': True}},
+        {'type': 'user', 'ts': 2100, 'content': 'kerjakan task baru ini'},
+    ]
+    ms = _session_with_two_paths()
+    chatlog = FakeChatlog(user_ts=2100, entries=entries)
+    with _detect('indep_branch'):
+        on_turn_boundary(AGENT, ms, chatlog, 'kerjakan task baru ini')
+
+    new = ms.cmp['paths'][ms.cmp['active_id']]
+    assert new['segments'] == [[2099, None]]

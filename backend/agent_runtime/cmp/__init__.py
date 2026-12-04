@@ -52,7 +52,13 @@ def on_turn_boundary(agent: dict, ms, chatlog, user_text: str,
     from backend.agent_runtime.cmp.compactor import finalize_active_card
 
     text = (user_text or '').strip()
-    user_ts = _last_user_ts(chatlog)
+    # Boundary = FIRST message of the current burst, not the triggering one.
+    # A debounced burst (forwarded image + its caption, image + instruction,
+    # several quick messages) is processed as one turn; cutting the path at
+    # the LAST entry would leave the earlier messages — attachment markers
+    # included — inside the previous path's closed segment, where the active
+    # path's history window never loads them.
+    user_ts = _boundary_ts(chatlog)
 
     # First-path init: adopt the ongoing work (or this first message) as A1.
     if not ms.cmp or not ms.cmp.get('paths'):
@@ -232,6 +238,44 @@ def _recent_dialogue(chatlog, max_msgs: int = 5, per_msg: int = 400,
         return '\n'.join(lines)[-max_chars:]
     except Exception:
         return ''
+
+
+# How many chatlog entries the burst scan may look back through. A burst is a
+# handful of messages inside one debounce window; a larger cap only risks
+# widening the boundary over an already-answered turn.
+_BURST_SCAN_ENTRIES = 16
+
+
+def _boundary_ts(chatlog):
+    """Timestamp of the FIRST user entry in the current unanswered burst.
+
+    The runtime debounces rapid inbound messages and then runs a single turn,
+    so the burst (e.g. a forwarded image followed by the caption text) must be
+    owned by ONE path. Returns the burst start so callers cut the boundary
+    there; falls back to the newest user entry when the tail carries no
+    usable burst (empty log, slash command, mid-turn call).
+    """
+    try:
+        entries = chatlog.tail(limit=_BURST_SCAN_ENTRIES) or []
+    except Exception:
+        entries = []
+    start = None
+    for entry in reversed(entries):
+        etype = entry.get('type')
+        if etype == 'user':
+            # Slash commands are handled outside the LLM turn — never let one
+            # pull the boundary back over it.
+            if (entry.get('metadata') or {}).get('slash_command'):
+                break
+            if entry.get('ts'):
+                start = entry['ts']
+            continue
+        if etype == 'turn_begin':
+            # Written after ingress but before the turn output; no content of
+            # its own, so keep scanning for the user entry it belongs to.
+            continue
+        break
+    return start if start is not None else _last_user_ts(chatlog)
 
 
 def _last_user_ts(chatlog):
