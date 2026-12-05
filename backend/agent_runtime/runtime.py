@@ -1532,6 +1532,9 @@ class AgentRuntime:
             response = execute_command(
                 cmd_name, cmd_args, session_id, agent_id,
                 external_user_id, channel_id,
+                attachments=_ctx.attachment_infos_from_metadata(metadata or {}),
+                image_url=image_url,
+                raw_message=message,
             )
             if response is COMMAND_SUPPRESSED:
                 # Command recognized but suppressed by a per-agent setting
@@ -3551,6 +3554,9 @@ class AgentRuntime:
             response = execute_command(
                 cmd_name, cmd_args, session_id, agent_id,
                 external_user_id, channel_id,
+                attachments=_ctx.attachment_infos_from_metadata(metadata or {}),
+                image_url=image_url,
+                raw_message=text,
             )
             if response is COMMAND_SUPPRESSED:
                 # Command recognized but suppressed by a per-agent setting

@@ -261,6 +261,10 @@ class SubAgentManager:
                             pass
             except Exception as e:
                 _logger.warning("Failed to archive sessions for sub-agent %s: %s", sub_agent_id, e)
+            # Remove attachments owned by the sub-agent (e.g. files cloned by a
+            # direct `/sub` spawn). Rows are scoped by the sub-agent id, so the
+            # parent's own attachment rows and files are never touched.
+            self._delete_subagent_attachments(sub_agent_id)
             # Clean up the sub-agent's temp chat DB directory
             tmp_dir = os.path.join("/tmp/evonic-sub-agents", sub_agent_id)
             try:
@@ -319,6 +323,33 @@ class SubAgentManager:
             self._touch(s_id)
 
         return subs
+
+    @staticmethod
+    def _delete_subagent_attachments(sub_agent_id: str) -> int:
+        """Delete every attachment row/file owned by ``sub_agent_id``.
+
+        Covers all of the sub-agent's sessions (not only the ones archived just
+        now). Returns the number of deleted rows; failures are logged only.
+        """
+        try:
+            from models.db import db as main_db
+            with main_db._connect() as conn:
+                session_ids = [r[0] for r in conn.execute(
+                    "SELECT DISTINCT session_id FROM attachments WHERE agent_id = ?",
+                    (sub_agent_id,),
+                ).fetchall()]
+            deleted = 0
+            for sid in session_ids:
+                rows, _ = main_db.delete_session_attachments(sid, sub_agent_id)
+                deleted += rows
+            if deleted:
+                _logger.info("Deleted %d attachment(s) owned by sub-agent %s",
+                             deleted, sub_agent_id)
+            return deleted
+        except Exception as e:
+            _logger.warning("Failed to delete attachments for sub-agent %s: %s",
+                            sub_agent_id, e)
+            return 0
 
     def destroy_all_for_parent(self, parent_id: str) -> int:
         """Destroy all sub-agents belonging to a parent. Returns count destroyed."""

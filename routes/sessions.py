@@ -303,8 +303,18 @@ def api_session_reply(session_id):
             f"id={att['attachment_id']} path={visible_path}]"
         )
 
+        # A known slash command sent with a file must stay directly after the
+        # marker so it is still detected; the extracted document text is then
+        # skipped (commands never reach the LLM, and /sub forwards the file
+        # itself, readable via read_attachment). Unknown "/..." text is chat.
+        is_command = False
+        if text and result['text_prefix']:
+            from backend.slash_commands import parse_command, command_registry
+            parsed = parse_command(text)
+            is_command = bool(parsed and command_registry.resolve(parsed[0], agent_id))
+
         # Prepend info_line to text; for non-image files also prepend extracted content
-        if result['text_prefix']:
+        if result['text_prefix'] and not is_command:
             text = f"{info_line}\n\n{result['text_prefix']}\n\n{text}" if text else f"{info_line}\n\n{result['text_prefix']}"
         else:
             text = f"{info_line}\n\n{text}" if text else info_line

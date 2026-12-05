@@ -4,17 +4,51 @@ Commands are parsed and executed in the backend so they work on all channels
 (Telegram, web, etc.) without any frontend-specific logic.
 """
 
+import contextvars
+import inspect
 import json
 import logging
 import re
 import os
 import threading
-from typing import Optional, Dict, Any, Callable, Tuple
+from dataclasses import dataclass, field
+from typing import Optional, Dict, Any, Callable, List, Tuple
 
 _logger = logging.getLogger(__name__)
 
 # Command handler signature: (session_id, agent_id, external_user_id, channel_id, args) -> str
 CommandHandler = Callable[[str, str, str, Optional[str], str], str]
+
+
+@dataclass
+class CommandContext:
+    """Per-invocation context for handlers that opt in via a ``ctx`` keyword.
+
+    ``attachments`` holds the attachment info dicts of the message that
+    carried the command (see ``attachment_infos_from_metadata``).
+    ``raw_message`` is the full original text, including any leading
+    ``[Attached: ...]`` markers (channels such as Telegram/Discord only carry
+    attachment ids there, not in metadata).
+    """
+    session_id: str
+    agent_id: str
+    external_user_id: str
+    channel_id: Optional[str] = None
+    attachments: List[Dict[str, Any]] = field(default_factory=list)
+    image_url: Optional[str] = None
+    raw_message: str = ""
+
+
+# Context of the command currently being executed. Lets a handler reach its
+# CommandContext even when a plugin wraps it with a positional-only wrapper
+# (e.g. ``guarded(session_id, agent_id, *rest)``) that drops the ``ctx`` kwarg.
+_current_command_context: contextvars.ContextVar = contextvars.ContextVar(
+    "slash_command_context", default=None)
+
+
+def current_command_context() -> Optional[CommandContext]:
+    """Return the CommandContext of the slash command being executed, if any."""
+    return _current_command_context.get()
 
 
 class SlashCommand:
@@ -26,6 +60,26 @@ class SlashCommand:
         self.description = description
         self.parameters = parameters or []
         self.accepts_args = bool(self.parameters)
+        self._context_check: Optional[Tuple[Any, bool]] = None
+
+    @property
+    def accepts_context(self) -> bool:
+        """True when the handler itself declares a ``ctx`` parameter.
+
+        Cached per handler object: plugins may replace ``self.handler`` with a
+        wrapper after registration, so a swap invalidates the cache. Wrappers
+        are inspected as-is (``follow_wrapped=False``) so a ``ctx=`` keyword is
+        never passed to a wrapper that cannot accept it.
+        """
+        handler = self.handler
+        if self._context_check is None or self._context_check[0] is not handler:
+            try:
+                params = inspect.signature(handler, follow_wrapped=False).parameters
+                accepts = 'ctx' in params
+            except (TypeError, ValueError):
+                accepts = False
+            self._context_check = (handler, accepts)
+        return self._context_check[1]
 
     def to_dict(self) -> dict:
         """Return a dict suitable for JSON serialization to the frontend."""
@@ -243,11 +297,81 @@ SUBAGENT_USER_DIRECT_PREFIX = (
 )
 
 
+# Server-generated attachment marker, as composed by routes/sessions.py and the
+# Telegram/Discord/WhatsApp channels:
+#   [Attached: <name> (<mime>, <size>) id=<N> path=<path>]
+_ATTACHMENT_MARKER_RE = re.compile(
+    r"^\[Attached: .+ \([^()]*\) id=\d+ path=[^\]]*\]$"
+)
+# Hint line channels append directly after an audio/voice marker.
+_ATTACHMENT_HINT_RE = re.compile(r"^Use the `transcribe_audio` tool to listen to this audio\.$")
+
+
+def strip_leading_attachment_markers(text: str) -> str:
+    """Return ``text`` without server-generated attachment markers at its start.
+
+    Only markers at the very beginning are removed (plus the audio hint line
+    and blank lines between them), and only when the first remaining line is a
+    slash command. Any other message is returned unchanged, so ordinary chat
+    that merely starts with an ``[Attached: ...]``-looking line is untouched.
+    The stored transcript is never affected — this is a matching view only.
+    """
+    if not text or not text.startswith("[Attached: "):
+        return text
+    lines = text.split("\n")
+    idx = 0
+    saw_marker = False
+    while idx < len(lines):
+        line = lines[idx].strip()
+        if _ATTACHMENT_MARKER_RE.match(line):
+            saw_marker = True
+        elif not line or (saw_marker and _ATTACHMENT_HINT_RE.match(line)):
+            pass
+        else:
+            break
+        idx += 1
+    if not saw_marker or idx >= len(lines):
+        return text
+    rest = "\n".join(lines[idx:])
+    return rest if rest.lstrip().startswith("/") else text
+
+
+_ATTACHMENT_MARKER_ID_RE = re.compile(r" id=(\d+) path=[^\]]*\]$")
+
+
+def leading_attachment_marker_ids(text: str) -> List[int]:
+    """Return attachment ids from the server-generated markers preceding a command.
+
+    Empty unless ``text`` is a marker-prefixed slash command (same rule as
+    ``strip_leading_attachment_markers``). The ids are unverified hints; callers
+    must check ownership in the database before using them.
+    """
+    if not text or strip_leading_attachment_markers(text) == text:
+        return []
+    ids: List[int] = []
+    for line in text.split("\n"):
+        line = line.strip()
+        if _ATTACHMENT_MARKER_RE.match(line):
+            m = _ATTACHMENT_MARKER_ID_RE.search(line)
+            if m:
+                ids.append(int(m.group(1)))
+        elif not line or _ATTACHMENT_HINT_RE.match(line):
+            continue
+        else:
+            break
+    return ids
+
+
 def parse_command(message: str) -> Optional[Tuple[str, str]]:
     """Parse a message and extract command + args if it starts with /.
 
+    Leading server-generated ``[Attached: ...]`` marker lines are ignored for
+    matching, so a command sent together with an attachment is still detected;
+    the returned args never contain marker text.
+
     Returns (command_name, args_string) or None if not a command.
     """
+    message = strip_leading_attachment_markers(message)
     if not message or not message.startswith("/"):
         return None
 
@@ -273,8 +397,16 @@ def execute_command(
     agent_id: str,
     external_user_id: str,
     channel_id: Optional[str] = None,
+    attachments: Optional[List[Dict[str, Any]]] = None,
+    image_url: Optional[str] = None,
+    raw_message: Optional[str] = None,
 ) -> Optional[str]:
     """Execute a slash command and return the response text.
+
+    ``attachments`` / ``image_url`` describe files sent together with the
+    command. They reach only handlers that declare a ``ctx`` parameter (as a
+    ``CommandContext`` keyword); all other handlers are called exactly as
+    before with the five positional arguments.
 
     Returns the command response string, or None if the command is not found
     (caller should then treat the message as normal chat). Returns
@@ -294,7 +426,149 @@ def execute_command(
     if cmd_name == 'help' and not _help_command_enabled(agent_id):
         return COMMAND_SUPPRESSED
 
-    return cmd.handler(session_id, agent_id, external_user_id, channel_id, args)
+    ctx = CommandContext(
+        session_id=session_id, agent_id=agent_id,
+        external_user_id=external_user_id, channel_id=channel_id,
+        attachments=[a for a in (attachments or []) if isinstance(a, dict)],
+        image_url=image_url,
+        raw_message=raw_message or "",
+    )
+    ctx_reset = _current_command_context.set(ctx)
+    try:
+        if cmd.accepts_context:
+            return cmd.handler(session_id, agent_id, external_user_id, channel_id, args, ctx=ctx)
+        return cmd.handler(session_id, agent_id, external_user_id, channel_id, args)
+    finally:
+        _current_command_context.reset(ctx_reset)
+
+
+# ==================== /sub attachment forwarding helpers ====================
+
+def _format_size(size_bytes: Optional[int]) -> str:
+    n = float(size_bytes or 0)
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if n < 1024 or unit == 'GB':
+            return f"{int(n)} {unit}" if unit == 'B' else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{size_bytes} B"
+
+
+def _is_image_attachment(row: Dict[str, Any]) -> bool:
+    return str(row.get('mime_type') or '').startswith('image/') or row.get('file_type') == 'photo'
+
+
+def _collect_command_attachments(ctx: CommandContext, agent_id: str,
+                                 session_id: str) -> Tuple[List[Dict[str, Any]], int]:
+    """Resolve the attachments sent with a command to verified DB rows.
+
+    Ids come from the message metadata and from leading ``[Attached: ...]``
+    markers (Telegram/Discord carry ids only there). A row is accepted only
+    when it belongs to this agent and this session, so a hand-typed marker can
+    never pull in another agent's or another session's file.
+    Returns ``(rows, rejected_count)`` in message order.
+    """
+    from models.db import db
+    ids: List[int] = []
+    for info in ctx.attachments:
+        try:
+            ids.append(int(info.get('attachment_id')))
+        except (TypeError, ValueError):
+            continue
+    ids.extend(leading_attachment_marker_ids(ctx.raw_message))
+    rows: List[Dict[str, Any]] = []
+    rejected = 0
+    seen = set()
+    for aid in ids:
+        if aid in seen:
+            continue
+        seen.add(aid)
+        try:
+            row = db.get_attachment(aid)
+        except Exception:
+            row = None
+        if not row or row.get('agent_id') != agent_id or row.get('session_id') != session_id:
+            rejected += 1
+            continue
+        rows.append(row)
+    return rows, rejected
+
+
+def _clone_attachment_for_subagent(row: Dict[str, Any], sub_id: str,
+                                   sub_session: str) -> Dict[str, Any]:
+    """Copy a parent attachment into a new row/file owned by the sub-agent.
+
+    The parent's row and file are never modified or shared: the clone gets its
+    own file under ``data/attachments/<sub_id>/<sub_session>/`` so deleting
+    either record never removes the other's file. Returns an attachment info
+    dict (same shape as the upload route's ``attachment_info``).
+    """
+    import shutil
+    import time
+    from models.db import db
+
+    src = row.get('file_path') or ''
+    if src and not os.path.isabs(src) and not os.path.isfile(src):
+        from backend.agent_runtime.context import _BASE_DIR
+        src = os.path.join(_BASE_DIR, src)
+    if not src or not os.path.isfile(src):
+        raise FileNotFoundError(f"attachment {row.get('id')} file is missing on disk")
+
+    original = row.get('original_filename') or row.get('filename') or 'attachment'
+    safe_name = re.sub(r'[^\w.\-]+', '_', os.path.basename(original)).strip('._') or 'attachment'
+    target_dir = os.path.join('data', 'attachments', sub_id, sub_session)
+    os.makedirs(target_dir, exist_ok=True)
+    target = os.path.join(target_dir, f"{time.time_ns()}_{safe_name}")
+    shutil.copy2(src, target)
+    size = os.path.getsize(target)
+    mime = row.get('mime_type') or 'application/octet-stream'
+    try:
+        new_id = db.save_attachment(
+            agent_id=sub_id,
+            session_id=sub_session,
+            filename=os.path.basename(target),
+            file_path=target,
+            external_user_id=row.get('external_user_id'),
+            channel_id=row.get('channel_id'),
+            channel_type=row.get('channel_type'),
+            original_filename=original,
+            mime_type=mime,
+            file_type=row.get('file_type'),
+            size_bytes=size,
+        )
+    except Exception:
+        try:
+            os.remove(target)
+        except OSError:
+            pass
+        raise
+
+    info: Dict[str, Any] = {
+        'filename': original,
+        'mime_type': mime,
+        'is_image': _is_image_attachment(row),
+        'attachment_id': new_id,
+        'size_bytes': size,
+        'file_path': target,
+    }
+    # Mirror the upload route: make the copy visible inside a sandbox/workplace.
+    try:
+        from backend.subagent_manager import subagent_manager
+        cfg = subagent_manager.get(sub_id) or {}
+        if cfg.get('workplace_id') or cfg.get('sandbox_enabled'):
+            from backend.tools._ensure_workplace_file import ensure_workplace_file
+            info['workplace_path'] = ensure_workplace_file(
+                target, {**cfg, 'session_id': sub_session})
+    except Exception as e:
+        _logger.warning("Failed to sync cloned attachment %s to workplace for %s: %s",
+                        new_id, sub_id, e)
+    return info
+
+
+def _attachment_marker(info: Dict[str, Any]) -> str:
+    path = info.get('workplace_path') or info['file_path']
+    return (f"[Attached: {info['filename']} ({info['mime_type']}, "
+            f"{_format_size(info.get('size_bytes'))}) "
+            f"id={info['attachment_id']} path={path}]")
 
 
 # ==================== Built-in Command Handlers ====================
@@ -1397,8 +1671,19 @@ def _register_builtins():
         external_user_id: str,
         channel_id: Optional[str],
         args: str,
+        ctx: Optional[CommandContext] = None,
     ) -> str:
+        # Plugin wrappers may drop the ctx kwarg; fall back to the contextvar.
+        ctx = ctx or current_command_context()
         if not args or not args.strip():
+            if ctx and (ctx.attachments or ctx.image_url
+                        or leading_attachment_marker_ids(ctx.raw_message)):
+                return (
+                    "Usage: /sub <task description>\n"
+                    "Your attachment was received, but a task description is "
+                    "required — no sub-agent was spawned. Send the file again "
+                    "with `/sub <what the sub-agent should do>`."
+                )
             return "Usage: /sub <task description>"
 
         from models.db import db
@@ -1429,11 +1714,59 @@ def _register_builtins():
             agent_id, external_user_id, channel_id
         )
 
+        # Forward attachments sent with the command: clone each verified parent
+        # row into a row/file owned by the sub-agent's own session, so native
+        # vision and read_attachment work without relaxing access control.
+        rows: List[Dict[str, Any]] = []
+        rejected = 0
+        if ctx:
+            rows, rejected = _collect_command_attachments(ctx, agent_id, session_id)
+        from backend.agent_runtime.native_images import MAX_IMAGES
+        image_rows = [r for r in rows if _is_image_attachment(r)]
+        over_limit = image_rows[MAX_IMAGES:]
+        over_ids = {r['id'] for r in over_limit}
+        rows = [r for r in rows if r['id'] not in over_ids]
+
+        sub_session = None
+        infos: List[Dict[str, Any]] = []
+        failed = 0
+        if rows:
+            try:
+                sub_session = db.get_or_create_session(
+                    sub_id, f"__agent__{agent_id}", channel_id, db_agent_id=agent_id)
+            except Exception as e:
+                _logger.warning("/sub: could not resolve session for %s: %s", sub_id, e)
+            for row in rows:
+                if not sub_session:
+                    failed += 1
+                    continue
+                try:
+                    infos.append(_clone_attachment_for_subagent(row, sub_id, sub_session))
+                except Exception as e:
+                    failed += 1
+                    _logger.warning("/sub: failed to forward attachment %s to %s: %s",
+                                    row.get('id'), sub_id, e, exc_info=True)
+
         # Build task message with direct-spawn prefix
         task_text = args.strip()
-        message = SUBAGENT_USER_DIRECT_PREFIX + task_text
+        if infos:
+            markers = "\n".join(_attachment_marker(i) for i in infos)
+            message = SUBAGENT_USER_DIRECT_PREFIX + markers + "\n\n" + task_text
+        else:
+            message = SUBAGENT_USER_DIRECT_PREFIX + task_text
 
-        # Send task message to the sub-agent
+        metadata = {
+            "agent_message": True,
+            "from_agent_id": agent_id,
+            "subagent_user_direct": True,
+            "report_to_id": report_to_id,
+            "report_to_channel_id": report_to_channel_id,
+        }
+        if infos:
+            metadata["attachment_infos"] = infos
+
+        # Send task message to the sub-agent. With attachments, target the exact
+        # session the clones belong to (no fallback rerouting).
         from backend.agent_runtime.notifier import notify_agent
         result = notify_agent(
             agent_id=sub_id,
@@ -1441,22 +1774,31 @@ def _register_builtins():
             message=message,
             external_user_id=f"__agent__{agent_id}",
             channel_id=channel_id,
+            session_id=sub_session if infos else None,
             dedup=False,
             trigger_llm=True,
-            metadata={
-                "agent_message": True,
-                "from_agent_id": agent_id,
-                "subagent_user_direct": True,
-                "report_to_id": report_to_id,
-                "report_to_channel_id": report_to_channel_id,
-            },
+            metadata=metadata,
         )
 
         if not result.get("success"):
             reason = result.get("reason", "unknown")
             return f"Sub-agent spawned ({sub_id}) but failed to deliver task: {reason}."
 
-        return f"Sub-agent spawned: **{sub_id}** — task sent."
+        notes = []
+        if infos:
+            notes.append(f"{len(infos)} attachment{'s' if len(infos) != 1 else ''} forwarded")
+        if over_limit:
+            notes.append(f"{len(over_limit)} image(s) not forwarded — limit is {MAX_IMAGES} per task")
+        if failed:
+            notes.append(f"{failed} attachment(s) could not be forwarded")
+        if rejected:
+            notes.append(f"{rejected} attachment(s) not found in this session")
+        if ctx and ctx.image_url and not image_rows:
+            notes.append("the image was not stored as an attachment, so it was not forwarded")
+        reply = f"Sub-agent spawned: **{sub_id}** — task sent."
+        if notes:
+            reply += " (" + "; ".join(notes) + ")"
+        return reply
 
     command_registry.register(
         "sub",
