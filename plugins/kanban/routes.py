@@ -550,6 +550,12 @@ def create_blueprint():
 
         agent_id = _get_request_agent_id()
         author = agent_id or _get_owner_name()
+        # A human posting from the board UI is exempt from the sliding window,
+        # but every author still shares the per-task hard cap. A direct API
+        # call carrying an agent id gets the full throttle.
+        limited = kanban_db.check_comment_limits(task_id, enforce_window=bool(agent_id))
+        if limited:
+            return jsonify(limited), 429
         comment = kanban_db.add_comment(task_id, content, author)
         if validated:
             task_dir = os.path.join(ATTACHMENTS_DIR, f'task_{task_id}')

@@ -28,6 +28,27 @@
       "type": "boolean",
       "default": true,
       "description": "When enabled, only super agents can delete tasks. Regular agents will be denied even before the human-approval prompt."
+    },
+    {
+      "name": "comment_rate_limit",
+      "label": "Comment Rate Limit (per task)",
+      "type": "number",
+      "default": 100,
+      "description": "Maximum comments written to one task within the rate window, shared by every author. Default: 100."
+    },
+    {
+      "name": "comment_rate_window_seconds",
+      "label": "Comment Rate Window (seconds)",
+      "type": "number",
+      "default": 600,
+      "description": "Sliding window for the comment rate limit. Default: 600 (10 minutes)."
+    },
+    {
+      "name": "comment_task_cap",
+      "label": "Comment Cap per Task (total)",
+      "type": "number",
+      "default": 300,
+      "description": "Maximum comments a task may ever hold, across all authors. Default: 300."
     }
   ]
 }

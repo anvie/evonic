@@ -9,9 +9,10 @@ On first run, existing tasks.json is imported and renamed to tasks.json.migrated
 import sqlite3
 import os
 import json
+import math
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Generator, Optional
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -25,9 +26,48 @@ DB_PATH = os.path.join(PLUGIN_DB_DIR, 'kanban.db')
 ATTACHMENTS_DIR = os.path.join(_data_root, 'uploads', 'kanban')
 TASKS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tasks.json')
 
+# ─── Comment throttling ───────────────────────────────────────────────────────
+# Fallbacks used when the kanban skill config is missing or invalid.  Operators
+# override them through the kanban skill's variables (skill.json) without
+# touching code; these values are the single source of truth for the defaults.
+DEFAULT_COMMENT_RATE_LIMIT = 100          # comments per task per window
+DEFAULT_COMMENT_RATE_WINDOW_SECONDS = 600  # 10 minutes
+DEFAULT_COMMENT_TASK_CAP = 300             # comments per task, all time
+
 
 def _now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def _positive_int(value, default: int) -> int:
+    """Coerce ``value`` to a positive int, else return ``default``."""
+    try:
+        if isinstance(value, bool):
+            raise TypeError
+        result = int(value)
+    except (TypeError, ValueError):
+        return default
+    return result if result > 0 else default
+
+
+def comment_limit_settings() -> dict:
+    """Return the effective comment limits (skill config with safe defaults)."""
+    settings = {
+        'limit': DEFAULT_COMMENT_RATE_LIMIT,
+        'window_seconds': DEFAULT_COMMENT_RATE_WINDOW_SECONDS,
+        'cap': DEFAULT_COMMENT_TASK_CAP,
+    }
+    try:
+        from backend.skills_manager import skills_manager
+        cfg = skills_manager.get_skill_config('kanban') or {}
+    except Exception:
+        return settings
+    settings['limit'] = _positive_int(cfg.get('comment_rate_limit'), settings['limit'])
+    settings['window_seconds'] = _positive_int(
+        cfg.get('comment_rate_window_seconds'), settings['window_seconds']
+    )
+    settings['cap'] = _positive_int(cfg.get('comment_task_cap'), settings['cap'])
+    return settings
 
 
 class KanbanDB:
@@ -89,6 +129,12 @@ class KanbanDB:
                     FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
                 )
             """)
+            # Supports both comment listing and the throttling counts without a
+            # full scan: equality on task_id, range on created_at.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_comments_task_id_created_at "
+                "ON comments(task_id, created_at)"
+            )
             # Activity log table — tracks all task state changes
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS activity_log (
@@ -538,6 +584,96 @@ class KanbanDB:
                 (task_id,),
             ).fetchone()
         return dict(row) if row else None
+
+    def comment_limits(self, task_id: str, now: Optional[datetime] = None) -> dict:
+        """Return current comment usage for a task against the configured limits.
+
+        Both counts are single indexed queries on (task_id, created_at) and do
+        not write anything. The per-task total is counted first; the sliding
+        window covers every author, so two agents share one budget.
+        """
+        settings = comment_limit_settings()
+        now_dt = now or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        window_seconds = settings['window_seconds']
+        cutoff = (now_dt - timedelta(seconds=window_seconds)).isoformat()
+
+        with self._connect() as conn:
+            total = conn.execute(
+                "SELECT COUNT(*) FROM comments WHERE task_id = ?", (task_id,)
+            ).fetchone()[0]
+            window_row = conn.execute(
+                "SELECT COUNT(*), MIN(created_at) FROM comments "
+                "WHERE task_id = ? AND created_at > ?",
+                (task_id, cutoff),
+            ).fetchone()
+            window_count = window_row[0] if window_row else 0
+            oldest_in_window = window_row[1] if window_row else None
+
+        return {
+            'task_id': task_id,
+            'total': total,
+            'window_count': window_count,
+            'oldest_in_window_at': oldest_in_window,
+            'limit': settings['limit'],
+            'window_seconds': window_seconds,
+            'cap': settings['cap'],
+            'now': now_dt.isoformat(),
+        }
+
+    def check_comment_limits(
+        self, task_id: str, enforce_window: bool = True,
+        now: Optional[datetime] = None,
+    ) -> Optional[dict]:
+        """Return a ``rate_limited`` payload when a comment must be rejected.
+
+        Returns ``None`` when the comment may be written. ``enforce_window`` is
+        False for comments posted by a logged-in human through the board UI,
+        which are exempt from the per-10-minute window but still capped.
+        """
+        usage = self.comment_limits(task_id, now=now)
+        now_dt = datetime.fromisoformat(usage['now'])
+
+        if usage['total'] >= usage['cap']:
+            return {
+                'status': 'rate_limited',
+                'message': (
+                    f"Comment cap reached for task #{task_id}: "
+                    f"{usage['total']} of {usage['cap']} comments allowed in total. "
+                    "Do not retry — stop commenting and continue the work; put any "
+                    "remaining update in your final report instead."
+                ),
+                'retry_after_seconds': None,
+            }
+
+        if enforce_window and usage['window_count'] >= usage['limit']:
+            retry_after = usage['window_seconds']
+            oldest = usage['oldest_in_window_at']
+            if oldest:
+                try:
+                    oldest_dt = datetime.fromisoformat(oldest)
+                    if oldest_dt.tzinfo is None:
+                        oldest_dt = oldest_dt.replace(tzinfo=timezone.utc)
+                    expires_at = oldest_dt + timedelta(seconds=usage['window_seconds'])
+                    retry_after = max(
+                        1, math.ceil((expires_at - now_dt).total_seconds())
+                    )
+                except ValueError:
+                    retry_after = usage['window_seconds']
+            return {
+                'status': 'rate_limited',
+                'message': (
+                    f"Comment rate limit reached for task #{task_id}: "
+                    f"{usage['window_count']} of {usage['limit']} comments allowed "
+                    f"per {usage['window_seconds']} seconds (shared by all authors). "
+                    "Do not retry in a loop — stop commenting and continue the "
+                    "work, or fold the update into one later comment."
+                ),
+                'retry_after_seconds': retry_after,
+            }
+
+        return None
 
     def get_comments(self, task_id: str) -> list:
         """Get all comments for a task, ordered by creation time."""

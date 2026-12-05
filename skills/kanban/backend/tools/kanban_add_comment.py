@@ -35,6 +35,15 @@ def execute(agent: dict, args: dict) -> dict:
     if not is_assignee_ok and not is_picker_ok:
         return {'status': 'error', 'message': 'You are not authorized to comment on this task'}
 
+    # Throttle agent progress notes so a single loop cannot flood the board.
+    # A counting failure must not lose the comment: fail open, not closed.
+    try:
+        limited = kanban_db.check_comment_limits(task_id)
+    except Exception:
+        limited = None
+    if limited:
+        return limited
+
     comment = kanban_db.add_comment(task_id, content, author=agent_id)
     if not comment:
         return {'status': 'error', 'message': 'Failed to add comment'}
