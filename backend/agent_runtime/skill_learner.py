@@ -168,6 +168,14 @@ def _learn(agent: dict, session_id: str, external_user_id: str, user_request: st
               f"The learned-skill review did not finish: {reply.get('error')}.", stage='failed')
         return
 
+    # Expired skills are cleaned up only when a new learned skill is created
+    # (no scheduler). Every skill touched in this run is kept.
+    if any(sid not in before and sid not in broken for sid in changed):
+        try:
+            learned_skills.purge_expired(agent, keep=changed)
+        except Exception:
+            log.warning("[skill_learner] expiry purge failed for agent %s", agent_id, exc_info=True)
+
     reported = False
     for sid in changed:
         if sid in broken:

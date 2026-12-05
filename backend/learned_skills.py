@@ -17,12 +17,15 @@ executes wherever those do (sandbox, workplace) and never inside this process.
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
 import tempfile
+import threading
+import time
 import zipfile
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from backend.skills_manager import SKILLS_DIR
 from backend.tools._workspace import effective_agent_id, resolve_self_path
@@ -38,6 +41,19 @@ _ID_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,63}$')
 _FN_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,63}$')
 # Script extension -> the assigned tool that runs it.
 _RUNNERS = {'.sh': 'bash', '.py': 'runpy'}
+
+# Usage tracking. Every skill's usage_count and last_used_at live in one file at
+# the root of the agent's skills directory, never inside a skill folder: writing
+# there would change the skill's mtime (and with it the prompt cache key and the
+# learner's change detection) and would leak usage data into exported zips.
+# The leading dot keeps it clear of skill ids, which must start with [a-z0-9].
+USAGE_FILE = '.usage.json'
+# A skill unused for this long is expired. It is only deleted when a new learned
+# skill is created (see purge_expired); there is no scheduler.
+EXPIRY_SECONDS = 183 * 24 * 60 * 60   # about 6 months
+_usage_lock = threading.Lock()
+
+log = logging.getLogger(__name__)
 
 _reserved_names_cache: Optional[frozenset] = None
 
@@ -159,6 +175,7 @@ def list_skills(agent: dict, include_invalid: bool = False) -> List[Dict[str, An
     root = skills_dir(agent)
     if not root or not os.path.isdir(root):
         return []
+    usage = _read_usage(os.path.join(root, USAGE_FILE))
     skills = []
     for skill_id in sorted(os.listdir(root)):
         skill_dir = os.path.join(root, skill_id)
@@ -176,6 +193,7 @@ def list_skills(agent: dict, include_invalid: bool = False) -> List[Dict[str, An
             'tools': [td['function']['name'] for td in tool_defs],
             'enabled': manifest.get('enabled', True) is not False,
             'updated_at': _skill_mtime(skill_dir),
+            **_usage_entry(usage, skill_id),
         }
         if error:
             entry['error'] = error
@@ -227,7 +245,157 @@ def delete_skill(agent: dict, skill_id: str) -> bool:
     if not skill_dir:
         return False
     shutil.rmtree(skill_dir)
+    _forget_usage(agent, skill_id)
     return True
+
+
+# ==================== Usage tracking and expiry ====================
+
+def _usage_path(agent: dict) -> Optional[str]:
+    root = skills_dir(agent)
+    return os.path.join(root, USAGE_FILE) if root else None
+
+
+def _read_usage(path: Optional[str]) -> Dict[str, Any]:
+    """The usage file as ``{skill_id: {...}}``; empty when missing or unreadable."""
+    if not path:
+        return {}
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_usage(path: str, data: Dict[str, Any]) -> None:
+    """Replace the usage file atomically, so a reader never sees half a file."""
+    folder = os.path.dirname(path)
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=USAGE_FILE + '.', suffix='.tmp', dir=folder)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2, sort_keys=True)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _usage_entry(data: Dict[str, Any], skill_id: str) -> Dict[str, Any]:
+    """Normalised ``usage_count`` / ``last_used_at`` of one skill (0 / None when never used)."""
+    entry = data.get(skill_id)
+    entry = entry if isinstance(entry, dict) else {}
+    count = entry.get('usage_count')
+    last = entry.get('last_used_at')
+    return {
+        'usage_count': count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0,
+        'last_used_at': float(last) if isinstance(last, (int, float)) and not isinstance(last, bool) else None,
+    }
+
+
+def get_usage(agent: dict, skill_id: str) -> Dict[str, Any]:
+    """``{'usage_count': int, 'last_used_at': epoch seconds or None}`` for one skill."""
+    return _usage_entry(_read_usage(_usage_path(agent)), skill_id)
+
+
+def record_usage(agent: dict, skill_id: str, now: Optional[float] = None) -> bool:
+    """Count one use of learned skill *skill_id* and stamp the time of it.
+
+    Called when the skill is loaded with use_skill and when one of its tools
+    runs. Never raises: a failed write must not break the tool call.
+    """
+    if not _skill_dir(agent, skill_id):
+        return False
+    path = _usage_path(agent)
+    try:
+        with _usage_lock:
+            data = _read_usage(path)
+            entry = _usage_entry(data, skill_id)
+            data[skill_id] = {
+                'usage_count': entry['usage_count'] + 1,
+                'last_used_at': time.time() if now is None else float(now),
+            }
+            _write_usage(path, data)
+    except OSError:
+        log.warning("[learned_skills] could not record usage of %s", skill_id, exc_info=True)
+        return False
+    return True
+
+
+def _forget_usage(agent: dict, skill_id: str) -> None:
+    path = _usage_path(agent)
+    try:
+        with _usage_lock:
+            data = _read_usage(path)
+            if data.pop(skill_id, None) is not None:
+                _write_usage(path, data)
+    except OSError:
+        log.warning("[learned_skills] could not drop usage of %s", skill_id, exc_info=True)
+
+
+def _last_activity(skill_dir: str, entry: Dict[str, Any]) -> float:
+    """When the skill was last used or last written, whichever is later.
+
+    Falling back to the files' mtime covers skills that existed before usage
+    tracking (they have no record yet) and skills that were just written or
+    revised but not used yet: neither counts as stale.
+    """
+    return max(entry['last_used_at'] or 0.0, _skill_mtime(skill_dir))
+
+
+def is_expired(agent: dict, skill_id: str, now: Optional[float] = None) -> bool:
+    """Whether learned skill *skill_id* has gone unused for EXPIRY_SECONDS."""
+    skill_dir = _skill_dir(agent, skill_id)
+    if not skill_dir:
+        return False
+    now = time.time() if now is None else now
+    return _last_activity(skill_dir, get_usage(agent, skill_id)) < now - EXPIRY_SECONDS
+
+
+def purge_expired(agent: dict, keep: Iterable[str] = (), now: Optional[float] = None) -> List[str]:
+    """Delete the agent's expired learned skills and return their ids.
+
+    Call this only when a new learned skill is created; pass the new skill's id
+    in *keep* so it is never removed. Usage records of skill folders that no
+    longer exist are dropped at the same time.
+    """
+    root = skills_dir(agent)
+    if not root or not os.path.isdir(root):
+        return []
+    keep = set(keep or ())
+    cutoff = (time.time() if now is None else now) - EXPIRY_SECONDS
+    path = os.path.join(root, USAGE_FILE)
+    removed = []
+    with _usage_lock:
+        data = _read_usage(path)
+        for skill_id in sorted(os.listdir(root)):
+            skill_dir = os.path.join(root, skill_id)
+            if skill_id in keep or not _ID_RE.match(skill_id) or not os.path.isdir(skill_dir):
+                continue
+            if _last_activity(skill_dir, _usage_entry(data, skill_id)) >= cutoff:
+                continue
+            try:
+                shutil.rmtree(skill_dir)
+            except OSError:
+                log.warning("[learned_skills] could not delete expired skill %s", skill_id, exc_info=True)
+                continue
+            removed.append(skill_id)
+        stale = [sid for sid in data if not os.path.isdir(os.path.join(root, sid))]
+        if stale:
+            for sid in stale:
+                data.pop(sid, None)
+            try:
+                _write_usage(path, data)
+            except OSError:
+                log.warning("[learned_skills] could not update %s", path, exc_info=True)
+    if removed:
+        log.info("[learned_skills] removed expired learned skills of %s: %s",
+                 effective_agent_id(agent), ', '.join(removed))
+    return removed
 
 
 def export_zip(agent: dict, skill_id: str, out_path: str) -> bool:
@@ -287,6 +455,7 @@ def import_zip(agent: dict, zip_path: str, force: bool = False) -> Dict[str, Any
 
         dest = os.path.join(root, skill_id)
         backup = os.path.join(tmp_dir, '.previous')
+        is_new = not os.path.exists(dest)
         if os.path.exists(dest):
             if not force:
                 return {'error': f"This agent already has a learned skill '{skill_id}'.", 'exists': True}
@@ -299,6 +468,9 @@ def import_zip(agent: dict, zip_path: str, force: bool = False) -> Dict[str, Any
             if os.path.exists(backup):
                 shutil.move(backup, dest)
             return {'error': error}
+    if is_new:
+        # A new learned skill was created: drop the ones unused for 6 months.
+        purge_expired(agent, keep=[skill_id])
     return {'id': skill_id}
 
 
@@ -348,6 +520,8 @@ def run_tool(agent: dict, skill_id: str, fn_name: str, args: dict) -> dict:
     except OSError as e:
         return {'error': f"Cannot read script for tool '{fn_name}': {e}"}
 
+    # Running one of the skill's tools counts as using the skill.
+    record_usage(agent, skill_id)
     args = args or {}
     env = {'SKILL_ARGS': json.dumps(args)}
     for key, value in args.items():

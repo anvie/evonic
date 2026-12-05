@@ -42,6 +42,8 @@ def _load_learned(agent: dict, skill_id: str):
             "message": f"Learned skill '{skill_id}' is disabled. Ask the user to enable it in the agent's Skills tab."
         }
     skill = learned_skills.get_skill(agent, skill_id)
+    # Loading a learned skill counts as using it (feeds expiry, see purge_expired).
+    learned_skills.record_usage(agent, skill_id)
     result = {
         "status": "success",
         "id": skill_id,

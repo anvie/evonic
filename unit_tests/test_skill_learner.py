@@ -83,8 +83,12 @@ def test_inline_edit_of_a_learned_skill_is_reported(learner):
     assert learner["notes"] == [{"stage": "saved", "id": "make-pdf"}]
 
 
-def _run_learn(monkeypatch, *, decision, write=None, reply=None):
-    """Run _learn with a fake one-shot; `write` mutates the fake skill listing."""
+def _run_learn(monkeypatch, *, decision, write=None, reply=None, purge=None):
+    """Run _learn with a fake one-shot; `write` mutates the fake skill listing.
+
+    `purge` replaces learned_skills.purge_expired (a no-op by default), so the
+    learner never touches a real agent's skills directory.
+    """
     skills = {"old": 1.0}
     notes, asked = [], []
 
@@ -101,6 +105,8 @@ def _run_learn(monkeypatch, *, decision, write=None, reply=None):
                             {"id": sid, "updated_at": mtime, "brief": "", "description": ""}
                             for sid, mtime in skills.items()])
     monkeypatch.setattr(skill_learner.learned_skills, "validate", lambda agent, sid: None)
+    monkeypatch.setattr(skill_learner.learned_skills, "purge_expired",
+                        purge or (lambda agent, keep=(), now=None: []))
     monkeypatch.setattr(skill_learner, "_note",
                         lambda agent_id, session_id, user, text, **meta: notes.append(meta))
     skill_learner._learn({"id": "agent-a"}, "s1", "web", "make a pdf", LONG_TRACE, "done")
@@ -130,3 +136,35 @@ def test_no_change_and_failure_are_reported(monkeypatch):
     notes, _ = _run_learn(monkeypatch, decision="create",
                           reply={"success": False, "error": "timed out"})
     assert notes[-1] == {"stage": "failed"}
+
+
+def test_new_skill_triggers_expiry_purge_keeping_touched_skills(monkeypatch):
+    purges = []
+
+    def write(skills):
+        skills["old"] = 2.0
+        skills["make-pdf"] = 2.0
+
+    _run_learn(monkeypatch, decision=None, write=write,
+               purge=lambda agent, keep=(), now=None: purges.append(sorted(keep)) or [])
+    assert purges == [["make-pdf", "old"]]
+
+
+def test_updating_a_skill_does_not_purge(monkeypatch):
+    def write(skills):
+        skills["old"] = 2.0
+
+    notes, _ = _run_learn(monkeypatch, decision=None, write=write,
+                          purge=lambda *a, **k: pytest.fail("must not purge on update"))
+    assert notes[-1] == {"stage": "updated", "id": "old"}
+
+
+def test_purge_failure_does_not_break_the_review(monkeypatch):
+    def write(skills):
+        skills["make-pdf"] = 2.0
+
+    def boom(agent, keep=(), now=None):
+        raise RuntimeError("disk gone")
+
+    notes, _ = _run_learn(monkeypatch, decision=None, write=write, purge=boom)
+    assert notes[-1] == {"stage": "created", "id": "make-pdf"}

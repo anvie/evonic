@@ -2,6 +2,7 @@
 import json
 import os
 import time
+import zipfile
 
 import pytest
 
@@ -272,3 +273,102 @@ def test_api_lists_exports_imports_and_deletes(skills_root, monkeypatch):
     assert client.delete("/api/agents/agent-b/learned-skills/make-pdf").get_json() == {"success": True}
     assert client.get("/api/agents/agent-b/learned-skills").get_json()["skills"] == []
     assert client.delete("/api/agents/agent-b/learned-skills/make-pdf").status_code == 404
+
+
+# ==================== Usage tracking and expiry ====================
+
+OLD = learned_skills.EXPIRY_SECONDS + 24 * 60 * 60   # a day past the expiry window
+
+
+def _age(skill_dir, seconds):
+    """Backdate a skill's files and folder by *seconds*."""
+    stamp = time.time() - seconds
+    for path in [*skill_dir.iterdir(), skill_dir]:
+        os.utime(path, (stamp, stamp))
+    return skill_dir
+
+
+def test_use_skill_and_run_tool_record_usage(skills_root, monkeypatch):
+    skill_dir = _write_skill(skills_root, "agent-a", "make-pdf", tools=["create_pdf"],
+                             scripts={"create_pdf.sh": "echo hi"})
+    monkeypatch.setattr(use_skill.skills_manager, "get_skill", lambda skill_id: None)
+    monkeypatch.setattr(use_skill.skills_manager, "list_skills", lambda: [])
+    monkeypatch.setattr(bash, "execute", lambda agent, args: {"exit_code": 0})
+    assert learned_skills.get_usage(AGENT, "make-pdf") == {"usage_count": 0, "last_used_at": None}
+    mtime_before = learned_skills._skill_mtime(str(skill_dir))
+    cache_key = learned_skills.mtime_hash(AGENT)
+
+    before = time.time()
+    assert use_skill.execute(dict(AGENT), {"id": "make-pdf"})["status"] == "success"
+    learned_skills.run_tool({**AGENT, "assigned_tool_ids": ["bash"]}, "make-pdf", "create_pdf", {})
+    # A refused call is not a use.
+    learned_skills.run_tool({**AGENT, "assigned_tool_ids": []}, "make-pdf", "create_pdf", {})
+
+    usage = learned_skills.get_usage(AGENT, "make-pdf")
+    assert usage["usage_count"] == 2 and usage["last_used_at"] >= before
+    listed = learned_skills.list_skills(AGENT)[0]
+    assert (listed["usage_count"], listed["last_used_at"]) == (2, usage["last_used_at"])
+    # Persisted next to the skills, not inside one: the skill itself is unchanged.
+    stored = json.loads((skills_root / "agent-a" / learned_skills.USAGE_FILE).read_text())
+    assert stored["make-pdf"]["usage_count"] == 2
+    assert learned_skills._skill_mtime(str(skill_dir)) == mtime_before
+    assert learned_skills.mtime_hash(AGENT) == cache_key
+    assert not learned_skills.record_usage(AGENT, "missing")
+
+
+def test_usage_file_is_neither_a_skill_nor_exported(skills_root, tmp_path):
+    _write_skill(skills_root, "agent-a", "make-pdf")
+    learned_skills.record_usage(AGENT, "make-pdf")
+    assert [s["id"] for s in learned_skills.list_skills(AGENT, include_invalid=True)] == ["make-pdf"]
+
+    zip_path = str(tmp_path / "out.zip")
+    assert learned_skills.export_zip(AGENT, "make-pdf", zip_path)
+    with zipfile.ZipFile(zip_path) as zf:
+        assert not any("usage" in name for name in zf.namelist())
+
+    assert learned_skills.delete_skill(AGENT, "make-pdf")
+    assert learned_skills.get_usage(AGENT, "make-pdf")["usage_count"] == 0
+
+
+def test_purge_expired_removes_only_skills_unused_for_six_months(skills_root):
+    now = time.time()
+    for sid in ("stale", "used-lately", "legacy-new", "legacy-old", "brand-new"):
+        _write_skill(skills_root, "agent-a", sid)
+    for sid in ("stale", "used-lately", "legacy-old", "brand-new"):
+        _age(skills_root / "agent-a" / sid, OLD)
+    learned_skills.record_usage(AGENT, "stale", now=now - OLD)
+    learned_skills.record_usage(AGENT, "used-lately", now=now - 24 * 60 * 60)
+
+    assert learned_skills.is_expired(AGENT, "stale", now=now)
+    assert learned_skills.is_expired(AGENT, "legacy-old", now=now)       # no record, old files
+    assert not learned_skills.is_expired(AGENT, "used-lately", now=now)
+    assert not learned_skills.is_expired(AGENT, "legacy-new", now=now)   # no record, recent files
+
+    removed = learned_skills.purge_expired(AGENT, keep=["brand-new"], now=now)
+
+    assert removed == ["legacy-old", "stale"]
+    assert sorted(os.listdir(skills_root / "agent-a")) == [
+        learned_skills.USAGE_FILE, "brand-new", "legacy-new", "used-lately"]
+    assert learned_skills.get_usage(AGENT, "stale")["usage_count"] == 0
+    assert learned_skills.get_usage(AGENT, "used-lately")["usage_count"] == 1
+
+
+def test_importing_a_new_skill_purges_expired_ones(skills_root, tmp_path):
+    _write_skill(skills_root, "agent-a", "make-pdf", tools=["create_pdf"],
+                 scripts={"create_pdf.sh": "echo hi"})
+    zip_path = str(tmp_path / "make-pdf.zip")
+    learned_skills.export_zip(AGENT, "make-pdf", zip_path)
+    other = {"id": "agent-b"}
+    _write_skill(skills_root, "agent-b", "make-pdf", tools=["create_pdf"],
+                 scripts={"create_pdf.sh": "echo old"})
+    stale = _age(_write_skill(skills_root, "agent-b", "stale"), OLD)
+
+    # Overwriting an existing skill does not create one: nothing is purged.
+    assert learned_skills.import_zip(other, zip_path, force=True) == {"id": "make-pdf"}
+    assert os.path.isdir(stale)
+
+    # A new skill id is a creation: the stale skill goes, the new one stays.
+    assert learned_skills.delete_skill(other, "make-pdf")
+    assert learned_skills.import_zip(other, zip_path) == {"id": "make-pdf"}
+    assert not os.path.isdir(stale)
+    assert learned_skills.validate(other, "make-pdf") is None
