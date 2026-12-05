@@ -6,6 +6,8 @@ fields), and any failure must fail open so a transient evaluator outage can
 never trap the agent in a continuation loop.
 """
 
+import pytest
+
 from backend.active_goal import create_active_goal
 from backend.goal_evaluator import (
     DECISION_BLOCKED,
@@ -16,6 +18,7 @@ from backend.goal_evaluator import (
     _build_user_prompt,
     evaluate_goal,
     parse_goal_decision,
+    verify_goal_abandonment,
 )
 
 RAW = "Add request validation to the upload endpoint and cover it with tests"
@@ -137,3 +140,56 @@ def test_build_user_prompt_includes_goal_candidate_tasks_and_budget():
     assert "candidate answer" in prompt
     assert "- [done] step one" in prompt
     assert "NUDGES USED: 2 of 5" in prompt
+
+
+class _Runner:
+    def __init__(self, result):
+        self.result = result
+        self.calls = []
+
+    def decide(self, key, context):
+        self.calls.append(key)
+        return self.result
+
+
+def _verify(client, runner_result=None, monkeypatch=None):
+    import backend.agent_decisions as decisions
+    runner = _Runner(runner_result)
+    monkeypatch.setattr(decisions, "get_builtin_decision_runner", lambda: runner)
+    return verify_goal_abandonment(
+        _goal(), "file does not exist", "read_file failed twice", client=client), runner
+
+
+def test_abandonment_uses_decision_profile_before_the_llm(monkeypatch):
+    client = _FakeClient(boom=True)
+
+    result, runner = _verify(client, {"verdict": "reject"}, monkeypatch)
+
+    assert runner.calls == ["agent.goal_abandonment"]
+    assert result["accepted"] is False and result["failed"] is False
+
+
+def test_abandonment_falls_back_to_the_llm_without_a_profile_result(monkeypatch):
+    client = _FakeClient('{"verdict": "reject", "reason": "untried", "next_action": "search the repo"}')
+
+    result, _ = _verify(client, None, monkeypatch)
+
+    assert result == {"accepted": False, "reason": "untried",
+                      "next_action": "search the repo", "failed": False}
+
+
+def test_abandonment_llm_accepts_and_drops_next_action(monkeypatch):
+    client = _FakeClient('{"verdict": "accept", "reason": "missing resource", "next_action": "x"}')
+
+    result, _ = _verify(client, None, monkeypatch)
+
+    assert result["accepted"] is True and result["next_action"] == ""
+
+
+@pytest.mark.parametrize("client", [
+    _FakeClient(success=False), _FakeClient(boom=True), _FakeClient("not json at all"),
+])
+def test_abandonment_fails_open_when_the_verifier_is_unusable(client, monkeypatch):
+    result, _ = _verify(client, None, monkeypatch)
+
+    assert result["accepted"] is True and result["failed"] is True

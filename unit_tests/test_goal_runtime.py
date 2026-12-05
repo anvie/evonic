@@ -284,3 +284,57 @@ def test_record_goal_nudge_event_is_not_attached_to_the_live_turn(wired, monkeyp
     # An explicit ``None`` stops realtime_store from stamping the running turn
     # id, which the chat UI would render as a "Queued" user message.
     assert payload["turn_id"] is None
+
+def _abandonment(accepted, reason="", next_action=""):
+    def _verifier(**_kwargs):
+        return {"accepted": accepted, "reason": reason,
+                "next_action": next_action, "failed": False}
+    return _verifier
+
+
+def test_accepted_abandonment_clears_the_goal(wired):
+    fake_db, _chatlog, _events = wired
+    goal = create_active_goal(RAW)
+    fake_db.session_state["s1"] = json.dumps({"active_goal": goal})
+    ms = _FakeAgentState(goal=goal)
+
+    result = goal_runtime.request_goal_abandonment(
+        ms=ms, reason="impossible", attempts="tried", session_id="s1",
+        agent_id="a1", verifier=_abandonment(True))
+
+    assert result["status"] == "abandoned"
+    assert ms.active_goal is None
+    assert json.loads(fake_db.session_state["s1"])["active_goal"] is None
+
+
+def test_rejected_abandonment_keeps_the_goal_and_returns_next_action(wired):
+    fake_db, _chatlog, _events = wired
+    goal = create_active_goal(RAW)
+    fake_db.session_state["s1"] = json.dumps({"active_goal": goal})
+    ms = _FakeAgentState(goal=goal)
+
+    result = goal_runtime.request_goal_abandonment(
+        ms=ms, reason="hard", attempts="once", session_id="s1", agent_id="a1",
+        verifier=_abandonment(False, "untried", "search the repo"))
+
+    assert result == {"status": "rejected", "reason": "untried",
+                      "next_action": "search the repo"}
+    assert ms.active_goal == goal
+
+
+def test_abandonment_without_a_goal_is_an_error(wired):
+    result = goal_runtime.request_goal_abandonment(
+        ms=_FakeAgentState(), reason="x", attempts="y", session_id="s1",
+        agent_id="a1", verifier=_abandonment(True))
+
+    assert "error" in result
+
+
+def test_abandon_goal_tool_is_exposed_only_while_a_goal_is_active():
+    from backend.tools.registry import ToolRegistry
+
+    registry = ToolRegistry()
+    names = lambda ctx: {t["function"]["name"] for t in registry.get_builtin_tools(ctx)}
+
+    assert "abandon_goal" not in names({"agent_state": _FakeAgentState()})
+    assert "abandon_goal" in names({"agent_state": _FakeAgentState(goal=create_active_goal(RAW))})

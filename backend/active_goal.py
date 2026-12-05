@@ -106,7 +106,9 @@ def render_active_goal_system_message(goal: Any) -> str:
         "[SYSTEM] The user has set the following active goal for this session. "
         "Treat it as durable operational context until it is replaced or cleared.\n"
         f"Title: {normalized['title']}\n"
-        f"Instructions: {normalized['summary']}"
+        f"Instructions: {normalized['summary']}\n"
+        "If the goal is genuinely impossible, call abandon_goal with your evidence "
+        "instead of restating that it cannot be done."
     )
 
 
@@ -203,6 +205,8 @@ def render_goal_nudge(goal: Any, judgement: str, next_action: str) -> str:
         lines.append(f"Next action: {action}")
     lines.append(
         "Continue working on the goal. Do not repeat work that is already "
-        "done, and call the goal complete only when the objective is achieved."
+        "done, and stop only when the objective is achieved. If it is genuinely "
+        "impossible, call abandon_goal with your evidence instead of restating "
+        "that it cannot be done."
     )
     return "\n".join(lines)

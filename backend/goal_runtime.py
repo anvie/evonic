@@ -37,6 +37,7 @@ from backend.goal_evaluator import (
     DECISION_COMPLETE,
     DECISION_CONTINUE,
     evaluate_goal,
+    verify_goal_abandonment,
 )
 
 _logger = logging.getLogger(__name__)
@@ -120,6 +121,41 @@ def clear_active_goal(*, ms: Any, session_id: str, agent_id: str,
 
     _emit_goal_state_changed(agent_id, session_id, None)
     return had_goal
+
+
+def request_goal_abandonment(*, ms: Any, reason: str, attempts: str, session_id: str,
+                             agent_id: str, db_agent_id: Optional[str] = None,
+                             verifier: Callable[..., Dict[str, Any]] = verify_goal_abandonment
+                             ) -> Dict[str, Any]:
+    """Verify the agent's claim that its goal is unachievable and act on it.
+
+    An accepted claim clears the goal, so the completion gate stops nudging. A
+    rejected claim keeps the goal and tells the agent what to do next; the nudge
+    budget still bounds repeated false claims.
+    """
+    goal = normalize_active_goal(getattr(ms, "active_goal", None))
+    if not goal:
+        return {"error": "There is no active goal to abandon."}
+
+    verdict = verifier(
+        goal=goal, reason=reason, attempts=attempts,
+        tasks=list(getattr(ms, "tasks", []) or []),
+        nudges_used=goal["nudges_used"], max_nudges=load_max_goal_nudges(),
+    )
+    if not verdict.get("accepted"):
+        return {
+            "status": "rejected",
+            "reason": verdict.get("reason") or "The claim was not backed by enough evidence.",
+            "next_action": verdict.get("next_action") or "Keep working on the goal.",
+        }
+
+    clear_active_goal(ms=ms, session_id=session_id, agent_id=agent_id,
+                      db_agent_id=db_agent_id)
+    return {
+        "status": "abandoned",
+        "message": ("Goal stopped as unachievable. Tell the user why, what was tried, "
+                    "and what would make it possible."),
+    }
 
 
 def evaluate_active_goal(*, ms: Any, candidate: str,

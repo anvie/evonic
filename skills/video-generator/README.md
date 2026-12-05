@@ -98,11 +98,18 @@ Global settings that affect all providers:
 | Field | Description |
 | --- | --- |
 | **Default Provider** | Provider used by `generate_video` when the call omits `provider`. Set it to `comfyui` to make ComfyUI the default. |
-| **Maximum Videos Per Request** | Per-call cap, `1`–`4`. Default `1`. |
-| **Requests Per Minute Per Agent** | Rolling per-agent request cap. Default `4`. |
-| **Maximum Concurrent Requests Per Agent** | In-flight cap, `1`–`4`. Default `1`. |
-| **Videos Per Day Per Agent** | Rolling daily quota. Default `10`. |
+| **Maximum Videos Per Request** | Videos made in one provider request, `1`–`4`. Default `1`. A call may ask for up to `8`: the ones over this limit are **queued** and made in batches of this size, one after another (never refused). |
+| **Requests Per Minute Per Agent** | Rolling per-agent request cap. Default `4`. A request over the cap waits in the queue until the window frees up. |
+| **Maximum Concurrent Requests Per Agent** | In-flight cap, `1`–`4`. Default `1`. Other requests of the agent (for example several `generate_video` calls started in parallel) wait first come first served until a running one finishes. |
+| **Videos Per Day Per Agent** | Rolling quota. Default `10`. A request that would pass it waits until enough videos leave the window. |
+| **Queue Wait (seconds)** | How long a request may wait in the queue before it is refused as rate limited, `1`–`86400`. Default `3600`. |
 | **Maximum Output Size (MB)** | Accepted artifact size, `1`–`512`. Default `200`. |
+
+> A setting above its cap (for example Maximum Concurrent Requests above `4`) is held to the cap instead of making every
+> request fail; a value that is not a positive number is still reported, naming the setting.
+
+> A queued call blocks until its turn comes and its videos are made, so the caller should run it in the background
+> (the Videra App plugin's `start_video` does) rather than hold a chat turn open.
 
 > After changing provider **code**, restart Evonic so the provider package is
 > reloaded. Changing `skill.json` settings only needs a page refresh.

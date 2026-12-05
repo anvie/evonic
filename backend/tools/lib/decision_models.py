@@ -24,6 +24,7 @@ BUILTIN_PROFILE_KEYS = frozenset({
     "agent.task_complexity",
     "agent.path_boundary",
     "agent.goal_completion",
+    "agent.goal_abandonment",
 })
 
 __all__ = [

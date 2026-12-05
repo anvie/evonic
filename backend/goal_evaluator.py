@@ -181,6 +181,92 @@ def evaluate_goal(goal: Any, candidate_response: str, tasks: Any = None,
         return _fail_open()
 
 
+def verify_goal_abandonment(goal: Any, reason: str, attempts: str, tasks: Any = None,
+                            nudges_used: int = 0, max_nudges: int = 5,
+                            client: Any = None) -> Dict[str, Any]:
+    """Verify an agent's claim that its active goal is unachievable.
+
+    Returns ``accepted``, ``reason``, ``next_action`` and ``failed``. The
+    ``agent.goal_abandonment`` Decision Profile is tried first; the evaluator
+    LLM is used only when the profile gives no result. Never raises: any error
+    fails open (accepted) so a verifier outage cannot trap the agent.
+    """
+    try:
+        goal_map: Mapping[str, Any] = goal if isinstance(goal, Mapping) else {
+            "summary": str(goal or ""), "title": str(goal or ""),
+        }
+        objective = goal_map.get("summary") or goal_map.get("title")
+        try:
+            from backend.agent_decisions import (
+                GOAL_ABANDONMENT, get_builtin_decision_runner, goal_abandonment_input)
+            profile = get_builtin_decision_runner().decide(
+                GOAL_ABANDONMENT, goal_abandonment_input(
+                    objective, reason, attempts, tasks, nudges_used, max_nudges))
+            if profile and profile.get("verdict") in ("accept", "reject"):
+                return {"accepted": profile["verdict"] == "accept", "reason": "",
+                        "next_action": "", "failed": False}
+        except Exception:
+            _logger.debug("Decision Profile goal abandonment unavailable; using LLM verifier", exc_info=True)
+        if client is None:
+            from backend.task_classifier import _get_classifier_client
+            client = _get_classifier_client("goal_evaluator_model_id")
+        from backend.agent_runtime.llm_json import extract_first_json
+        from backend.task_classifier import classifier_chat
+
+        user_prompt = (
+            f"ACTIVE GOAL\n{_compact(objective, MAX_REASON_CHARS)}\n\n"
+            f"SESSION TASK STATUS\n{_render_tasks(tasks)}\n\n"
+            f"CONTINUATION NUDGES USED: {int(nudges_used or 0)} of {int(max_nudges or 0)}\n\n"
+            f"AGENT'S CLAIM THAT THE GOAL IS UNACHIEVABLE\n{_compact(reason, 800)}\n\n"
+            f"WHAT THE AGENT TRIED\n{_compact(attempts, 800)}\n\n"
+            f'Respond with a single JSON object: {{"verdict": "accept" | "reject", '
+            f'"reason": "short justification", "next_action": "single best next step if rejected"}}'
+        )
+        response = classifier_chat(
+            client, [{"role": "system", "content": _ABANDONMENT_SYSTEM},
+                     {"role": "user", "content": user_prompt}],
+            max_tokens=1024, log_label="goal abandonment", source="goal_evaluator",
+        )
+        if not response or not response.get("success"):
+            _logger.warning("Goal abandonment check failed: %s", (response or {}).get("error_type"))
+            return _abandonment_fail_open()
+        content = client.extract_content(response, strip_thinking=True)
+        payload = (extract_first_json(content, require_key="verdict")
+                   or extract_first_json(content))
+        raw = str((payload or {}).get("verdict") or "").strip().lower() if isinstance(payload, Mapping) else ""
+        verdict = next((v for v in ("accept", "reject") if v in raw), None)
+        if verdict is None:
+            _logger.warning("Goal abandonment check returned unparseable output: %r", content[:200])
+            return _abandonment_fail_open()
+        return {
+            "accepted": verdict == "accept",
+            "reason": _compact(payload.get("reason"), MAX_REASON_CHARS),
+            "next_action": "" if verdict == "accept"
+            else _compact(payload.get("next_action"), MAX_NEXT_ACTION_CHARS),
+            "failed": False,
+        }
+    except Exception:
+        _logger.warning("Goal abandonment check raised; accepting", exc_info=True)
+        return _abandonment_fail_open()
+
+
+def _abandonment_fail_open() -> Dict[str, Any]:
+    return {"accepted": True, "reason": "", "next_action": "", "failed": True}
+
+
+_ABANDONMENT_SYSTEM = """You verify an AI agent's claim that its active session goal is unachievable.
+
+Accept ONLY when the evidence shows a concrete, unresolvable obstacle: a required resource
+or capability that does not exist, a contradiction in the goal, a hard external refusal, or
+the same approach failing repeatedly with no viable alternative.
+Reject when the agent gave up on something merely hard, has not tried reasonable alternatives,
+or the work is simply incomplete. When rejecting, give exactly one concrete "next_action".
+
+Respond with a single JSON object and nothing else:
+{"verdict": "accept" | "reject", "reason": "...", "next_action": "..."}
+"""
+
+
 _EVALUATOR_SYSTEM = """You evaluate whether an AI agent has achieved the active session goal.
 
 You are strict about the GOAL but never invent requirements that are not implied by it.
