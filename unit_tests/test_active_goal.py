@@ -16,6 +16,7 @@ from backend.active_goal import (
     MAX_MAX_GOAL_NUDGES,
     bump_goal_nudges,
     create_active_goal,
+    goal_nudge_announced_in_turn,
     goal_nudges_exhausted,
     normalize_active_goal,
     normalize_max_goal_nudges,
@@ -179,3 +180,22 @@ def test_render_goal_nudge_is_a_visible_contextual_message():
     assert "Add the missing tests" in nudge
     # It is a normal session message, never a slash-command or prompt fragment.
     assert "/goal" not in nudge
+
+
+def test_bump_goal_nudges_records_the_announcing_turn():
+    goal = create_active_goal(RAW)
+
+    assert goal_nudge_announced_in_turn(goal, "turn-1") is False
+    goal = bump_goal_nudges(goal, "keep going", turn_id="turn-1")
+
+    assert goal["last_nudge_turn_id"] == "turn-1"
+    assert goal_nudge_announced_in_turn(goal, "turn-1") is True
+    # A new turn may announce its own nudge; an unknown turn never blocks one.
+    assert goal_nudge_announced_in_turn(goal, "turn-2") is False
+    assert goal_nudge_announced_in_turn(goal, None) is False
+
+
+def test_legacy_goal_without_turn_tracking_is_not_announced():
+    legacy = {"text": RAW}
+
+    assert goal_nudge_announced_in_turn(legacy, "turn-1") is False

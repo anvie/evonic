@@ -26,6 +26,7 @@ from models.db import db
 from backend.active_goal import (
     DEFAULT_MAX_GOAL_NUDGES,
     bump_goal_nudges,
+    goal_nudge_announced_in_turn,
     goal_nudges_exhausted,
     normalize_active_goal,
     normalize_max_goal_nudges,
@@ -188,6 +189,21 @@ def evaluate_active_goal(*, ms: Any, candidate: str,
     return result
 
 
+def _current_turn_id(session_id: str) -> Optional[str]:
+    """Return the id of the turn currently running for ``session_id``.
+
+    Best-effort: turn tracking exists for the UI/journal, so any failure just
+    disables per-turn nudge de-duplication instead of breaking continuation.
+    """
+    try:
+        from backend.realtime_store import realtime_store
+
+        return realtime_store.current_turn_id(session_id)
+    except Exception:
+        _logger.debug("goal: could not resolve current turn id", exc_info=True)
+        return None
+
+
 def record_goal_nudge(*, ms: Any, outcome: Mapping[str, Any], session_id: str,
                       agent_id: str, db_agent_id: Optional[str] = None) \
         -> Optional[Dict[str, Any]]:
@@ -196,15 +212,24 @@ def record_goal_nudge(*, ms: Any, outcome: Mapping[str, Any], session_id: str,
     Returns the ``user`` message dict to append to the LLM messages list, or
     ``None`` when there is no goal to nudge. Even if persistence fails, an
     in-memory message is returned so the loop can still continue safely.
+
+    A nudge is an *in-turn* continuation — the loop hands it to the model on its
+    very next iteration — not a queued user message. Only the first nudge of a
+    turn is therefore persisted and announced: later continuations in the same
+    turn stay in the LLM context (and still count against the nudge budget) but
+    do not stack another ``[System/Goal]`` bubble in the chat.
     """
     db_agent_id = db_agent_id or agent_id
     goal = outcome.get("goal") or normalize_active_goal(getattr(ms, "active_goal", None))
     if not goal:
         return None
 
+    turn_id = _current_turn_id(session_id)
+    already_announced = goal_nudge_announced_in_turn(goal, turn_id)
+
     nudge_text = render_goal_nudge(goal, outcome.get("reason") or "",
                                    outcome.get("next_action") or "")
-    updated = bump_goal_nudges(goal, nudge_text) or goal
+    updated = bump_goal_nudges(goal, nudge_text, turn_id=turn_id) or goal
     if ms is not None:
         try:
             ms.active_goal = updated
@@ -220,6 +245,14 @@ def record_goal_nudge(*, ms: Any, outcome: Mapping[str, Any], session_id: str,
     except Exception:
         _logger.warning("goal: failed to persist nudge counter", exc_info=True)
     _emit_goal_state_changed(agent_id, session_id, updated)
+
+    if already_announced:
+        # The queue already holds this turn's nudge; the agent is still working
+        # on it, so keep the continuation in-memory only.
+        _logger.debug(
+            "goal: suppressing duplicate nudge bubble (session=%s turn=%s nudges=%d)",
+            session_id, turn_id, updated["nudges_used"])
+        return {"role": "user", "content": nudge_text}
 
     metadata = {GOAL_NUDGE_METADATA: True, "nudges_used": updated["nudges_used"]}
     try:
@@ -244,6 +277,10 @@ def record_goal_nudge(*, ms: Any, outcome: Mapping[str, Any], session_id: str,
             "metadata": metadata,
             "message_id": message_id,
             "role": "user",
+            # A continuation is consumed by the running turn immediately, so it
+            # must not be journaled against that turn: the chat UI paints every
+            # role=user event with a turn id as "Queued" until the turn ends.
+            "turn_id": None,
         })
     except Exception:
         _logger.warning("goal: failed to persist visible nudge", exc_info=True)

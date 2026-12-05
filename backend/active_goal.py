@@ -64,6 +64,9 @@ def normalize_active_goal(goal: Any) -> Dict[str, Any] | None:
         "updated_at": str(goal.get("updated_at") or ""),
         "nudges_used": int(goal.get("nudges_used") or 0),
         "last_nudge": goal.get("last_nudge"),
+        # Turn that already announced a visible nudge, so one turn never
+        # queues more than one [System/Goal] bubble.
+        "last_nudge_turn_id": goal.get("last_nudge_turn_id"),
     }
 
 
@@ -85,6 +88,7 @@ def create_active_goal(instruction: str) -> Dict[str, Any]:
         "updated_at": now,
         "nudges_used": 0,
         "last_nudge": None,
+        "last_nudge_turn_id": None,
     }
 
 
@@ -139,17 +143,41 @@ def goal_nudges_exhausted(goal: Any, max_nudges: Any = DEFAULT_MAX_GOAL_NUDGES) 
     return normalized["nudges_used"] >= normalize_max_goal_nudges(max_nudges)
 
 
-def bump_goal_nudges(goal: Any, nudge: str = "") -> Dict[str, Any] | None:
+def goal_nudge_announced_in_turn(goal: Any, turn_id: str | None) -> bool:
+    """Return whether ``goal`` already announced a nudge during ``turn_id``.
+
+    A running turn nudges the agent at most once *visibly*: the loop keeps
+    continuing the turn (each continuation still counts against the budget),
+    but only its first nudge becomes a chat message. Without this guard every
+    premature final answer inside one turn would append another
+    ``[System/Goal]`` user bubble, and the UI shows each of those as a queued
+    message even though the agent already consumed the earlier one.
+
+    ``turn_id`` of ``None`` means turn tracking is unavailable (unit tests,
+    older callers), so the caller keeps the previous always-announce behaviour.
+    """
+    if not turn_id:
+        return False
+    normalized = normalize_active_goal(goal)
+    if not normalized:
+        return False
+    return str(normalized.get("last_nudge_turn_id") or "") == str(turn_id)
+
+
+def bump_goal_nudges(goal: Any, nudge: str = "",
+                     turn_id: str | None = None) -> Dict[str, Any] | None:
     """Return a copy of ``goal`` with the nudge counter advanced by one.
 
     Also records the (bounded) last nudge text so the runtime and UI can audit
-    why the agent was asked to continue.
+    why the agent was asked to continue, and the turn that received the nudge so
+    a single turn never announces more than one visible continuation message.
     """
     normalized = normalize_active_goal(goal)
     if not normalized:
         return None
     normalized["nudges_used"] = normalized["nudges_used"] + 1
     normalized["last_nudge"] = _bounded_sentence(nudge, MAX_GOAL_NUDGE_CHARS) or None
+    normalized["last_nudge_turn_id"] = str(turn_id) if turn_id else None
     normalized["updated_at"] = datetime.now(timezone.utc).isoformat()
     return normalized
 

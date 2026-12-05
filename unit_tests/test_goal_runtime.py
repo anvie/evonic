@@ -221,3 +221,66 @@ def test_record_goal_nudge_without_a_goal_returns_none(wired):
     assert goal_runtime.record_goal_nudge(
         ms=_FakeAgentState(), outcome={}, session_id="s1", agent_id="a1",
         db_agent_id="a1") is None
+
+
+def _nudge_messages(fake_db):
+    return [m for m in fake_db.messages
+            if (m.get("metadata") or {}).get("goal_nudge")]
+
+
+def test_record_goal_nudge_announces_once_per_turn(wired, monkeypatch):
+    fake_db, _chatlog, events = wired
+    monkeypatch.setattr(goal_runtime, "_current_turn_id", lambda _sid: "turn-1")
+    ms = _FakeAgentState(goal=create_active_goal(RAW))
+    outcome = {
+        "goal": ms.active_goal, "reason": "validation missing",
+        "next_action": "add schema validation",
+    }
+
+    first = goal_runtime.record_goal_nudge(
+        ms=ms, outcome=outcome, session_id="s1", agent_id="a1", db_agent_id="a1")
+    # The loop evaluates again inside the same turn and still keeps working.
+    second = goal_runtime.record_goal_nudge(
+        ms=ms, outcome={**outcome, "goal": dict(ms.active_goal)},
+        session_id="s1", agent_id="a1", db_agent_id="a1")
+
+    # The agent receives every continuation …
+    assert "[System/Goal]" in first["content"]
+    assert "[System/Goal]" in second["content"]
+    assert ms.active_goal["nudges_used"] == 2
+    # … but the chat only ever queues the first one for this turn.
+    assert len(_nudge_messages(fake_db)) == 1
+    assert len([p for n, p in events if n == "message_received"]) == 1
+
+
+def test_record_goal_nudge_announces_again_in_a_new_turn(wired, monkeypatch):
+    fake_db, _chatlog, _events = wired
+    turn = {"id": "turn-1"}
+    monkeypatch.setattr(goal_runtime, "_current_turn_id", lambda _sid: turn["id"])
+    ms = _FakeAgentState(goal=create_active_goal(RAW))
+    outcome = {"goal": ms.active_goal, "reason": "still missing", "next_action": "finish"}
+
+    goal_runtime.record_goal_nudge(
+        ms=ms, outcome=outcome, session_id="s1", agent_id="a1", db_agent_id="a1")
+    turn["id"] = "turn-2"
+    goal_runtime.record_goal_nudge(
+        ms=ms, outcome={**outcome, "goal": dict(ms.active_goal)},
+        session_id="s1", agent_id="a1", db_agent_id="a1")
+
+    assert len(_nudge_messages(fake_db)) == 2
+    assert ms.active_goal["nudges_used"] == 2
+
+
+def test_record_goal_nudge_event_is_not_attached_to_the_live_turn(wired, monkeypatch):
+    _fake_db, _chatlog, events = wired
+    monkeypatch.setattr(goal_runtime, "_current_turn_id", lambda _sid: "turn-1")
+    ms = _FakeAgentState(goal=create_active_goal(RAW))
+
+    goal_runtime.record_goal_nudge(
+        ms=ms, outcome={"goal": ms.active_goal, "reason": "r", "next_action": "n"},
+        session_id="s1", agent_id="a1", db_agent_id="a1")
+
+    payload = next(p for n, p in events if n == "message_received")
+    # An explicit ``None`` stops realtime_store from stamping the running turn
+    # id, which the chat UI would render as a "Queued" user message.
+    assert payload["turn_id"] is None
