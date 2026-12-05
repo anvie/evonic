@@ -62,7 +62,10 @@ class DeterministicMockProvider(ImageProvider):
         artifacts = []
         for index in range(request.count):
             digest = hashlib.sha256(
-                f"{request.prompt}|{request.size}|{request.seed}|{index}".encode("utf-8")
+                (
+                    f"{request.prompt}|{request.negative_prompt or ''}|"
+                    f"{request.size}|{request.seed}|{index}"
+                ).encode("utf-8")
             ).hexdigest()[:12]
             artifacts.append(
                 ImageArtifact(

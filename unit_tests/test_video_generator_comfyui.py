@@ -652,3 +652,110 @@ def test_registry_rejects_reference_images_for_unsupported_providers():
 
     assert error.value.code is SafeErrorCode.INVALID_REQUEST
     assert "does not support reference images" in error.value.message
+
+
+def test_comfyui_injects_negative_prompt_into_sampler_negative_edge(
+    install_workflow, monkeypatch
+):
+    provider = ComfyUiVideoProvider()
+    install_workflow(_workflow())
+    client = _Client(_history())
+
+    result = _generate(
+        provider,
+        client,
+        VideoGenerationRequest(
+            prompt="a paper boat in the rain",
+            negative_prompt="blurry, low quality, text overlay",
+        ),
+        monkeypatch=monkeypatch,
+    )
+
+    submitted = client.calls[0]["payload"]["prompt"]
+    assert submitted["2"]["inputs"]["text"] == "a paper boat in the rain"
+    assert submitted["3"]["inputs"]["text"] == "blurry, low quality, text overlay"
+    assert not result.warnings
+
+
+def test_comfyui_falls_back_to_a_titled_negative_primitive(
+    install_workflow, monkeypatch
+):
+    provider = ComfyUiVideoProvider()
+    workflow = {
+        "1": {
+            "class_type": "CheckpointLoaderSimple",
+            "inputs": {"ckpt_name": "video_model.safetensors"},
+        },
+        "2": {
+            "class_type": "CLIPTextEncode",
+            "inputs": {"text": "template prompt", "clip": ["1", 1]},
+        },
+        "4": {
+            "class_type": "EmptyLatentVideo",
+            "inputs": {"width": 832, "height": 480, "length": 81},
+        },
+        "5": {
+            "class_type": "BasicGuider",
+            "inputs": {"conditioning": ["2", 0], "model": ["1", 0]},
+        },
+        "9": {
+            "class_type": "PrimitiveStringMultiline",
+            "_meta": {"title": "Negative Prompt"},
+            "inputs": {"value": "low quality"},
+        },
+        "6": {
+            "class_type": "VAEDecode",
+            "inputs": {"samples": ["5", 0], "vae": ["1", 2]},
+        },
+        "7": {
+            "class_type": "VHS_VideoCombine",
+            "inputs": {"images": ["6", 0], "frame_rate": 24, "save_output": True},
+        },
+    }
+    install_workflow(workflow)
+    client = _Client(_history())
+
+    result = _generate(
+        provider,
+        client,
+        VideoGenerationRequest(prompt="a slow pan", negative_prompt="flicker"),
+        monkeypatch=monkeypatch,
+    )
+
+    submitted = client.calls[0]["payload"]["prompt"]
+    assert submitted["2"]["inputs"]["text"] == "a slow pan"
+    assert submitted["9"]["inputs"]["value"] == "flicker"
+    assert not result.warnings
+
+
+def test_comfyui_warns_when_the_graph_has_no_negative_input(
+    install_workflow, monkeypatch
+):
+    provider = ComfyUiVideoProvider()
+    workflow = _workflow()
+    workflow["5"]["inputs"].pop("negative")
+    install_workflow(workflow)
+    client = _Client(_history())
+
+    result = _generate(
+        provider,
+        client,
+        VideoGenerationRequest(prompt="a quiet street", negative_prompt="blurry"),
+        monkeypatch=monkeypatch,
+    )
+
+    submitted = client.calls[0]["payload"]["prompt"]
+    # The unrelated text node is left untouched rather than guessed at.
+    assert submitted["3"]["inputs"]["text"] == "blurry, static"
+    assert any("no discoverable negative prompt input" in item for item in result.warnings)
+    assert workflow["5"]["inputs"].get("negative") is None
+
+
+def test_comfyui_capabilities_and_registry_accept_negative_prompts():
+    provider = ComfyUiVideoProvider()
+    assert provider.capabilities.supports_negative_prompt is True
+
+    provider_registry._validate_request(
+        VideoGenerationRequest(prompt="a clip", negative_prompt="blurry"),
+        provider,
+    )

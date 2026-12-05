@@ -94,14 +94,20 @@ Global settings that affect all providers:
 
 ### How the provider injects your request
 
-The adapter only writes the provider-neutral prompt, seed and size into your
-approved graph — agent input never reaches arbitrary nodes.
+The adapter only writes the provider-neutral prompt, negative prompt, seed and
+size into your approved graph — agent input never reaches arbitrary nodes.
 
 | Input | Target selection |
 | --- | --- |
 | Prompt | Node id `268` if it has a literal `text`; else the text node linked from the sampler's `positive` input; else a string node titled **"User Prompt"** (or an unambiguous single string node). |
+| Negative prompt | The text node linked from the sampler's `negative` input; else a text-encoding node titled **"Negative"** with literal text; else a string primitive titled **"Negative"**. When the graph has no negative conditioning target, the prompt is not applied and a warning is returned. |
 | Seed | Node id `306` if present; else the first `KSampler`/seed node. If the request omits a seed, one is generated per requested image. |
 | Size | The first latent/empty node exposing `width`/`height`. |
+
+> **Negative prompt availability depends on the template.** The adapter accepts
+> `negative_prompt`, but it can only apply it when the approved graph exposes a
+> negative conditioning input. Graphs with a single conditioning branch return a
+> warning and are submitted unchanged.
 
 Known ComfyUI quirks handled automatically:
 
@@ -114,7 +120,7 @@ Known ComfyUI quirks handled automatically:
 * **Sizes**: `512x512`, `768x768`, `1024x1024`, `768x1024`, `768x1344`, `832x1248`, `1024x768`, `1344x768`, `1248x832`.
 * **Output format**: advertises `png`; the format actually written is whatever your `SaveImage` node produces (png/jpeg/webp/gif are all accepted).
 * **Images per request**: up to `4` (one submission per image).
-* **Seed**: supported. **Negative prompt / style / transparency / reference images**: not supported.
+* **Seed**: supported. **Negative prompt**: supported when the template exposes a negative conditioning input; otherwise the request succeeds with a warning. **Style / transparency / reference images**: not supported.
 
 ### How it talks to ComfyUI
 

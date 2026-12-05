@@ -38,7 +38,7 @@ class DeterministicMockVideoProvider(VideoProvider):
         max_videos_per_request=2,
         supported_output_formats=("gif",),
         supported_models=("deterministic-mock-v1",),
-        supports_negative_prompt=False,
+        supports_negative_prompt=True,
         supports_seed=True,
         supports_fps=True,
         supports_frame_count=True,
@@ -101,9 +101,10 @@ class DeterministicMockVideoProvider(VideoProvider):
         frame_count = self._frame_count(request)
         fps = min(max(float(request.fps or 8.0), 1.0), 30.0)
         digest = hashlib.sha256(
-            f"{request.prompt}|{width}x{height}|{frame_count}|{request.seed}".encode(
-                "utf-8"
-            )
+            (
+                f"{request.prompt}|{request.negative_prompt or ''}|"
+                f"{width}x{height}|{frame_count}|{request.seed}"
+            ).encode("utf-8")
         ).hexdigest()[:12]
 
         base = (

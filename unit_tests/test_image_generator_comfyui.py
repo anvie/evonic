@@ -180,6 +180,105 @@ def test_comfyui_discovers_prompt_and_seed_in_a_generic_workflow(install_workflo
     assert template["5"]["inputs"]["seed"] == 0
 
 
+def test_comfyui_injects_negative_prompt_into_sampler_negative_edge(
+    install_workflow, monkeypatch
+):
+    provider = ComfyUiProvider()
+    install_workflow(_generic_workflow())
+    client = _Client(_history())
+
+    result = _generate(
+        provider,
+        client,
+        ImageGenerationRequest(
+            prompt="an autumn forest",
+            size="512x512",
+            negative_prompt="blurry, watermark",
+        ),
+        monkeypatch=monkeypatch,
+    )
+
+    submitted = client.calls[0]["payload"]["prompt"]
+    assert submitted["2"]["inputs"]["text"] == "an autumn forest"
+    assert submitted["3"]["inputs"]["text"] == "blurry, watermark"
+    assert not result.warnings
+
+
+def test_comfyui_falls_back_to_a_titled_negative_primitive(
+    install_workflow, monkeypatch
+):
+    provider = ComfyUiProvider()
+    workflow = {
+        "1": {
+            "class_type": "CheckpointLoaderSimple",
+            "inputs": {"ckpt_name": "sd_xl_base_1.0.safetensors"},
+        },
+        "2": {
+            "class_type": "CLIPTextEncode",
+            "inputs": {"text": "template", "clip": ["1", 1]},
+        },
+        "4": {
+            "class_type": "EmptyLatentImage",
+            "inputs": {"width": 512, "height": 512, "batch_size": 1},
+        },
+        "5": {
+            "class_type": "BasicGuider",
+            "inputs": {"conditioning": ["2", 0], "model": ["1", 0]},
+        },
+        "9": {
+            "class_type": "PrimitiveStringMultiline",
+            "_meta": {"title": "Negative Prompt"},
+            "inputs": {"value": "low quality"},
+        },
+        "7": {
+            "class_type": "SaveImage",
+            "inputs": {"filename_prefix": "Evonic", "images": ["5", 0]},
+        },
+    }
+    install_workflow(workflow)
+    client = _Client(_history())
+
+    result = _generate(
+        provider,
+        client,
+        ImageGenerationRequest(
+            prompt="a red kite", size="512x512", negative_prompt="flicker"
+        ),
+        monkeypatch=monkeypatch,
+    )
+
+    submitted = client.calls[0]["payload"]["prompt"]
+    assert submitted["2"]["inputs"]["text"] == "a red kite"
+    assert submitted["9"]["inputs"]["value"] == "flicker"
+    assert not result.warnings
+
+
+def test_comfyui_warns_when_the_graph_has_no_negative_input(
+    install_workflow, monkeypatch
+):
+    provider = ComfyUiProvider()
+    workflow = _generic_workflow()
+    workflow["5"]["inputs"].pop("negative")
+    install_workflow(workflow)
+    client = _Client(_history())
+
+    result = _generate(
+        provider,
+        client,
+        ImageGenerationRequest(
+            prompt="an autumn forest", size="512x512", negative_prompt="watermark"
+        ),
+        monkeypatch=monkeypatch,
+    )
+
+    submitted = client.calls[0]["payload"]["prompt"]
+    # The unrelated text node is left untouched rather than guessed at.
+    assert submitted["3"]["inputs"]["text"] == "blurry"
+    assert any(
+        "no discoverable negative prompt input" in item for item in result.warnings
+    )
+
+
 def test_comfyui_generates_a_random_seed_when_none_requested(install_workflow, monkeypatch):
     provider = ComfyUiProvider()
     install_workflow(_reference_workflow())
@@ -378,7 +477,7 @@ def test_comfyui_capabilities_describe_a_local_workflow_provider():
     assert provider.id == "comfyui"
     assert provider.is_local is True
     assert provider.capabilities.supports_seed is True
-    assert provider.capabilities.supports_negative_prompt is False
+    assert provider.capabilities.supports_negative_prompt is True
     assert provider.capabilities.max_images_per_request >= 1
     assert "png" in provider.capabilities.supported_output_formats
     assert {"768x1024", "768x1344", "832x1248", "1024x768", "1344x768", "1248x832"} <= set(

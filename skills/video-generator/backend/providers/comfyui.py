@@ -2,8 +2,8 @@
 
 ComfyUI exposes a queue-based API rather than a fixed text-to-video schema, so
 this adapter intentionally accepts **no** agent input beyond the provider-neutral
-prompt/seed/size/fps/frame fields.  The graph it submits is an
-administrator-approved workflow template that lives on the Evonic host; the
+prompt, negative prompt, seed, size, fps and frame fields.  The graph it submits
+is an administrator-approved workflow template that lives on the Evonic host; the
 adapter only fills in those neutral values where the template exposes them.
 
 Security posture:
@@ -144,7 +144,7 @@ class ComfyUiVideoProvider(VideoProvider):
         ),
         max_videos_per_request=2,
         supported_output_formats=("mp4", "webm", "mov", "mkv", "gif", "webp"),
-        supports_negative_prompt=False,
+        supports_negative_prompt=True,
         supports_seed=True,
         supports_fps=True,
         supports_frame_count=True,
@@ -338,6 +338,24 @@ class ComfyUiVideoProvider(VideoProvider):
 
         prompt_inputs, prompt_key = cls._prompt_inputs(prepared)
         prompt_inputs[prompt_key] = request.prompt
+
+        if request.negative_prompt:
+            negative_target = cls._negative_prompt_inputs(prepared)
+            if negative_target is None:
+                warnings.append(
+                    "The workflow has no discoverable negative prompt input; "
+                    "the requested negative prompt was not applied."
+                )
+            else:
+                negative_inputs, negative_key = negative_target
+                if negative_inputs is prompt_inputs:
+                    warnings.append(
+                        "The workflow routes the negative prompt to the same "
+                        "input as the positive prompt; the requested negative "
+                        "prompt was not applied."
+                    )
+                else:
+                    negative_inputs[negative_key] = request.negative_prompt
 
         seed_inputs, seed_key = cls._seed_inputs(
             prepared, required=request.seed is not None
@@ -614,6 +632,101 @@ class ComfyUiVideoProvider(VideoProvider):
             SafeErrorCode.INVALID_REQUEST,
             "The configured ComfyUI workflow cannot accept reference images.",
         )
+
+    @staticmethod
+    def _conditioning_text_target(
+        workflow: Mapping[str, Any], reference: Any, *, max_hops: int = 5
+    ) -> Optional[Tuple[Dict[str, Any], str]]:
+        """Follow a conditioning link to a node holding a literal text value."""
+        if not isinstance(reference, (list, tuple)) or not reference:
+            return None
+        node_id = str(reference[0])
+        seen = set()
+        for _ in range(max_hops):
+            if node_id in seen:
+                return None
+            seen.add(node_id)
+            node = workflow.get(node_id)
+            if not isinstance(node, Mapping):
+                return None
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                return None
+            if isinstance(inputs.get("text"), str):
+                return inputs, "text"
+            if isinstance(inputs.get("value"), str):
+                return inputs, "value"
+            # Some graphs route the literal through a primitive linked from
+            # ``text`` or ``value`` rather than holding it directly.
+            link = inputs.get("text")
+            if not isinstance(link, (list, tuple)):
+                link = inputs.get("value")
+            if not isinstance(link, (list, tuple)) or not link:
+                return None
+            node_id = str(link[0])
+        return None
+
+    @classmethod
+    def _negative_prompt_inputs(
+        cls, workflow: Mapping[str, Any]
+    ) -> Optional[Tuple[Dict[str, Any], str]]:
+        """Locate the node that receives a negative prompt, if the graph has one."""
+        # Follow the first sampler's negative conditioning edge.
+        for node in workflow.values():
+            if not isinstance(node, Mapping):
+                continue
+            inputs = node.get("inputs")
+            class_type = str(node.get("class_type") or "").lower()
+            if "sampler" not in class_type or not isinstance(inputs, Mapping):
+                continue
+            target = cls._conditioning_text_target(workflow, inputs.get("negative"))
+            if target is not None:
+                return target
+        # Fall back to a text-encoding node explicitly titled "negative".
+        for node in workflow.values():
+            if not isinstance(node, Mapping):
+                continue
+            inputs = node.get("inputs")
+            class_type = str(node.get("class_type") or "").lower()
+            if not isinstance(inputs, dict) or not isinstance(inputs.get("text"), str):
+                continue
+            if (
+                "encode" not in class_type
+                and "text" not in class_type
+                and "prompt" not in class_type
+            ):
+                continue
+            meta = node.get("_meta")
+            title = (
+                str(meta.get("title") or "").lower()
+                if isinstance(meta, Mapping)
+                else ""
+            )
+            if "negative" in title:
+                return inputs, "text"
+        # Some templates feed the negative prompt through a string primitive.
+        for node in workflow.values():
+            if not isinstance(node, Mapping):
+                continue
+            inputs = node.get("inputs")
+            class_type = str(node.get("class_type") or "").lower()
+            if not isinstance(inputs, dict) or "string" not in class_type:
+                continue
+            if isinstance(inputs.get("value"), str):
+                key = "value"
+            elif isinstance(inputs.get("text"), str):
+                key = "text"
+            else:
+                continue
+            meta = node.get("_meta")
+            title = (
+                str(meta.get("title") or "").lower()
+                if isinstance(meta, Mapping)
+                else ""
+            )
+            if "negative" in title:
+                return inputs, key
+        return None
 
     @staticmethod
     def _prompt_inputs(workflow: Mapping[str, Any]) -> Tuple[Dict[str, Any], str]:

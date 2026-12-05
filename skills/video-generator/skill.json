@@ -1,7 +1,7 @@
 {
   "id": "video-generator",
   "name": "Video Generator",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Generates video artifacts through administrator-approved local or development providers. Provider selection is explicit or uses the configured default. ComfyUI provider submits an approved API-format workflow, polls the job, and persists the first video output.",
   "brief": "Use the `video-generator` skill only after an administrator enables it and configures an approved provider. The `list_providers` tool reports which providers are currently available and enabled. The `generate_video` tool accepts an explicit provider or uses the configured default provider.",
   "author": "Evonic",

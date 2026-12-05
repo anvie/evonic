@@ -2,9 +2,10 @@
 
 ComfyUI exposes a queue-based API rather than a fixed text-to-image schema, so
 this adapter intentionally accepts **no** agent input beyond the provider-neutral
-prompt/seed/size fields.  The graph it submits is an administrator-approved
-workflow template that lives on the Evonic host; the adapter only fills in the
-prompt, seed and (when discoverable) latent dimensions.
+prompt, negative prompt, seed and size fields.  The graph it submits is an
+administrator-approved workflow template that lives on the Evonic host; the
+adapter only fills in the prompt, negative prompt (when discoverable), seed and
+latent dimensions.
 
 Security posture:
 
@@ -100,7 +101,7 @@ class ComfyUiProvider(ImageProvider):
         ),
         max_images_per_request=4,
         supported_output_formats=("png",),
-        supports_negative_prompt=False,
+        supports_negative_prompt=True,
         supports_seed=True,
     )
     config_fields: Sequence[ProviderConfigField] = (
@@ -237,13 +238,38 @@ class ComfyUiProvider(ImageProvider):
 
     @classmethod
     def _prepare_workflow(
-        cls, workflow: Mapping[str, Any], request: ImageGenerationRequest, seed: int
+        cls,
+        workflow: Mapping[str, Any],
+        request: ImageGenerationRequest,
+        seed: int,
+        warnings: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Return an isolated workflow copy tuned for a single submission."""
         prepared = copy.deepcopy(dict(workflow))
         cls._apply_known_quirks(prepared)
         prompt_inputs, prompt_key = cls._prompt_inputs(prepared)
         prompt_inputs[prompt_key] = request.prompt
+
+        if request.negative_prompt:
+            negative_target = cls._negative_prompt_inputs(prepared)
+            if negative_target is None:
+                if warnings is not None:
+                    warnings.append(
+                        "The workflow has no discoverable negative prompt input; "
+                        "the requested negative prompt was not applied."
+                    )
+            else:
+                negative_inputs, negative_key = negative_target
+                if negative_inputs is prompt_inputs:
+                    if warnings is not None:
+                        warnings.append(
+                            "The workflow routes the negative prompt to the same "
+                            "input as the positive prompt; the requested negative "
+                            "prompt was not applied."
+                        )
+                else:
+                    negative_inputs[negative_key] = request.negative_prompt
+
         seed_inputs = cls._seed_inputs(prepared, required=request.seed is not None)
         if seed_inputs is not None:
             seed_inputs["seed"] = seed
@@ -298,6 +324,102 @@ class ComfyUiProvider(ImageProvider):
             class_type = str(node.get("class_type") or "").lower()
             if isinstance(inputs, dict) and "saveimageextended" in class_type and "save_metadata" in inputs:
                 inputs["save_metadata"] = False
+
+    @staticmethod
+    def _conditioning_text_target(
+        workflow: Mapping[str, Any], reference: Any, *, max_hops: int = 5
+    ) -> Optional[tuple[Dict[str, Any], str]]:
+        """Follow a conditioning link to a node holding a literal text value."""
+        if not isinstance(reference, (list, tuple)) or not reference:
+            return None
+        node_id = str(reference[0])
+        seen = set()
+        for _ in range(max_hops):
+            if node_id in seen:
+                return None
+            seen.add(node_id)
+            node = workflow.get(node_id)
+            if not isinstance(node, Mapping):
+                return None
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                return None
+            if isinstance(inputs.get("text"), str):
+                return inputs, "text"
+            if isinstance(inputs.get("value"), str):
+                return inputs, "value"
+            # Some graphs route the literal through a primitive linked from
+            # ``text`` or ``value`` rather than holding it directly.
+            link = inputs.get("text")
+            if not isinstance(link, (list, tuple)):
+                link = inputs.get("value")
+            if not isinstance(link, (list, tuple)) or not link:
+                return None
+            node_id = str(link[0])
+        return None
+
+    @classmethod
+    def _negative_prompt_inputs(
+        cls, workflow: Mapping[str, Any]
+    ) -> Optional[tuple[Dict[str, Any], str]]:
+        """Locate the node that receives a negative prompt, if the graph has one."""
+        # Follow the first sampler's negative conditioning edge.
+        for node in workflow.values():
+            if not isinstance(node, Mapping):
+                continue
+            inputs = node.get("inputs")
+            if "sampler" not in str(node.get("class_type") or "").lower() or not isinstance(
+                inputs, Mapping
+            ):
+                continue
+            target = cls._conditioning_text_target(workflow, inputs.get("negative"))
+            if target is not None:
+                return target
+        # Fall back to a text-encoding node explicitly titled "negative".
+        for node in workflow.values():
+            if not isinstance(node, Mapping):
+                continue
+            inputs = node.get("inputs")
+            class_type = str(node.get("class_type") or "").lower()
+            if not isinstance(inputs, dict) or not isinstance(inputs.get("text"), str):
+                continue
+            if (
+                "encode" not in class_type
+                and "text" not in class_type
+                and "prompt" not in class_type
+            ):
+                continue
+            meta = node.get("_meta")
+            title = (
+                str(meta.get("title") or "").lower()
+                if isinstance(meta, Mapping)
+                else ""
+            )
+            if "negative" in title:
+                return inputs, "text"
+        # Some templates feed the negative prompt through a string primitive.
+        for node in workflow.values():
+            if not isinstance(node, Mapping):
+                continue
+            inputs = node.get("inputs")
+            class_type = str(node.get("class_type") or "").lower()
+            if not isinstance(inputs, dict) or "string" not in class_type:
+                continue
+            if isinstance(inputs.get("value"), str):
+                key = "value"
+            elif isinstance(inputs.get("text"), str):
+                key = "text"
+            else:
+                continue
+            meta = node.get("_meta")
+            title = (
+                str(meta.get("title") or "").lower()
+                if isinstance(meta, Mapping)
+                else ""
+            )
+            if "negative" in title:
+                return inputs, key
+        return None
 
     @staticmethod
     def _prompt_inputs(workflow: Mapping[str, Any]) -> tuple[Dict[str, Any], str]:
@@ -529,9 +651,16 @@ class ComfyUiProvider(ImageProvider):
         interval_seconds = self._poll_interval(config)
 
         artifacts: List[ImageArtifact] = []
+        warnings: List[str] = []
         for index in range(request.count):
             seed = self._seed_for(request.seed, index)
-            prepared = self._prepare_workflow(workflow, request, seed)
+            request_warnings: List[str] = []
+            prepared = self._prepare_workflow(
+                workflow, request, seed, request_warnings
+            )
+            for warning in request_warnings:
+                if warning not in warnings:
+                    warnings.append(warning)
             prompt_id = self._submit(client, prepared, headers)
             entry = self._await_outputs(client, prompt_id, headers, timeout_seconds, interval_seconds)
             images = self._output_images(entry)
@@ -542,7 +671,12 @@ class ComfyUiProvider(ImageProvider):
             image = images[0]
             data, content_type = client.request("GET", self._view_path(image), headers=headers)
             artifacts.append(self._artifact(image, data, content_type, index))
-        return ImageGenerationResult(provider_id=self.id, artifacts=tuple(artifacts), model=request.model or None)
+        return ImageGenerationResult(
+            provider_id=self.id,
+            artifacts=tuple(artifacts),
+            model=request.model or None,
+            warnings=tuple(warnings),
+        )
 
     def test_connection(self, config: Mapping[str, Any]) -> None:
         """Verify the endpoint answers without generating an image."""

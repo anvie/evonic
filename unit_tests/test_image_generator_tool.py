@@ -82,6 +82,32 @@ def test_generate_image_persists_validated_compact_artifact(image_tool, tmp_path
     assert persisted.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
 
+def test_generate_image_passes_negative_prompt_to_the_provider(image_tool):
+    base_args = {
+        "prompt": "A mountain at sunrise",
+        "size": "512x512",
+        "count": 1,
+        "seed": 42,
+        "output_format": "png",
+        "model": "deterministic-mock-v1",
+    }
+
+    without_negative = image_tool.execute(
+        {"id": "image-tool-agent-negative-a"}, dict(base_args)
+    )
+    with_negative = image_tool.execute(
+        {"id": "image-tool-agent-negative-b"},
+        {**base_args, "negative_prompt": "fog, haze"},
+    )
+
+    assert without_negative["status"] == "success"
+    assert with_negative["status"] == "success"
+    assert (
+        without_negative["artifacts"][0]["filename"]
+        != with_negative["artifacts"][0]["filename"]
+    )
+
+
 def test_generate_image_mock_provider_supports_portrait_size(image_tool):
     result = image_tool.execute(
         {"id": "image-tool-test-agent"},

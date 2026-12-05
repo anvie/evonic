@@ -304,6 +304,32 @@ def test_reference_images_accept_a_repository_relative_path(video_tool, tmp_path
     assert "does not support reference images" in result["error"]["message"]
 
 
+def test_generate_video_passes_negative_prompt_to_the_provider(video_tool):
+    base_args = {
+        "prompt": "A paper boat drifting down a rainy street",
+        "size": "256x256",
+        "frame_count": 4,
+        "seed": 42,
+        "output_format": "gif",
+        "model": "deterministic-mock-v1",
+    }
+
+    without_negative = video_tool.execute(
+        {"id": "video-tool-agent-negative-a"}, dict(base_args)
+    )
+    with_negative = video_tool.execute(
+        {"id": "video-tool-agent-negative-b"},
+        {**base_args, "negative_prompt": "blurry, low quality"},
+    )
+
+    assert without_negative["status"] == "success"
+    assert with_negative["status"] == "success"
+    assert (
+        without_negative["artifacts"][0]["filename"]
+        != with_negative["artifacts"][0]["filename"]
+    )
+
+
 def test_reference_images_accept_a_bare_attachment_filename(video_tool, tmp_path):
     _write_png(
         tmp_path

@@ -115,6 +115,7 @@ agent input never reaches arbitrary nodes.
 | Input | Target selection |
 | --- | --- |
 | Prompt | The text node linked from the first sampler's `positive` input; else the first text-encoding node with a literal `text`; else a string node titled **"User Prompt"** (or an unambiguous single string node). |
+| Negative prompt | The text node linked from the first sampler's `negative` input; else a text-encoding node titled **"Negative"** with literal text; else a string primitive titled **"Negative"**. When the graph has no negative conditioning target, the prompt is not applied and a warning is returned. |
 | Seed | The first sampler / seed / noise node exposing `seed` or `noise_seed`. If the request omits a seed, one is generated per requested video. |
 | Size | The first latent/video node exposing `width`/`height`. If the request omits `size`, the workflow's own dimensions are used. |
 | FPS | The first node exposing `frame_rate`, `fps`, `frame_rate_value`, `fps_value`, or `frame_rate_float`, preferring video/create/combine nodes. |
@@ -124,6 +125,12 @@ agent input never reaches arbitrary nodes.
 If a requested value has no discoverable target, the provider leaves the
 workflow untouched and returns a `warnings` entry in the tool result rather than
 guessing at an unrelated node.
+
+> **Negative prompt availability depends on the template.** The adapter accepts
+> `negative_prompt`, but it can only apply it when the approved graph exposes a
+> negative conditioning input. Single-conditioning graphs such as the bundled
+> `Anim-H3` (MiniMax H3 with `BasicGuider`) have no negative target, so the
+> request succeeds with a warning and the graph is submitted unchanged.
 
 Known ComfyUI quirks handled automatically:
 
@@ -228,8 +235,8 @@ video file.`
 * Every outbound call goes through a bounded client: no redirects, size-capped
   responses, and same-origin paths only.
 * The workflow graph is administrator-approved. Agents can only supply prompt,
-  seed, size, fps and frame count — never node IDs, arbitrary inputs, or graph
-  structure.
+  negative prompt, seed, size, fps and frame count — never node IDs, arbitrary
+  inputs, or graph structure.
 * Returned artifacts are MIME/container-sniffed before they are written to
   `shared/agents/<agent>/artifacts/`.
 
@@ -239,5 +246,5 @@ video file.`
 
 The **Deterministic Mock** provider is for automated tests and local development
 only. It never contacts the network and produces a small animated GIF whose
-colors are derived from the prompt, size, frame count and seed. It is disabled by
-default and must be enabled explicitly.
+colors are derived from the prompt, negative prompt, size, frame count and seed.
+It is disabled by default and must be enabled explicitly.
