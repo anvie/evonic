@@ -29,6 +29,9 @@ SEARCH_WINDOW = 50
 _HUNK_HEADER_RE = re.compile(
     r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$'
 )
+_HUNK_HEADER_TAIL_RE = re.compile(
+    r'^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?P<tail>.*)$'
+)
 _UNSUPPORTED_GIT_METADATA = (
     'GIT binary patch',
     'Binary files ',
@@ -176,6 +179,7 @@ def validate_git_patch_format(patch_text: str) -> dict:
         raise ValueError('Patch contains no hunks.')
 
     hunk_count = 0
+    header_recomputed = []
     i = 0
     while i < len(body):
         header = body[i]
@@ -183,7 +187,10 @@ def validate_git_patch_format(patch_text: str) -> dict:
         if not match:
             raise ValueError(f'Unexpected line outside a hunk: {header!r}.')
 
+        header_index = i
+        old_start = int(match.group(1))
         old_count = int(match.group(2)) if match.group(2) is not None else 1
+        new_start = int(match.group(3))
         new_count = int(match.group(4)) if match.group(4) is not None else 1
         old_seen = 0
         new_seen = 0
@@ -219,15 +226,34 @@ def validate_git_patch_format(patch_text: str) -> dict:
         if not saw_patch_line:
             raise ValueError('Patch hunk has no content.')
         if old_seen != old_count or new_seen != new_count:
-            raise ValueError(
-                'Hunk line counts do not match its @@ header '
-                f'(expected old={old_count}, new={new_count}; '
-                f'found old={old_seen}, new={new_seen}).'
+            # The hunk body is authoritative: it always ends at the next @@
+            # header or at the end of the section, so the real counts are
+            # unambiguous. Models miscount when writing hunks by hand, and
+            # rejecting the patch costs a full retry loop, so repair the header
+            # and report it. Context lines are still verified against the file
+            # before the hunk is applied.
+            tail_match = _HUNK_HEADER_TAIL_RE.match(header)
+            tail = tail_match.group('tail') if tail_match else ''
+            body[header_index] = (
+                f'@@ -{old_start},{old_seen} +{new_start},{new_seen} @@{tail}'
             )
+            header_recomputed.append({
+                'old_start': old_start,
+                'new_start': new_start,
+                'declared': {'old': old_count, 'new': new_count},
+                'actual': {'old': old_seen, 'new': new_seen},
+            })
         hunk_count += 1
 
+    normalized_patch_text = patch_text
+    if header_recomputed:
+        rebuilt = lines[:diff_index + 1] + section[:new_header_index + 1] + body
+        normalized_patch_text = '\n'.join(rebuilt)
+        if patch_text.endswith('\n'):
+            normalized_patch_text += '\n'
+
     if is_new_file:
-        hunks = parse_hunks(patch_text)
+        hunks = parse_hunks(normalized_patch_text)
         if any(h['old_start'] != 0 or h['old_count'] != 0 for h in hunks):
             raise ValueError(
                 'A new-file patch must use an empty old range such as -0,0.'
@@ -238,6 +264,8 @@ def validate_git_patch_format(patch_text: str) -> dict:
         'new_path': new_path,
         'is_new_file': is_new_file,
         'hunk_count': hunk_count,
+        'header_recomputed': header_recomputed,
+        'normalized_patch_text': normalized_patch_text,
     }
 
 
@@ -436,6 +464,114 @@ def _find_hunk_pos(lines: list, hunk_lines: list, stated_pos: int,
     return (-1, None)
 
 
+def _hunk_post_image(hunk_lines: list) -> list:
+    """Return the new-side lines of a hunk: context lines plus additions."""
+    return [txt for op, txt, _ in hunk_lines if op in (' ', '+')]
+
+
+def _find_already_applied(lines: list, hunk_lines: list, stated_pos: int,
+                          tolerance: int = SEARCH_WINDOW) -> int:
+    """Return the 0-based index where the hunk's post-image already exists.
+
+    A hunk whose context no longer matches may simply have been applied
+    already: its own added lines now sit between the context lines, so the
+    pre-image can never match again. Detect that by searching for the new-side
+    block itself. Returns -1 when the change is genuinely absent.
+    """
+    post = _hunk_post_image(hunk_lines)
+    if not post or len(post) > len(lines):
+        return -1
+
+    def scan(getter):
+        n = len(post)
+        return [
+            pos for pos in range(len(lines) - n + 1)
+            if all(getter(lines[pos + i]) == getter(post[i]) for i in range(n))
+        ]
+
+    hits = scan(lambda s: s.rstrip('\r\n').rstrip())
+    if not hits:
+        hits = scan(lambda s: s.rstrip('\r\n').strip())
+    if not hits:
+        hits = scan(lambda s: _normalize_for_match(s.rstrip('\r\n')).rstrip())
+    if not hits:
+        return -1
+
+    near = [pos for pos in hits if abs(pos - stated_pos) <= tolerance + len(post)]
+    if not near:
+        return -1
+    return min(near, key=lambda pos: (abs(pos - stated_pos), pos))
+
+
+def _clip_line(text: str, limit: int = 110) -> str:
+    visible = text.replace('\t', '->').rstrip('\r\n')
+    return visible if len(visible) <= limit else visible[:limit - 1] + '…'
+
+
+def _context_mismatch_report(lines: list, hunk_lines: list, stated_pos: int,
+                             old_start: int) -> str:
+    """Build an actionable report for a hunk whose context never matched.
+
+    Names the first context line that differs, with the file's own text and
+    line numbers, instead of asking the agent to rebuild the whole patch.
+    """
+    to_match = [(op, txt) for op, txt, _ in hunk_lines if op in (' ', '-')]
+    anchor = _find_first_anchor(lines, hunk_lines)
+    if anchor >= 0:
+        base = anchor
+    else:
+        base = max(0, min(stated_pos, max(0, len(lines) - 1)))
+
+    span = len(to_match)
+    best_start, best_score = base, -1
+    low = max(0, base - span)
+    high = min(len(lines), base + span + 1)
+    for start in range(low, high):
+        if start + span > len(lines):
+            break
+        score = 0
+        for i in range(span):
+            if lines[start + i].rstrip('\r\n').rstrip() == to_match[i][1].rstrip():
+                score += 1
+            else:
+                break
+        if score > best_score:
+            best_start, best_score = start, score
+
+    if best_score <= 0:
+        head = (
+            f'Patch context does not match the file near line {old_start}: '
+            'none of the hunk context lines were found there.'
+        )
+    else:
+        expected = to_match[best_score][1]
+        diverge_index = best_start + best_score
+        actual = lines[diverge_index].rstrip('\r\n')
+        head = (
+            f'Patch context does not match the file: line {old_start} '
+            f'expected as context, first difference at file line '
+            f'{diverge_index + 1} (offset {best_score} in the hunk).\n'
+            f'  expected: {_clip_line(expected)}\n'
+            f'  actual  : {_clip_line(actual)}'
+        )
+
+    window_low = max(0, (best_start + max(best_score, 0)) - 1)
+    window_high = min(len(lines), window_low + 3)
+    excerpt = '\n'.join(
+        f'  {n + 1} | {_clip_line(lines[n], 90)}'
+        for n in range(window_low, window_high)
+    )
+    file_view = f'File lines {window_low + 1}-{window_high}:\n{excerpt}' if excerpt else ''
+
+    action = (
+        'Next: if those added lines are already in the file, the change is '
+        'already applied and nothing needs to be done; if this is a pure '
+        'insertion, use str_replace. Otherwise re-read only the lines shown '
+        'above and rebuild this hunk from them.'
+    )
+    return '\n'.join(part for part in (head, file_view, action) if part)
+
+
 def _apply_hunks_to_content(raw: str, patch_text: str) -> dict:
     """Pure-Python hunk application on a raw content string.
 
@@ -465,6 +601,7 @@ def _apply_hunks_to_content(raw: str, patch_text: str) -> dict:
         trailing_newline = False
 
     offset = 0  # accumulated offset from previously applied hunks
+    already_applied_hunks = 0
 
     for hunk in hunks:
         hunk_lines = hunk['lines']
@@ -473,10 +610,13 @@ def _apply_hunks_to_content(raw: str, patch_text: str) -> dict:
         if hunk['old_count'] == 0:
             insert_pos = hunk['new_start'] - 1 + offset
             insert_pos = max(0, min(insert_pos, len(lines)))
-            touches_eof = insert_pos == len(lines)
             added = [(txt, no_newline) for op, txt, no_newline in hunk_lines
                      if op == '+']
             new_lines = [txt for txt, _ in added]
+            if new_lines and _find_already_applied(lines, hunk_lines, insert_pos) >= 0:
+                already_applied_hunks += 1
+                continue
+            touches_eof = insert_pos == len(lines)
             lines = lines[:insert_pos] + new_lines + lines[insert_pos:]
             offset += len(new_lines)
             if new_lines and touches_eof:
@@ -488,33 +628,14 @@ def _apply_hunks_to_content(raw: str, patch_text: str) -> dict:
         pos, match_hint = _find_hunk_pos(lines, hunk_lines, stated_pos, fuzzy=True)
 
         if pos == -1:
-            anchor = _find_first_anchor(lines, hunk_lines)
-            hint = f' (Hint: anchor found at line {anchor + 1})' if anchor >= 0 else ''
-            target_line = (anchor + 1) if anchor >= 0 else hunk['old_start']
-            read_offset = max(1, target_line - 20)
-            read_hint = f' Use read_file with offset={read_offset} to view content around line {target_line}.'
-
-            for op, txt, _ in hunk_lines:
-                if op in (' ', '-') and txt.strip():
-                    for line in lines:
-                        if (line.rstrip() == txt.strip().rstrip() and
-                                line.rstrip() != txt.rstrip()):
-                            return {
-                                'error': (
-                                    f'Context not found at line {hunk["old_start"]} — '
-                                    f'possible indentation/tabs/spaces mismatch{hint}. '
-                                    'Action: call read_file() to get the current file content, '
-                                    f'then reconstruct your patch from scratch.{read_hint}'
-                                )
-                            }
-                    break
-
+            # The hunk may already be applied: its own additions now sit
+            # between the context lines, so the pre-image can never match again.
+            if _find_already_applied(lines, hunk_lines, stated_pos) >= 0:
+                already_applied_hunks += 1
+                continue
             return {
-                'error': (
-                    f'Context not found for hunk at line {hunk["old_start"]} '
-                    f'(searched entire file{hint}). '
-                    'Action: call read_file() to get the current file content, '
-                    f'then reconstruct your patch from scratch.{read_hint}'
+                'error': _context_mismatch_report(
+                    lines, hunk_lines, stated_pos, hunk['old_start']
                 )
             }
 
@@ -548,6 +669,21 @@ def _apply_hunks_to_content(raw: str, patch_text: str) -> dict:
                         if op in (' ', '+')]
             trailing_newline = bool(new_side) and not new_side[-1][1]
 
+    applied = len(hunks) - already_applied_hunks
+    if applied == 0:
+        # Nothing to write: every hunk's post-image is already in the file.
+        return {
+            'result': 'success',
+            'content': raw,
+            'hunks_applied': 0,
+            'already_applied': True,
+            'already_applied_hunks': already_applied_hunks,
+            'message': (
+                f'All {len(hunks)} hunk(s) are already present in the file; '
+                'no change was needed.'
+            ),
+        }
+
     # Reconstruct file content.
     result = '\n'.join(lines)
     if trailing_newline and lines:
@@ -555,20 +691,23 @@ def _apply_hunks_to_content(raw: str, patch_text: str) -> dict:
     if crlf:
         result = result.replace('\n', '\r\n')
 
-    return {'result': 'success', 'content': result, 'hunks_applied': len(hunks)}
+    out = {'result': 'success', 'content': result, 'hunks_applied': applied}
+    if already_applied_hunks:
+        out['already_applied_hunks'] = already_applied_hunks
+        out['message'] = (
+            f'Applied {applied} hunk(s); {already_applied_hunks} were already '
+            'present in the file and were skipped.'
+        )
+    return out
 
 
 def apply_hunks(file_path: str, patch_text: str) -> dict:
     """
-    Pure-Python patch application. Used as fallback when the system `patch`
-    binary is unavailable.
+    Apply a unified diff to a file on the host filesystem.
 
-    Handles:
-    - Insertion-only hunks (@@ -N,0 +N,M @@) — inserts at stated position
-      without requiring any surrounding context.
-    - Context hunks — matched with ±50-line drift tolerance, trailing-whitespace-fuzzy.
-    - CRLF line endings — detected and preserved.
-    - Files without trailing newline.
+    The hunk engine lives in :func:`_apply_hunks_to_content`; this wrapper only
+    handles file existence, new-file creation, reading and writing, so the
+    host and sandboxed paths can never drift apart.
     """
     hunks = parse_hunks(patch_text)
     if not hunks:
@@ -589,121 +728,18 @@ def apply_hunks(file_path: str, patch_text: str) -> dict:
     except OSError as e:
         return {'error': str(e)}
 
-    # Detect CRLF and work with LF-normalized content internally.
-    crlf = '\r\n' in raw
-    content = raw.replace('\r\n', '\n')
+    result = _apply_hunks_to_content(raw, patch_text)
+    if 'error' in result:
+        return result
 
-    # Split into lines WITHOUT endings, tracking whether file ends with \n.
-    if content.endswith('\n'):
-        lines = content[:-1].split('\n')
-        trailing_newline = True
-    elif content:
-        lines = content.split('\n')
-        trailing_newline = False
-    else:
-        lines = []
-        trailing_newline = False
+    if not result.get('already_applied'):
+        try:
+            with open(file_path, 'w', encoding='utf-8', newline='') as f:
+                f.write(result['content'])
+        except OSError as e:
+            return {'error': str(e)}
 
-    offset = 0  # accumulated offset from previously applied hunks
-
-    for hunk in hunks:
-        hunk_lines = hunk['lines']
-
-        # ── Insertion-only hunk ────────────────────────────────────────────
-        if hunk['old_count'] == 0:
-            insert_pos = hunk['new_start'] - 1 + offset
-            insert_pos = max(0, min(insert_pos, len(lines)))
-            touches_eof = insert_pos == len(lines)
-            added = [(txt, no_newline) for op, txt, no_newline in hunk_lines
-                     if op == '+']
-            new_lines = [txt for txt, _ in added]
-            lines = lines[:insert_pos] + new_lines + lines[insert_pos:]
-            offset += len(new_lines)
-            if new_lines and touches_eof:
-                trailing_newline = not added[-1][1]
-            continue
-
-        # ── Context hunk: find matching position ──────────────────────────
-        stated_pos = hunk['old_start'] - 1 + offset
-        pos, match_hint = _find_hunk_pos(lines, hunk_lines, stated_pos, fuzzy=True)
-
-        if pos == -1:
-            # Build a helpful error message.
-            anchor = _find_first_anchor(lines, hunk_lines)
-            hint = f' (Hint: anchor found at line {anchor + 1})' if anchor >= 0 else ''
-            target_line = (anchor + 1) if anchor >= 0 else hunk['old_start']
-            read_offset = max(1, target_line - 20)
-            read_hint = f' Use read_file with offset={read_offset} to view content around line {target_line}.'
-
-            # Detect indentation mismatch specifically.
-            for op, txt, _ in hunk_lines:
-                if op in (' ', '-') and txt.strip():
-                    for line in lines:
-                        if (line.rstrip() == txt.strip().rstrip() and
-                                line.rstrip() != txt.rstrip()):
-                            return {
-                                'error': (
-                                    f'Context not found at line {hunk["old_start"]} — '
-                                    f'possible indentation/tabs/spaces mismatch{hint}. '
-                                    'Action: call read_file() to get the current file content, '
-                                    f'then reconstruct your patch from scratch.{read_hint}'
-                                )
-                            }
-                    break
-
-            return {
-                'error': (
-                    f'Context not found for hunk at line {hunk["old_start"]} '
-                    f'(searched entire file{hint}). '
-                    'Action: call read_file() to get the current file content, '
-                    f'then reconstruct your patch from scratch.{read_hint}'
-                )
-            }
-
-        # ── Apply the hunk ─────────────────────────────────────────────────
-        needs_unescape = match_hint == 'unescape'
-        needs_quote_norm = match_hint == 'quote_norm'
-        result_lines = []
-        file_idx = pos
-        for op, txt, _ in hunk_lines:
-            if op == ' ':
-                result_lines.append(lines[file_idx])
-                file_idx += 1
-            elif op == '-':
-                file_idx += 1
-            elif op == '+':
-                if needs_quote_norm:
-                    from backend.normalizer import normalize_code_quotes
-                    result_lines.append(normalize_code_quotes(txt))
-                elif needs_unescape:
-                    result_lines.append(_unescape_llm(txt))
-                else:
-                    result_lines.append(txt)
-
-        consumed = sum(1 for op, _, _ in hunk_lines if op in (' ', '-'))
-        produced = sum(1 for op, _, _ in hunk_lines if op in (' ', '+'))
-        touches_eof = pos + consumed == len(lines)
-        lines = lines[:pos] + result_lines + lines[pos + consumed:]
-        offset += produced - consumed
-        if touches_eof:
-            new_side = [(op, no_newline) for op, _, no_newline in hunk_lines
-                        if op in (' ', '+')]
-            trailing_newline = bool(new_side) and not new_side[-1][1]
-
-    # Reconstruct file content.
-    result = '\n'.join(lines)
-    if trailing_newline and lines:
-        result += '\n'
-    if crlf:
-        result = result.replace('\n', '\r\n')
-
-    try:
-        with open(file_path, 'w', encoding='utf-8', newline='') as f:
-            f.write(result)
-    except OSError as e:
-        return {'error': str(e)}
-
-    return {'result': 'success', 'hunks_applied': len(hunks)}
+    return {k: v for k, v in result.items() if k != 'content'}
 
 
 # ---------------------------------------------------------------------------
@@ -729,14 +765,20 @@ _LEGACY_FORMAT_WARNING = (
 )
 
 
-def _with_legacy_format_warning(result: dict, legacy_hunk_only: bool) -> dict:
-    if not legacy_hunk_only or result.get('result') != 'success':
+def _with_legacy_format_warning(result: dict, legacy_hunk_only: bool,
+                                header_warning: str = None) -> dict:
+    if result.get('result') != 'success':
+        return result
+    warnings = []
+    if legacy_hunk_only:
+        warnings.append(_LEGACY_FORMAT_WARNING)
+    if header_warning:
+        warnings.append(header_warning)
+    if not warnings:
         return result
     existing = result.get('warning')
-    result['warning'] = (
-        f'{existing} {_LEGACY_FORMAT_WARNING}' if existing
-        else _LEGACY_FORMAT_WARNING
-    )
+    combined = ' '.join(warnings)
+    result['warning'] = f'{existing} {combined}' if existing else combined
     return result
 
 
@@ -802,6 +844,7 @@ def execute(agent, args: dict) -> dict:
         line.startswith('diff --git ') for line in patch_text.splitlines()
     )
     legacy_hunk_only = not has_git_header and bool(parsed_hunks)
+    header_warning = None
     if legacy_hunk_only:
         creating_new = all(
             h['old_start'] == 0 and h['old_count'] == 0
@@ -815,6 +858,21 @@ def execute(agent, args: dict) -> dict:
             return {'error': f'Invalid Git unified diff: {e}'}
         creating_new = patch_info['is_new_file']
         declares_new_file = creating_new
+        if patch_info.get('header_recomputed'):
+            # Apply the repaired patch: the body, not the hand-written count,
+            # decides what the hunk contains. Context is still verified.
+            patch_text = patch_info['normalized_patch_text']
+            details = '; '.join(
+                'hunk at line {start}: old {d[old]} -> {a[old]}, '
+                'new {d[new]} -> {a[new]}'.format(
+                    start=item['old_start'], d=item['declared'], a=item['actual'])
+                for item in patch_info['header_recomputed']
+            )
+            header_warning = (
+                f'@@ header counts were recomputed from the hunk body '
+                f'({details}); write the header from `git diff` output or use '
+                'str_replace for hand-made edits.'
+            )
 
     # /_self/ path: always route to the agent's local directory on the evonic server.
     # Sub-agents inherit their parent's directory — use effective agent ID.
@@ -852,7 +910,7 @@ def execute(agent, args: dict) -> dict:
                         result['warning'] = _warn
                 except Exception:
                     pass
-        return _with_legacy_format_warning(result, legacy_hunk_only)
+        return _with_legacy_format_warning(result, legacy_hunk_only, header_warning)
 
     # Hint when path starts with _self/ but missing leading slash
     if agent_id and file_path and (file_path.startswith('_self/') or file_path == '_self'):
@@ -889,10 +947,14 @@ def execute(agent, args: dict) -> dict:
         if 'error' in wr:
             return {'error': wr['error']}
 
-        return _with_legacy_format_warning({
+        summary = {
             'result': 'success',
             'hunks_applied': result.get('hunks_applied', 0),
-        }, legacy_hunk_only)
+        }
+        for key in ('already_applied', 'already_applied_hunks', 'message'):
+            if key in result:
+                summary[key] = result[key]
+        return _with_legacy_format_warning(summary, legacy_hunk_only, header_warning)
 
     # When sandbox is enabled, the agent has a workplace, or run-as-user is
     # set, route file I/O through the execution backend (Docker container,
@@ -935,10 +997,14 @@ def execute(agent, args: dict) -> dict:
         if 'error' in wr:
             return {'error': wr['error']}
 
-        return _with_legacy_format_warning({
+        summary = {
             'result': 'success',
             'hunks_applied': result.get('hunks_applied', 0),
-        }, legacy_hunk_only)
+        }
+        for key in ('already_applied', 'already_applied_hunks', 'message'):
+            if key in result:
+                summary[key] = result[key]
+        return _with_legacy_format_warning(summary, legacy_hunk_only, header_warning)
 
     # No sandbox — direct host filesystem access (original behavior)
     workspace_root = None
@@ -962,7 +1028,7 @@ def execute(agent, args: dict) -> dict:
     if workspace_root and 'error' in result:
         result['error'] = result['error'].replace(workspace_root, '/workspace')
 
-    return _with_legacy_format_warning(result, legacy_hunk_only)
+    return _with_legacy_format_warning(result, legacy_hunk_only, header_warning)
 
 
 # ---------------------------------------------------------------------------

@@ -418,12 +418,12 @@ class TestGitPatchFormat:
             '+BETA\n'
         )
         info = validate_git_patch_format(patch)
-        assert info == {
-            'old_path': 'a/app.py',
-            'new_path': 'b/app.py',
-            'is_new_file': False,
-            'hunk_count': 1,
-        }
+        assert info['old_path'] == 'a/app.py'
+        assert info['new_path'] == 'b/app.py'
+        assert info['is_new_file'] is False
+        assert info['hunk_count'] == 1
+        assert info['header_recomputed'] == []
+        assert info['normalized_patch_text'] == patch
 
     def test_accepts_new_file_patch(self):
         patch = (
@@ -458,15 +458,6 @@ class TestGitPatchFormat:
             (
                 '@@ -1 +1 @@\n-old\n+new\n',
                 'Missing "diff --git',
-            ),
-            (
-                'diff --git a/a.txt b/a.txt\n'
-                '--- a/a.txt\n'
-                '+++ b/a.txt\n'
-                '@@ -1,2 +1,2 @@\n'
-                '-old\n'
-                '+new\n',
-                'Hunk line counts do not match',
             ),
             (
                 'diff --git a/a.txt b/a.txt\n'
@@ -706,14 +697,15 @@ def test_evonic_matches_git_apply_for_supported_text_patches(
     ('case_name', 'target_exists', 'patch_text'),
     [
         (
-            'bad-hunk-count',
+            'context-not-in-file',
             True,
             'diff --git a/sample.txt b/sample.txt\n'
             '--- a/sample.txt\n'
             '+++ b/sample.txt\n'
             '@@ -1,2 +1,2 @@\n'
             '-old\n'
-            '+new\n',
+            '+new\n'
+            ' missing\n',
         ),
         (
             'regular-patch-for-missing-file',
@@ -785,3 +777,265 @@ def test_legacy_hunk_only_is_an_intentional_git_apply_compatibility_exception(
     assert evonic_result['result'] == 'success'
     assert 'Legacy hunk-only patch accepted' in evonic_result['warning']
     assert evonic_target.read_text() == 'new\n'
+
+
+# ---------------------------------------------------------------------------
+# Idempotent application, mismatch diagnostics, and @@ header repair
+# ---------------------------------------------------------------------------
+
+BASE_FILE = (
+    "import os\n"
+    "\n"
+    "bp = Blueprint('evaluation', __name__)\n"
+    "\n"
+    "_ROOT = os.path.dirname(os.path.abspath(__file__))\n"
+    "\n"
+    "\n"
+    "@bp.route('/domains')\n"
+    "def domains():\n"
+    "    return 'ok'\n"
+)
+
+ADDED_BLOCK = [
+    "",
+    "def _model_display_name(model_name):",
+    '    """Resolve the display name from the stored upstream model_name.',
+    "",
+    "    Falls back to the raw value when the model is not in the registry.",
+    '    """',
+    "    if not model_name:",
+    "        return None",
+    "    try:",
+    "        rec = db.get_model_by_model_name(model_name)",
+    "        if rec and rec.get('name'):",
+    "            return rec['name']",
+    "    except Exception:",
+    "        pass",
+    "    return model_name",
+]
+
+INSERT_PATCH = (
+    "diff --git a/evaluation.py b/evaluation.py\n"
+    "--- a/evaluation.py\n"
+    "+++ b/evaluation.py\n"
+    "@@ -3,7 +3,22 @@\n"
+    " bp = Blueprint('evaluation', __name__)\n"
+    " \n"
+    " _ROOT = os.path.dirname(os.path.abspath(__file__))\n"
+    " \n"
+    + "".join("+" + line + "\n" for line in ADDED_BLOCK)
+    + " \n"
+    " @bp.route('/domains')\n"
+    " def domains():\n"
+)
+
+EXPECTED_FILE = (
+    "import os\n"
+    "\n"
+    "bp = Blueprint('evaluation', __name__)\n"
+    "\n"
+    "_ROOT = os.path.dirname(os.path.abspath(__file__))\n"
+    "\n"
+    + "".join(line + "\n" for line in ADDED_BLOCK)
+    + "\n"
+    "@bp.route('/domains')\n"
+    "def domains():\n"
+    "    return 'ok'\n"
+)
+
+
+class TestIdempotentApply:
+    def test_second_apply_is_a_noop(self, tmp_path):
+        target = tmp_path / 'evaluation.py'
+        target.write_text(BASE_FILE, encoding='utf-8')
+
+        first = execute(
+            {'sandbox_enabled': 0, 'safety_checker_enabled': 0},
+            {'file_path': str(target), 'patch': INSERT_PATCH},
+        )
+        assert first['result'] == 'success'
+        assert first['hunks_applied'] == 1
+        assert 'already_applied' not in first
+        applied_bytes = target.read_bytes()
+        assert target.read_text(encoding='utf-8') == EXPECTED_FILE
+
+        second = execute(
+            {'sandbox_enabled': 0, 'safety_checker_enabled': 0},
+            {'file_path': str(target), 'patch': INSERT_PATCH},
+        )
+        assert second['result'] == 'success'
+        assert second['hunks_applied'] == 0
+        assert second['already_applied'] is True
+        assert 'already' in second['message']
+        assert target.read_bytes() == applied_bytes
+
+    def test_already_applied_patch_when_change_pre_exists(self, tmp_path):
+        """The opung case: the file already contains the inserted function."""
+        target = tmp_path / 'evaluation.py'
+        target.write_text(EXPECTED_FILE, encoding='utf-8')
+
+        result = execute(
+            {'sandbox_enabled': 0, 'safety_checker_enabled': 0},
+            {'file_path': str(target), 'patch': INSERT_PATCH},
+        )
+        assert result['result'] == 'success', result
+        assert result['already_applied'] is True
+        assert target.read_text(encoding='utf-8') == EXPECTED_FILE
+
+    def test_duplicate_insertion_only_hunk_is_a_noop(self):
+        p = make_file('alpha\nbeta\n')
+        patch = '@@ -2,0 +3,1 @@\n+inserted\n'
+        first = apply_patch(p, patch)
+        assert first['result'] == 'success'
+        assert read_file(p) == 'alpha\nbeta\ninserted\n'
+
+        second = apply_patch(p, patch)
+        assert second['result'] == 'success'
+        assert second['hunks_applied'] == 0
+        assert second['already_applied'] is True
+        assert read_file(p) == 'alpha\nbeta\ninserted\n'
+
+    def test_new_insertion_still_applies_after_a_duplicate(self):
+        p = make_file('alpha\nbeta\ninserted\n')
+        patch = '@@ -2,0 +3,1 @@\n+inserted\n@@ -3,0 +4,1 @@\n+fresh\n'
+        result = apply_patch(p, patch)
+        assert result['result'] == 'success'
+        assert result['hunks_applied'] == 1
+        assert result['already_applied_hunks'] == 1
+        assert read_file(p) == 'alpha\nbeta\ninserted\nfresh\n'
+
+    def test_mixed_hunks_report_counts(self):
+        p = make_file('alpha\nmid\nbeta\n')
+        combined = (
+            'diff --git a/f.txt b/f.txt\n'
+            '--- a/f.txt\n'
+            '+++ b/f.txt\n'
+            '@@ -1,2 +1,3 @@\n'
+            ' alpha\n'
+            '+mid\n'
+            ' beta\n'
+            '@@ -3,0 +4,1 @@\n'
+            '+tail\n'
+        )
+        result = apply_patch(p, combined)
+        assert result['result'] == 'success', result
+        assert result['hunks_applied'] == 1
+        assert result['already_applied_hunks'] == 1
+        assert read_file(p) == 'alpha\nmid\nbeta\ntail\n'
+
+
+class TestMismatchDiagnostics:
+    def test_report_names_the_divergent_line(self, tmp_path):
+        target = tmp_path / 'f.py'
+        target.write_text(
+            'alpha\n'
+            'beta\n'
+            'gamma changed\n'
+            'delta\n',
+            encoding='utf-8',
+        )
+        patch = (
+            'diff --git a/f.py b/f.py\n'
+            '--- a/f.py\n'
+            '+++ b/f.py\n'
+            '@@ -1,4 +1,4 @@\n'
+            ' alpha\n'
+            '-beta\n'
+            '+BETA\n'
+            ' gamma\n'
+            ' delta\n'
+        )
+        result = execute(
+            {'sandbox_enabled': 0, 'safety_checker_enabled': 0},
+            {'file_path': str(target), 'patch': patch},
+        )
+        assert 'error' in result, result
+        message = result['error']
+        assert 'expected:' in message
+        assert 'actual  :' in message
+        assert 'gamma changed' in message or 'gamma' in message
+        assert 'str_replace' in message
+        assert 'reconstruct your patch' not in message
+        assert target.read_text(encoding='utf-8').startswith('alpha\nbeta\n')
+
+    def test_report_includes_file_window_with_line_numbers(self, tmp_path):
+        target = tmp_path / 'f.py'
+        target.write_text('alpha\nbeta\ngamma\n', encoding='utf-8')
+        patch = (
+            'diff --git a/f.py b/f.py\n'
+            '--- a/f.py\n'
+            '+++ b/f.py\n'
+            '@@ -1,3 +1,3 @@\n'
+            ' alpha\n'
+            ' beta\n'
+            '-gamma2\n'
+            '+GAMMA\n'
+            ' delta2\n'
+        )
+        result = execute(
+            {'sandbox_enabled': 0, 'safety_checker_enabled': 0},
+            {'file_path': str(target), 'patch': patch},
+        )
+        assert 'error' in result, result
+        assert 'File lines ' in result['error']
+        assert '  1 | alpha' in result['error']
+
+
+class TestHeaderRepair:
+    def test_validate_recomputes_counts_from_body(self):
+        patch = (
+            'diff --git a/a.txt b/a.txt\n'
+            '--- a/a.txt\n'
+            '+++ b/a.txt\n'
+            '@@ -1,2 +1,2 @@\n'
+            '-old\n'
+            '+new\n'
+        )
+        info = validate_git_patch_format(patch)
+        assert info['hunk_count'] == 1
+        assert info['header_recomputed'] == [{
+            'old_start': 1,
+            'new_start': 1,
+            'declared': {'old': 2, 'new': 2},
+            'actual': {'old': 1, 'new': 1},
+        }]
+        assert '@@ -1,1 +1,1 @@' in info['normalized_patch_text']
+
+    def test_execute_applies_miscounted_patch_with_warning(self, tmp_path):
+        target = tmp_path / 'a.txt'
+        target.write_text('old\n', encoding='utf-8')
+        patch = (
+            'diff --git a/a.txt b/a.txt\n'
+            '--- a/a.txt\n'
+            '+++ b/a.txt\n'
+            '@@ -1,2 +1,2 @@\n'
+            '-old\n'
+            '+new\n'
+        )
+        result = execute(
+            {'sandbox_enabled': 0, 'safety_checker_enabled': 0},
+            {'file_path': str(target), 'patch': patch},
+        )
+        assert result['result'] == 'success', result
+        assert 'recomputed' in result['warning']
+        assert target.read_text(encoding='utf-8') == 'new\n'
+
+    def test_miscounted_header_end_to_end(self, tmp_path):
+        target = tmp_path / 'f.txt'
+        target.write_text('one\ntwo\nthree\n', encoding='utf-8')
+        patch = (
+            'diff --git a/f.txt b/f.txt\n'
+            '--- a/f.txt\n'
+            '+++ b/f.txt\n'
+            '@@ -2,3 +2,3 @@\n'
+            ' two\n'
+            '-three\n'
+            '+THREE\n'
+        )
+        result = execute(
+            {'sandbox_enabled': 0, 'safety_checker_enabled': 0},
+            {'file_path': str(target), 'patch': patch},
+        )
+        assert result['result'] == 'success', result
+        assert 'recomputed' in result['warning']
+        assert target.read_text(encoding='utf-8') == 'one\ntwo\nTHREE\n'

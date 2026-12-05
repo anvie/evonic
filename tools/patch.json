@@ -4,7 +4,7 @@
   "description": "Apply a text patch; complete git diff is canonical and legacy hunk-only input remains compatible.",
   "function": {
     "name": "patch",
-    "description": "Apply a text patch to a tracked, untracked, or new file without requiring a Git repository. Prefer complete single-file git diff format; legacy hunk-only input is also accepted.",
+    "description": "Apply a text patch to a tracked, untracked, or new file without requiring a Git repository. Prefer complete single-file git diff format; legacy hunk-only input is also accepted. Safe to retry: a hunk whose change is already present is reported as success with already_applied instead of failing, and @@ header counts that disagree with the hunk body are recomputed with a warning.",
     "parameters": {
       "type": "object",
       "properties": {
