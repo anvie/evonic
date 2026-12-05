@@ -46,7 +46,7 @@
                         Run <a id="run-id-link" href="/history/{{ status.run_info.run_id if status.run_info else status.run_id if status.run_id else '' }}" class="{{ 'pointer-events-none' if status.status != 'completed' else '' }}"><code id="run-id-code" class="bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded {{ 'text-indigo-600 dark:text-indigo-400 hover:text-indigo-800 dark:hover:text-indigo-300 cursor-pointer' if status.status == 'completed' else 'text-gray-600 dark:text-gray-300' }}">#{{ status.run_info.run_id if status.run_info else status.run_id if status.run_id else '' }}</code></a>
                     </span>
                     <span id="model-display" class="text-gray-500 dark:text-gray-400 text-xs{{ '' if (status.run_info and status.run_info.model_name) else ' hidden' }}">
-                        <strong id="model-name-text" class="text-indigo-500 font-medium">{{ status.run_info.model_name if status.run_info and status.run_info.model_name else '' }}</strong>
+                        <strong id="model-name-text" class="text-indigo-500 font-medium">{{ (status.run_info.display_name if status.run_info and status.run_info.display_name else '') or (status.run_info.model_name if status.run_info and status.run_info.model_name else '') }}</strong>
                     </span>
                 </div>
                 <!-- "View History" moved to subnav tabs -->
@@ -143,7 +143,7 @@
 
 <!-- Shared JS -->
 <script src="{{ url_for('static', filename='js/eval-matrix.js') }}?v=6"></script>
-<script src="{{ url_for('static', filename='js/run-card.js') }}?v=7"></script>
+<script src="{{ url_for('static', filename='js/run-card.js') }}?v=8"></script>
 <script src="{{ url_for('static', filename='js/test-modal.js') }}?v=3"></script>
 <script src="{{ url_for('static', filename='js/training-data.js') }}?v=3"></script>
 
@@ -343,6 +343,7 @@ function saveState(data) {
     const state = {
         run_id: data.run_id,
         model_name: data.model_name,
+        model_display_name: data.model_display_name,
         status: data.status,
         domains: data.domains,
         tok_per_sec: data.tok_per_sec,
@@ -378,8 +379,9 @@ function loadSavedState() {
                     showClearButton(true);
                 }
             }
-            if (state.model_name) {
-                document.getElementById('model-name-text').textContent = state.model_name;
+            const displayName = state.model_display_name || state.model_name;
+            if (displayName) {
+                document.getElementById('model-name-text').textContent = displayName;
                 document.getElementById('model-display').classList.remove('hidden');
             }
             if (state.run_id) {
@@ -703,9 +705,10 @@ function updateStatus() {
         updateProgress(data);
         updateStatusIndicator(data.status);
         
-        // Update model name display
-        if (data.model_name) {
-            document.getElementById('model-name-text').textContent = data.model_name;
+        // Update model name display (prefer the model's display name over the upstream model id)
+        const displayName = data.model_display_name || data.model_name;
+        if (displayName) {
+            document.getElementById('model-name-text').textContent = displayName;
             document.getElementById('model-display').classList.remove('hidden');
         }
         // Update run ID display

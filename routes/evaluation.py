@@ -13,6 +13,22 @@ evaluation_bp = Blueprint('evaluation', __name__)
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+def _model_display_name(model_name):
+    """Resolve the model's display name from the stored upstream model_name.
+
+    Falls back to the raw value when the model is not in the registry.
+    """
+    if not model_name:
+        return None
+    try:
+        rec = db.get_model_by_model_name(model_name)
+        if rec and rec.get('name'):
+            return rec['name']
+    except Exception:
+        pass
+    return model_name
+
+
 @evaluation_bp.route('/evaluate/domains')
 def evaluate_domains():
     """Domains management page"""
@@ -124,6 +140,10 @@ def evaluate():
                     "error_message": None
                 }
 
+    # Show the model's display name (registry 'name') instead of the upstream model id
+    if status.get('run_info') and status['run_info'].get('model_name'):
+        status['run_info']['display_name'] = _model_display_name(status['run_info']['model_name'])
+
     # Get enabled domains for the test matrix
     domains = [d for d in test_manager.list_domains() if d.get('enabled', True)]
     domain_ids = [d['id'] for d in domains]
@@ -143,6 +163,8 @@ def evaluate():
 def api_status():
     """Get evaluation status"""
     status = evaluation_engine.get_status()
+    if status.get('run_info') and status['run_info'].get('model_name'):
+        status['model_display_name'] = _model_display_name(status['run_info']['model_name'])
     return jsonify(status)
 
 
@@ -251,6 +273,7 @@ def api_test_matrix():
     """Get test matrix for current run"""
     run_id = request.args.get('run_id', type=int)
     matrix = evaluation_engine.get_test_matrix(run_id)
+    matrix['model_display_name'] = _model_display_name(matrix.get('model_name'))
     return jsonify(matrix)
 
 
@@ -390,6 +413,7 @@ def api_summary(run_id):
             'success': True,
             'run_id': run_id,
             'model_name': run_info.get('model_name'),
+            'model_display_name': _model_display_name(run_info.get('model_name')),
             'completed_at': run_info.get('completed_at') or run_info.get('started_at'),
             'by_domain': by_domain,
             'tests': tests,

@@ -68,8 +68,9 @@
         var heat = testList.length ? '<div class="rc-heat">' + rows + '<div class="rc-legend">' + legend + '</div></div>' : '';
 
         var date = fmtDate(data.completed_at);
+        var modelName = data.model_display_name || data.model_name || 'default';
         return '<div class="rc rc-' + verdict.key + '">' +
-            '<div class="rc-top"><div class="rc-who"><span class="rc-model" title="' + esc(data.model_name) + '">' + esc(data.model_name || 'default') +
+            '<div class="rc-top"><div class="rc-who"><span class="rc-model" title="' + esc(modelName) + '">' + esc(modelName) +
             '</span><span class="rc-meta">' + [data.run_id ? 'Run #' + esc(data.run_id) : '', date].filter(Boolean).join(' · ') + '</span></div>' +
             '<span class="rc-verdict">' + verdict.label + '</span></div>' +
             '<div class="rc-hero"><div><span class="rc-label">Total points</span><span class="rc-points">' + fmtPts(data.score || 0) + '</span></div>' +
