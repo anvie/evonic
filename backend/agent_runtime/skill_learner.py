@@ -195,6 +195,32 @@ def _learn(agent: dict, session_id: str, external_user_id: str, user_request: st
               "No learned skill was needed for this task.", stage='none')
 
 
+def _is_monitor_turn(payload: dict, agent_id: str, session_id: str) -> bool:
+    """True when this turn was started (or injected) by a monitor notification.
+
+    Precise plumbing first: ``trigger_metadata`` carries the monitor id/state on
+    turns a monitor initiated. Then two defensive fallbacks that cover monitor
+    notifications injected into an already-running turn — the last user chatlog
+    entry carries ``metadata.monitor_id``, or its content begins with the
+    notifier's ``[MONITOR]`` prefix. All lookups are exception-safe.
+    """
+    trigger_meta = payload.get('trigger_metadata')
+    if isinstance(trigger_meta, dict) and trigger_meta.get('monitor_id'):
+        return True
+    try:
+        from models.chatlog import chatlog_manager
+        last_user = chatlog_manager.get(agent_id, session_id).get_last_entry(
+            types=frozenset({'user'}))
+    except Exception:
+        return False
+    last_user = last_user or {}
+    meta = last_user.get('metadata')
+    if isinstance(meta, dict) and meta.get('monitor_id'):
+        return True
+    content = last_user.get('content') or ''
+    return isinstance(content, str) and content.startswith('[MONITOR]')
+
+
 def on_turn_complete(event: dict) -> None:
     payload = event.get('payload') or event
     agent_id = payload.get('agent_id')
@@ -216,6 +242,11 @@ def on_turn_complete(event: dict) -> None:
         if is_oneshot_external_id(external_user_id) or is_memory_blocked(session_id):
             return
     except Exception:
+        return
+
+    # Monitor-initiated turns must never run the reviewer: no decision LLM call,
+    # no skill write, no status note, and no cooldown consumption.
+    if _is_monitor_turn(payload, agent_id, session_id):
         return
 
     # The agent edited a learned skill itself during the turn: report it.

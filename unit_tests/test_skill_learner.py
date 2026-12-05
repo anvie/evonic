@@ -19,6 +19,19 @@ class InlineThread:
         self._target()
 
 
+class _FakeChatlogManager:
+    """Stub for ``models.chatlog.chatlog_manager`` returning a fixed last entry."""
+
+    def __init__(self, last_entry=None):
+        self._last_entry = last_entry
+
+    def get(self, agent_id, session_id):
+        return self
+
+    def get_last_entry(self, types=None):
+        return self._last_entry
+
+
 @pytest.fixture
 def learner(monkeypatch):
     """Wire the learner to fakes; returns a dict the test can inspect and steer."""
@@ -73,6 +86,46 @@ def test_cooldown_blocks_a_second_run(learner):
     skill_learner.on_turn_complete(_event())
     skill_learner.on_turn_complete(_event())
     assert len(learner["learned"]) == 1
+
+
+def test_monitor_triggered_turn_is_skipped(learner):
+    skill_learner.on_turn_complete(_event(
+        trigger_metadata={"monitor_id": "mon-1", "monitor_state": "fired"}))
+    assert learner["learned"] == []
+    assert learner["notes"] == []
+
+
+def test_monitor_injected_user_entry_is_skipped(learner, monkeypatch):
+    monkeypatch.setattr("models.chatlog.chatlog_manager", _FakeChatlogManager(
+        {"content": "hello", "metadata": {"monitor_id": "mon-1"}}))
+    skill_learner.on_turn_complete(_event())
+    assert learner["learned"] == []
+    assert learner["notes"] == []
+
+
+def test_monitor_content_fallback_is_skipped(learner, monkeypatch):
+    monkeypatch.setattr("models.chatlog.chatlog_manager", _FakeChatlogManager(
+        {"content": "[MONITOR] Monitor fired on dl_spark.log", "metadata": {}}))
+    skill_learner.on_turn_complete(_event())
+    assert learner["learned"] == []
+    assert learner["notes"] == []
+
+
+def test_skipped_monitor_turn_does_not_consume_cooldown(learner):
+    skill_learner.on_turn_complete(_event(
+        trigger_metadata={"monitor_id": "mon-1", "monitor_state": "fired"}))
+    assert learner["learned"] == []
+    skill_learner.on_turn_complete(_event())
+    assert len(learner["learned"]) == 1
+
+
+def test_user_request_is_passed_into_learn(learner, monkeypatch):
+    monkeypatch.setattr("models.chatlog.chatlog_manager", _FakeChatlogManager(
+        {"content": "make a pdf", "metadata": {}}))
+    skill_learner.on_turn_complete(_event())
+    assert len(learner["learned"]) == 1
+    # _learn signature: (agent, session_id, external_user_id, user_request, tool_trace, response)
+    assert learner["learned"][0][3] == "make a pdf"
 
 
 def test_inline_edit_of_a_learned_skill_is_reported(learner):

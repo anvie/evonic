@@ -478,6 +478,10 @@ class SessionContext:
     channel_id: Optional[str] = None
     session_db_agent_id: Optional[str] = None
     turn_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    # Metadata of the message that caused this turn. Monitor notifications
+    # carry ``monitor_id`` / ``monitor_state`` here so the learner can skip
+    # monitor-initiated turns.
+    trigger_metadata: Dict[str, Any] = field(default_factory=dict)
 
 
 class _QueueTask:
@@ -1905,7 +1909,8 @@ class AgentRuntime:
                 agent_id, session_id, buffer_seconds,
             )
             task = _QueueTask(agent, SessionContext(session_id, external_user_id, channel_id,
-                                                    session_db_agent_id=db_agent_id if is_subagent else None),
+                                                    session_db_agent_id=db_agent_id if is_subagent else None,
+                                                    trigger_metadata=meta),
                               send_via_channel=True)
             self._mark_task_queued(task)
             timer = threading.Timer(buffer_seconds, self._enqueue_buffered, args=(task,))
@@ -1938,7 +1943,8 @@ class AgentRuntime:
                 agent_id, session_id, external_user_id,
             )
             task = _QueueTask(agent, SessionContext(session_id, external_user_id, channel_id,
-                                                    session_db_agent_id=db_agent_id if is_subagent else None),
+                                                    session_db_agent_id=db_agent_id if is_subagent else None,
+                                                    trigger_metadata=meta),
                               send_via_channel=False)
             self._put_task(task)
             return {
@@ -1950,7 +1956,8 @@ class AgentRuntime:
 
         # No buffering — queue immediately and wait for result
         task = _QueueTask(agent, SessionContext(session_id, external_user_id, channel_id,
-                                                session_db_agent_id=db_agent_id if is_subagent else None),
+                                                session_db_agent_id=db_agent_id if is_subagent else None,
+                                                trigger_metadata=meta),
                           send_via_channel=bool(channel_id))
         self._put_task(task)
         task.event.wait()
@@ -2066,6 +2073,7 @@ class AgentRuntime:
                     'is_error': True,
                     'thinking_duration': _err_dur,
                     'turn_id': ctx.turn_id,
+                    'trigger_metadata': ctx.trigger_metadata,
                 })
             result = {
                 "response": "An unexpected error occurred. Please try again.",
@@ -2116,6 +2124,7 @@ class AgentRuntime:
                 next_ctx = SessionContext(
                     ctx.session_id, ctx.external_user_id, ctx.channel_id,
                     ctx.session_db_agent_id,
+                    trigger_metadata=ctx.trigger_metadata,
                 )
                 task = _QueueTask(agent, next_ctx, send_via_channel=bool(ctx.channel_id))
                 self._put_task(task)
@@ -2185,6 +2194,7 @@ class AgentRuntime:
             'is_error': True,
             'thinking_duration': 0,
             'message_id': message_id,
+            'trigger_metadata': ctx.trigger_metadata,
         })
         return {'response': reply, 'tool_trace': [], 'error': True}
 
@@ -3039,6 +3049,7 @@ class AgentRuntime:
             'thinking_duration': round(time.time() - _inner_turn_start, 1),
             'turn_id': ctx.turn_id,
             'message_id': response_message_id,
+            'trigger_metadata': ctx.trigger_metadata,
         })
 
         return result
