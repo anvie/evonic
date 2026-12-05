@@ -3,6 +3,7 @@ Kanban search tasks tool — list tasks on the board.
 """
 
 from plugins.kanban.db import kanban_db
+from ._args import as_text
 
 
 def _is_task_id(value: str) -> bool:
@@ -11,9 +12,9 @@ def _is_task_id(value: str) -> bool:
 
 
 def execute(agent: dict, args: dict) -> dict:
-    status_filter = args.get('status', '').strip() or None
-    query = args.get('query', '').strip() or None
-    assignee_filter = args.get('assignee', '').strip() or None
+    status_filter = as_text(args.get('status')) or None
+    query = as_text(args.get('query')) or None
+    assignee_filter = as_text(args.get('assignee')) or None
     limit = args.get('limit', 20)
     if not isinstance(limit, int) or limit < 1:
         limit = 1

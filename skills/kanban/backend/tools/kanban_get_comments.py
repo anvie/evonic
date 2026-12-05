@@ -3,10 +3,11 @@ Kanban get comments tool — retrieve paginated comments for a task.
 """
 
 from plugins.kanban.db import kanban_db
+from ._args import as_task_id
 
 
 def execute(agent: dict, args: dict) -> dict:
-    task_id = args.get('task_id', '').strip()
+    task_id = as_task_id(args.get('task_id'))
     if not task_id:
         return {
             'status': 'error',

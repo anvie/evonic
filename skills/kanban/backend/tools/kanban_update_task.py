@@ -13,6 +13,7 @@ Permission is controlled by setting 'kanban:edit_task_super_only':
 import re
 from datetime import datetime, timezone
 from plugins.kanban.db import kanban_db
+from ._args import as_task_id, as_text
 
 
 def _is_subagent_of(assignee_id: str, agent_id: str) -> bool:
@@ -27,7 +28,7 @@ def _now():
 
 def execute(agent: dict, args: dict) -> dict:
     agent_id = agent.get('id', '')
-    task_id = args.get('task_id', '').strip().lstrip('#')
+    task_id = as_task_id(args.get('task_id'))
     new_status = args.get('status')
     new_assignee = args.get('assignee')
     new_title = args.get('title')
@@ -69,7 +70,7 @@ def execute(agent: dict, args: dict) -> dict:
         parent_id = agent.get('parent_id', '')
         task_assignee = task.get('assignee')
         # An unassigned task may only start when this request also assigns it.
-        claimed_assignee = new_assignee.strip() if new_assignee else ''
+        claimed_assignee = as_text(new_assignee)
         if not task_assignee and not claimed_assignee:
             return {
                 'status': 'error',

@@ -4,6 +4,7 @@ Kanban add comment tool — log progress notes on a kanban task.
 
 import re
 from plugins.kanban.db import kanban_db
+from ._args import as_task_id, as_text
 
 
 def _is_subagent_of(assignee_id: str, agent_id: str) -> bool:
@@ -14,8 +15,8 @@ def _is_subagent_of(assignee_id: str, agent_id: str) -> bool:
 
 def execute(agent: dict, args: dict) -> dict:
     agent_id = agent.get('id', '')
-    task_id = args.get('task_id', '').strip().lstrip('#')
-    content = args.get('content', '').strip()
+    task_id = as_task_id(args.get('task_id'))
+    content = as_text(args.get('content'))
 
     if not task_id:
         return {'status': 'error', 'message': 'task_id is required'}

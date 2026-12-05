@@ -14,10 +14,11 @@ Permission model:
 """
 
 from plugins.kanban.db import kanban_db
+from ._args import as_task_id
 
 
 def execute(agent: dict, args: dict) -> dict:
-    task_id = args.get('task_id', '').strip().lstrip('#')
+    task_id = as_task_id(args.get('task_id'))
 
     if not task_id:
         return {'status': 'error', 'message': 'task_id is required'}

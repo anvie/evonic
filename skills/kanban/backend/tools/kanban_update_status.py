@@ -5,6 +5,7 @@ Kanban update status tool — move a task to in-progress or done.
 import re
 from datetime import datetime, timezone
 from plugins.kanban.db import kanban_db
+from ._args import as_task_id, as_text
 
 
 def _is_subagent_of(assignee_id: str, agent_id: str) -> bool:
@@ -19,8 +20,8 @@ def _now():
 
 def execute(agent: dict, args: dict) -> dict:
     agent_id = agent.get('id', '')
-    task_id = args.get('task_id', '').strip().lstrip('#')
-    new_status = args.get('status', '').strip()
+    task_id = as_task_id(args.get('task_id'))
+    new_status = as_text(args.get('status'))
 
     if not task_id:
         return {'status': 'error', 'message': 'task_id is required'}

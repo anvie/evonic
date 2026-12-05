@@ -9,6 +9,7 @@ Permission is controlled by setting 'kanban:create_task_super_only':
 import re
 from datetime import datetime, timezone
 from plugins.kanban.db import kanban_db
+from ._args import as_text
 
 
 def _is_subagent_of(assignee_id: str, agent_id: str) -> bool:
@@ -36,16 +37,16 @@ def execute(agent: dict, args: dict) -> dict:
             'message': 'You are not authorized to create tasks. Only the super agent can create tasks.'
         }
 
-    title = (args.get('title') or '').strip()
+    title = as_text(args.get('title'))
     if not title:
         return {'status': 'error', 'message': 'title is required'}
 
-    description = (args.get('description') or '').strip()
-    priority = (args.get('priority') or 'low').strip().lower()
+    description = as_text(args.get('description'))
+    priority = (as_text(args.get('priority')) or 'low').lower()
     if priority not in ('low', 'medium', 'high'):
         return {'status': 'error', 'message': "priority must be 'low', 'medium', or 'high'"}
 
-    assignee = (args.get('assignee') or '').strip() or None
+    assignee = as_text(args.get('assignee')) or None
 
     # Regular agents cannot assign tasks to super agents
     if assignee and not agent.get('is_super'):
