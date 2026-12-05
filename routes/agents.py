@@ -2124,8 +2124,12 @@ def api_chat_session_models(agent_id):
         except (ValueError, TypeError):
             data = {}
         override_id = data.get('model_override_id') if isinstance(data, dict) else None
-    primary = db.get_agent_model(agent_id)
-    agent = db.get_agent(agent_id) or {}
+    from backend.subagent_manager import subagent_manager
+    sub_cfg = subagent_manager.get(agent_id)
+    primary = _rowless_agent_model(agent_id, sub_cfg) if sub_cfg else db.get_agent_model(agent_id)
+    # In-memory agents have no row; their config carries the model/fallback
+    # inherited from the parent at spawn time.
+    agent = sub_cfg or db.get_agent(agent_id) or {}
     fallback = db.get_model_by_id(agent['fallback_model_id']) if agent.get('fallback_model_id') else None
     providers = {p['id']: p.get('name', p['id']) for p in db.get_providers()}
     models = []
@@ -2153,7 +2157,8 @@ def api_chat_set_session_model(agent_id):
     model_id = body.get('model_id') or None
     if not session_id:
         return jsonify({'success': False, 'error': 'session_id is required'}), 400
-    if not db.get_agent(agent_id):
+    from backend.subagent_manager import subagent_manager
+    if not db.get_agent(agent_id) and not subagent_manager.is_subagent(agent_id):
         return jsonify({'success': False, 'error': 'Agent not found'}), 404
     if model_id:
         m = db.get_model_by_id(model_id)
@@ -2172,6 +2177,32 @@ def api_chat_set_session_model(agent_id):
         data.pop('model_override_id', None)
     db.upsert_session_state(session_id, _json.dumps(data), agent_id=agent_id)
     return jsonify({'success': True, 'override_id': model_id})
+
+
+def _rowless_agent_model(agent_id: str, cfg: Dict[str, Any]):
+    """Primary model row an in-memory (row-less) agent actually runs with.
+
+    Sub-agents, explorers and simulations have no ``agents`` row, so
+    ``db.get_agent_model`` falls back to the global default model and would
+    mislabel the Agent State badge. Mirror the runtime's resolution: explorers
+    and simulations use their configured model, while a normal sub-agent
+    inherits the parent's model copied into its config at spawn time.
+    """
+    from backend.agent_runtime import explorer as _explorer
+    from backend.agent_runtime import simulation_spec as _sim
+    if _explorer.is_explorer(cfg):
+        return _explorer.primary_model(cfg) or db.get_agent_model(agent_id)
+    if _sim.is_simulation(cfg):
+        return _sim.model(cfg, agent_id) or db.get_agent_model(agent_id)
+    model_id = cfg.get('model_id')
+    if model_id:
+        model = db.get_model_by_id(model_id)
+        if model:
+            return model
+    parent_id = cfg.get('parent_id')
+    if parent_id and parent_id != agent_id:
+        return db.get_agent_model(parent_id)
+    return db.get_agent_model(agent_id)
 
 
 @agents_bp.route('/api/agents/<agent_id>/chat/state', methods=['GET'])
@@ -2258,8 +2289,8 @@ def api_chat_agent_state(agent_id):
                 'is_fallback': True,
                 'id': fb_id,
             }
-        if _is_explorer:
-            prim_model = _explorer.primary_model(_sub_cfg) or db.get_agent_model(agent_id)
+        if _sub_cfg is not None:
+            prim_model = _rowless_agent_model(agent_id, _sub_cfg)
         else:
             prim_model = db.get_agent_model(agent_id)
         if prim_model:
@@ -2320,10 +2351,10 @@ def api_chat_agent_state(agent_id):
                     'Unable to build CMP state payload for agent_id=%s session_id=%s',
                     agent_id, session_id)
                 payload['cmp_error'] = 'CMP details are temporarily unavailable.'
-    elif _is_explorer:
-        # Minimal state, but still surface the explorer's model badge.
+    elif _sub_cfg is not None:
+        # Minimal state, but still surface the in-memory agent's model badge.
         payload = {
-            'mode': 'execute',
+            'mode': 'execute' if _is_explorer else None,
             'active_model': _resolve_active_model(),
             'loaded_skills': loaded_skills,
         }
