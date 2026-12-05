@@ -105,6 +105,15 @@ def test_monitor_injected_user_entry_is_skipped(learner, monkeypatch):
 
 def test_monitor_content_fallback_is_skipped(learner, monkeypatch):
     monkeypatch.setattr("models.chatlog.chatlog_manager", _FakeChatlogManager(
+        {"content": "[SYSTEM/MONITOR] Monitor fired on dl_spark.log", "metadata": {}}))
+    skill_learner.on_turn_complete(_event())
+    assert learner["learned"] == []
+    assert learner["notes"] == []
+
+
+def test_legacy_monitor_prefix_fallback_is_skipped(learner, monkeypatch):
+    # Entries stored before the tag was renamed to [SYSTEM/MONITOR].
+    monkeypatch.setattr("models.chatlog.chatlog_manager", _FakeChatlogManager(
         {"content": "[MONITOR] Monitor fired on dl_spark.log", "metadata": {}}))
     skill_learner.on_turn_complete(_event())
     assert learner["learned"] == []

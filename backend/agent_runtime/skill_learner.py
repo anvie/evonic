@@ -202,7 +202,8 @@ def _is_monitor_turn(payload: dict, agent_id: str, session_id: str) -> bool:
     turns a monitor initiated. Then two defensive fallbacks that cover monitor
     notifications injected into an already-running turn — the last user chatlog
     entry carries ``metadata.monitor_id``, or its content begins with the
-    notifier's ``[MONITOR]`` prefix. All lookups are exception-safe.
+    notifier's ``[SYSTEM/MONITOR]`` prefix (``[MONITOR]`` is accepted too, for
+    entries stored before the tag was renamed). All lookups are exception-safe.
     """
     trigger_meta = payload.get('trigger_metadata')
     if isinstance(trigger_meta, dict) and trigger_meta.get('monitor_id'):
@@ -218,7 +219,10 @@ def _is_monitor_turn(payload: dict, agent_id: str, session_id: str) -> bool:
     if isinstance(meta, dict) and meta.get('monitor_id'):
         return True
     content = last_user.get('content') or ''
-    return isinstance(content, str) and content.startswith('[MONITOR]')
+    if not isinstance(content, str):
+        return False
+    # Current tag is "[SYSTEM/MONITOR]"; "[MONITOR]" covers older stored entries.
+    return content.startswith('[SYSTEM/MONITOR]') or content.startswith('[MONITOR]')
 
 
 def on_turn_complete(event: dict) -> None:

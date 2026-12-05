@@ -510,7 +510,9 @@ def _notify(action_config: dict, state: str, detail: str, tail: str = "") -> Non
         from backend.agent_runtime.notifier import notify_agent
         notify_agent(
             agent_id=action_config.get("agent_id"),
-            tag="MONITOR",
+            # "[SYSTEM/MONITOR]" makes the chat UI render the notification with
+            # system styling instead of the indigo user bubble.
+            tag="SYSTEM/MONITOR",
             message="\n".join(body),
             external_user_id=action_config.get("external_user_id"),
             channel_id=action_config.get("channel_id"),

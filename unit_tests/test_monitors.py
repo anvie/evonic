@@ -198,7 +198,7 @@ def test_poll_fires_on_exit(poll):
     assert result['backend_calls'] == 1          # one round-trip, even when firing
     assert 'exit code 0' in sent[0]['message']
     assert 'all good' in sent[0]['message']
-    assert sent[0]['tag'] == 'MONITOR'
+    assert sent[0]['tag'] == 'SYSTEM/MONITOR'
 
 
 def test_poll_on_failure_ignores_success(poll):
