@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Features
+
+- **Kanban task creation procedure shipped as a default KB file.** Every new agent receives `kanban-task-creation-procedure.md`, which states the six principles of task creation, including the atomic-task rule: one concrete write deliverable per task, no purely read-only tasks, and investigation or review steps folded into the write task they serve. `DEFAULT_KB_FILES` now lives in `backend/default_kb.py` and is shared by the agent factory, the setup wizard and `evonic doctor --fix`, whose new section `10c. Default KB File Backfill` copies a missing default KB file into an existing agent without overwriting one the user has edited.
+
 ### Bug Fixes
 
 - WhatsApp reconnects with a fresh client revision. A bridge holding valid credentials could still be refused forever: `fetchLatestBaileysVersion()` reads the revision pinned in the Baileys repository, which drifts behind the revision WhatsApp Web actually serves, and WhatsApp answers a stale revision with a failure node that Baileys can only report as `statusCode=405 reason=unknown` — a code missing from `DisconnectReason`, so it fell through to a 60-second retry loop that could never succeed. The bridge now prefers `fetchLatestWaWebVersion()` (the live `client_revision` from `web.whatsapp.com/sw.js`), falls back to the pinned value and then to the bundled one, logs the chosen version and its source on every connect, drops the cached version whenever a 405 arrives so the next attempt re-reads it, and after five consecutive rejections backs off to 15 minutes per attempt instead of retrying every minute. `GET /status` also reports the version in use, its source, the last close code and the rejection count.

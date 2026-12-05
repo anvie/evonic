@@ -512,26 +512,19 @@ def run_setup(
         # 4. Write SYSTEM.md on disk
         _write_system_prompt(agent_id, system_prompt)
 
-        # 4.5 Copy default knowledge base files
-        _default_kb = os.path.join(config.BASE_DIR, 'defaults', 'super_agent_kb_evonic.md')
-        if os.path.isfile(_default_kb):
-            _kb_dir = os.path.join(config.BASE_DIR, "agents", agent_id, "kb")
-            os.makedirs(_kb_dir, exist_ok=True)
-            shutil.copy2(_default_kb, os.path.join(_kb_dir, "evonic.md"))
+        # 4.5 Copy default knowledge base files (platform KB, scheduler rules,
+        #     Evonet connector, kanban task creation procedure).  The list lives
+        #     in backend.default_kb so the factory and `evonic doctor --fix`
+        #     copy exactly the same set.
+        from backend.default_kb import DEFAULT_KB_FILES
 
-        # 4.5.1 Copy reminder-and-schedule-creation-rules.md (scheduler/reminder guide)
-        _scheduler_kb = os.path.join(config.BASE_DIR, 'defaults', 'reminder-and-schedule-creation-rules.md')
-        if os.path.isfile(_scheduler_kb):
-            _kb_dir = os.path.join(config.BASE_DIR, "agents", agent_id, "kb")
+        _kb_dir = os.path.join(config.BASE_DIR, "agents", agent_id, "kb")
+        for _target_name, _source_name in DEFAULT_KB_FILES:
+            _source_path = os.path.join(config.BASE_DIR, "defaults", _source_name)
+            if not os.path.isfile(_source_path):
+                continue
             os.makedirs(_kb_dir, exist_ok=True)
-            shutil.copy2(_scheduler_kb, os.path.join(_kb_dir, "reminder-and-schedule-creation-rules.md"))
-
-        # 4.5.2 Copy evonet.md (Evonet connector reference)
-        _evonet_kb = os.path.join(config.BASE_DIR, 'defaults', 'evonet.md')
-        if os.path.isfile(_evonet_kb):
-            _kb_dir = os.path.join(config.BASE_DIR, "agents", agent_id, "kb")
-            os.makedirs(_kb_dir, exist_ok=True)
-            shutil.copy2(_evonet_kb, os.path.join(_kb_dir, "evonet.md"))
+            shutil.copy2(_source_path, os.path.join(_kb_dir, _target_name))
 
         # 4.6 Create notes.md template for user preferences
         _notes_md_path = os.path.join(config.BASE_DIR, "agents", agent_id, "kb", "notes.md")

@@ -3853,6 +3853,64 @@ def doctor_command(quick=False, fix=False, with_llm_provider=False, verbose=Fals
     except Exception as e:
         results.append(_fail(f"Super agent core skills migration check failed: {e}"))
 
+    # ── 10c. Default KB File Backfill ────────────────────────────────────────
+    _section("10c. Default KB File Backfill")
+
+    try:
+        from backend.default_kb import DEFAULT_KB_FILES, backfill_default_kb
+        from models.db import db
+
+        agents = db.get_agents()
+        missing_by_agent = {}
+
+        for a in agents:
+            aid = a.get("id", "")
+            if not aid:
+                continue
+            kb_dir = os.path.join(ROOT, "agents", aid, "kb")
+            missing = [
+                target_name
+                for target_name, _source_name in DEFAULT_KB_FILES
+                if not os.path.exists(os.path.join(kb_dir, target_name))
+            ]
+            if missing:
+                missing_by_agent[aid] = missing
+
+        if not agents:
+            results.append(_warn("No agents configured — nothing to backfill"))
+        elif not missing_by_agent:
+            results.append(_ok("All agents have the default KB files"))
+        elif fix:
+            applied = backfill_default_kb(ROOT, list(missing_by_agent))
+            per_agent = {}
+            for entry in applied:
+                per_agent.setdefault(entry["agent_id"], []).append(entry["file"])
+            if not applied:
+                results.append(_warn(
+                    "Default KB files are missing but no source file exists in defaults/"
+                ))
+            else:
+                results.append(_ok(
+                    f"Copied {len(applied)} default KB file(s) into "
+                    f"{len(per_agent)} agent(s)"
+                ))
+                fixes_applied.append(
+                    f"Copied {len(applied)} default KB file(s) into "
+                    f"{len(per_agent)} agent(s)"
+                )
+                for aid, copied in per_agent.items():
+                    _info(f"  Agent '{aid}': copied {', '.join(copied)}")
+        else:
+            results.append(_warn(
+                f"{len(missing_by_agent)} agent(s) are missing default KB files. "
+                f"Run `evonic doctor --fix` to copy them."
+            ))
+            for aid, missing in missing_by_agent.items():
+                _info(f"  Agent '{aid}' is missing: {', '.join(missing)}")
+
+    except Exception as e:
+        results.append(_fail(f"Default KB backfill check failed: {e}"))
+
     # ── 11. Evomem Memory Engine Check ──────────────────────────────────────
     _section("11. Evomem Memory Engine Check")
 

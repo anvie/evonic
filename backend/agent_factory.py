@@ -108,6 +108,7 @@ from backend.agent_portability import (
     SUBAGENT_ID_RE,
     VARIABLE_KEY_RE,
 )
+from backend.default_kb import DEFAULT_KB_FILES as _DEFAULT_KB_FILES
 from backend.reasoning_effort import InvalidReasoningEffort, normalize_reasoning_effort
 from models.boolean import normalize_bool
 
@@ -141,13 +142,10 @@ _MAX_ID_LENGTH = 64
 _MAX_DERIVED_ID_ATTEMPTS = 50
 
 #: Default knowledge-base files copied into every new agent, as
-#: ``(target_name, source_name_in_defaults_dir)`` pairs.  Mirrors
-#: ``routes/agents.py:api_create_agent``.
-DEFAULT_KB_FILES: Tuple[Tuple[str, str], ...] = (
-    ("evonic.md", "super_agent_kb_evonic.md"),
-    ("reminder-and-schedule-creation-rules.md", "reminder-and-schedule-creation-rules.md"),
-    ("evonet.md", "evonet.md"),
-)
+#: ``(target_name, source_name_in_defaults_dir)`` pairs.  Defined in
+#: ``backend.default_kb`` so the factory, the setup wizard and
+#: ``evonic doctor --fix`` share one list; re-exported here for importers.
+DEFAULT_KB_FILES: Tuple[Tuple[str, str], ...] = _DEFAULT_KB_FILES
 
 # Tools managed exclusively by the artifacts_enabled agent setting.
 # These definitions must stay in sync with routes/agents.py (drift-tested in
