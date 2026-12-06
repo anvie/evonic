@@ -87,6 +87,10 @@ class _PlaygroundDatabase:
         # base_url when the provider owns the endpoint.
         return db.resolve_model_route(model_id)
 
+    def get_default_decision_model_ids(self):
+        # Profiles without a model of their own run on the global default chain.
+        return db.get_default_decision_model_ids()
+
     def record_decision_activity(self, event: Mapping[str, Any]):
         return db.record_decision_activity(event)
 

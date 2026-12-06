@@ -110,3 +110,36 @@ def test_playground_rejects_secret_like_context_and_unsupported_schema():
 def test_playground_requires_authentication():
     response = app.test_client().post("/api/admin/decision-playground/run", json={})
     assert response.status_code == 401
+
+
+def test_profile_playground_facade_exposes_default_decision_models(monkeypatch):
+    """A profile without its own model must see the global default chain via the facade."""
+    _model()
+    previous = db.get_default_decision_model_ids()
+    db.set_default_decision_model_ids(["test/playground"])
+    try:
+        profile = db.create_decision_profile({
+            "profile_key": "application.playground_default", "display_name": "Default chain profile",
+            "description": "", "enabled": True, "mode": "enforce",
+            "schema_version": "decision-schema/v1", "policy_version": "policy/v1",
+            "schema": {"version": "decision-schema/v1", "fields": [{"key": "approved", "kind": "boolean"}]},
+            "primary_model_id": "", "fallback_model_id": None,
+            "timeout_ms": 1000, "retry_limit": 0, "minimum_confidence": 0,
+        })
+        assert not profile["primary_model_id"]
+
+        class _Capture(_Runtime):
+            def invoke(self, request):
+                self.__class__.chain = self.runtime_db.get_default_decision_model_ids()
+                return DecisionResult(DecisionProfileRef(request.profile_key, request.profile_version), "decision-schema/v1",
+                                      (DecisionFieldResult("approved", True, 0.9),),
+                                      ProviderMetadata("test-adapter", "test/playground"), TimingMetadata(4, 3), 1)
+
+        monkeypatch.setattr(decision_playground, "DecisionRuntime", _Capture)
+        response = _client().post("/api/admin/decision-playground/run", json={
+            "mode": "profile", "profile_key": profile["profile_key"], "input_context": {"incident": "Synthetic outage"},
+        })
+        assert response.status_code == 200
+        assert _Capture.chain == ["test/playground"]
+    finally:
+        db.set_default_decision_model_ids(previous)
