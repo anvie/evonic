@@ -228,43 +228,6 @@ def get_turn_context(agent_id: str, session_id: str) -> list:
 
 
 # ═══════════════════════════════════════════════════════════════════
-# Busy Message Provider Registry
-# ═══════════════════════════════════════════════════════════════════
-# Plugins can register a provider that returns a human-readable message explaining
-# why the agent is busy and cannot process the incoming session.
-#   provider(agent_id: str, agent_state) -> Optional[str]
-# Return a non-empty string to supply the message, or None to pass.
-# Last-registered provider wins (highest priority first via reversed list).
-
-_busy_message_providers: list = []
-
-
-def register_busy_message_provider(fn: Callable) -> None:
-    """Register a busy message provider."""
-    if fn not in _busy_message_providers:
-        _busy_message_providers.append(fn)
-
-
-def unregister_busy_message_provider(fn: Callable) -> None:
-    """Remove a previously registered busy message provider."""
-    if fn in _busy_message_providers:
-        _busy_message_providers.remove(fn)
-
-
-def get_busy_message(agent_id: str, agent_state) -> Optional[str]:
-    """Ask registered providers for a contextual busy rejection message.
-    Returns the first non-empty response (last registered = highest priority)."""
-    for provider in reversed(list(_busy_message_providers)):
-        try:
-            msg = provider(agent_id, agent_state)
-            if msg:
-                return msg
-        except Exception:
-            pass
-    return None
-
-
-# ═══════════════════════════════════════════════════════════════════
 # Builtin Tool Suppressor Registry
 # ═══════════════════════════════════════════════════════════════════
 # Plugins can register a suppressor that inspects a builtin/global tool and

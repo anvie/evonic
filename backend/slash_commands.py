@@ -693,9 +693,6 @@ def _register_builtins():
             'cmp': None,   # full-replace already wipes this; explicit for clarity
         }
         db.upsert_session_state(session_id, json.dumps(session_data), agent_id=agent_id)
-        # Global: reset focus only
-        global_data = {'focus': fresh.focus, 'focus_reason': fresh.focus_reason}
-        db.upsert_agent_state(json.dumps(global_data), agent_id)
 
         now = __import__('datetime').datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')
         # Truncate agent's llm.log file
@@ -1163,18 +1160,6 @@ def _register_builtins():
         ms.set_mode("plan", reason="slash command /plan")
         _persist_session_agent_state(_db, session_id, ms)
 
-        # Focus is global, but do not replace unrelated global state such as
-        # an active fallback-model marker.
-        raw_global = _db.get_agent_state()
-        try:
-            global_data = json.loads(raw_global) if raw_global else {}
-        except (TypeError, ValueError):
-            global_data = {}
-        if not isinstance(global_data, dict):
-            global_data = {}
-        global_data.update({'focus': False, 'focus_reason': None})
-        _db.upsert_agent_state(json.dumps(global_data))
-
         return "Switched to plan mode."
 
     command_registry.register(
@@ -1300,35 +1285,6 @@ def _register_builtins():
         parameters=[{"name": "query", "placeholder": "Describe the goal to complete"}],
     )
 
-    def unfocus_handler(
-        session_id: str,
-        agent_id: str,
-        external_user_id: str,
-        channel_id: Optional[str],
-        args: str,
-    ) -> str:
-        from backend.agent_state import AgentState
-        from models.chat import agent_chat_manager
-
-        content = agent_chat_manager.get(agent_id).get_agent_state()
-        if not content:
-            return "Tidak ada agent state aktif."
-        ms = AgentState.deserialize(content)
-        if not ms.focus:
-            return "Focus mode sudah off."
-        reason = ms.focus_reason or "unknown"
-        ms.focus = False
-        ms.focus_reason = None
-        agent_chat_manager.get(agent_id).upsert_agent_state(ms.serialize())
-        return (f"Focus mode cleared (was: {reason}). "
-                f"Agent sekarang bisa menerima semua session.")
-
-    command_registry.register(
-        "unfocus",
-        unfocus_handler,
-        "Force-clear focus mode — use when agent is stuck in focus after a failed task",
-    )
-
     # /status — Show agent status information
     def status_handler(
         session_id: str,
@@ -1380,7 +1336,7 @@ def _register_builtins():
         else:
             lines.append("Model: unknown")
 
-        # Agent state: per-session (mode/plan_file) from session_state, global (focus) from agent_state
+        # Agent state: per-session (mode/plan_file) from session_state
         _db = agent_chat_manager.get(agent_id)
         session_content = _db.get_session_state(session_id)
         try:
@@ -1432,17 +1388,6 @@ def _register_builtins():
                     lines.append(f"Plan file: {sess_ms.plan_file}")
         else:
             lines.append("Mode: plan")
-        # Focus (global) from agent_state
-        state_content = _db.get_agent_state()
-        if state_content:
-            ms = AgentState.deserialize(state_content)
-            if ms.focus:
-                reason = f" \u2014 {ms.focus_reason}" if ms.focus_reason else ""
-                lines.append(f"Focus: yes{reason}")
-            else:
-                lines.append("Focus: no")
-        else:
-            lines.append("Focus: no")
 
         # Active model badge: mirrors the Model line priority
         # (session override → fallback → primary).

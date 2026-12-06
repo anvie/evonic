@@ -11,8 +11,7 @@ def test_default_state_has_no_cmp():
 
 def test_old_format_deserializes_without_cmp_key():
     old = json.dumps({"mode": "execute", "tasks": [], "next_task_id": 1,
-                      "plan_file": None, "states": {}, "focus": False,
-                      "focus_reason": None, "auto_trivial": False,
+                      "plan_file": None, "states": {}, "auto_trivial": False,
                       "atg": None})
     ms = AgentState.deserialize(old)
     assert ms.cmp is None

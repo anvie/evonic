@@ -321,25 +321,13 @@ def _sanitize_tool_call_pairs(messages: List[Dict[str, Any]]) -> bool:
 def _persist_agent_state_split(ms, agent_id, session_id, db_agent_id=None):
     """Persist agent state, splitting per-session vs global fields.
 
-    - focus/focus_reason are GLOBAL  -> upsert_agent_state(__agent__)
     - mode/tasks/plan_file/states/auto_trivial are PER-SESSION -> upsert_session_state(session_id)
     """
     raw = ms.serialize()
     data = json.loads(raw)
 
-    # Global: focus/focus_reason — merge with existing state to preserve
-    # extra keys set by other components (e.g. active_fallback_model_id)
-    existing_raw = db.get_agent_state(agent_id)
-    existing = json.loads(existing_raw) if existing_raw else {}
-    global_data = {
-        'focus': data.get('focus', False),
-        'focus_reason': data.get('focus_reason'),
-    }
-    existing.update(global_data)
-    db.upsert_agent_state(json.dumps(existing), agent_id=agent_id)
-
-    # Per-session: everything except focus/focus_reason. Merge with existing so
-    # extra keys set by other components (e.g. active_workspace) are preserved.
+    # Per-session: merge with existing so extra keys set by other components
+    # (e.g. active_workspace) are preserved.
     existing_session_raw = db.get_session_state(session_id, agent_id=agent_id)
     try:
         session_data = json.loads(existing_session_raw) if existing_session_raw else {}
@@ -797,9 +785,9 @@ def run_tool_loop(agent: Dict[str, Any],
     # Workflow / control-plane tools are never pruned. They are characteristically
     # needed *late* in a turn (after the threshold has already been crossed) or at
     # the very start of the next one: state() drives the plugin state machines
-    # (e.g. state('kanban:finish') releases task focus) and use_skill() is the only
+    # (e.g. state('kanban:finish') closes a task) and use_skill() is the only
     # way to (re)load a lazy skill's toolset. Pruning them strands workflow state --
-    # the agent finishes a task but can never close it, leaving focus held.
+    # the agent finishes a task but can never close it.
     _ESSENTIAL_TOOLS = {'bash', 'runpy', 'read_file', 'str_replace', 'write_file', 'patch',
                         'set_mode', 'save_plan', 'update_tasks',
                         'state', 'use_skill', 'unload_skill'}

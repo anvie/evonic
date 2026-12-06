@@ -11,7 +11,6 @@
     }
     var ICON = {
         model:  I('<rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/>'),
-        focus:  I('<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/>'),
         cmp:    I('<rect width="8" height="8" x="3" y="3" rx="2"/><path d="M7 11v4a2 2 0 0 0 2 2h4"/><rect width="8" height="8" x="13" y="13" rx="2"/>'),
         plug:   I('<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>'),
         gauge:  I('<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>'),
@@ -35,7 +34,7 @@
         return '<div class="st-kv">' + icon + '<span class="st-kv-l">' + label + '</span>' + valueHtml + '</div>';
     }
 
-    /** Agent State card body: icon rows (model, focus, CMP, plugin states). */
+    /** Agent State card body: icon rows (model, CMP, plugin states). */
     function agentRows(data) {
         data = data || {};
         var rows = '';
@@ -46,9 +45,6 @@
             var mdlDotStyle = am.is_session_override ? ' style="background:#6366f1;box-shadow:0 0 0 3px rgb(99 102 241 / .18)"' : '';
             rows += kv(ICON.model, 'Model', '<button type="button" class="st-kv-v" onclick="_openModelDialog()" title="' + esc(mdlTitle) + ' — click to change"><span class="' + mdlDot + '"' + mdlDotStyle + '></span><span>' + esc(am.name) + '</span><span style="display:inline-flex;opacity:.55">' + small(ICON.chev) + '</span></button>'
                 + (am.is_fallback ? '<button type="button" class="st-kv-v" style="margin-left:.25rem" onclick="_resetActiveModel()" title="Reset to the primary model" aria-label="Reset to the primary model">' + small(ICON.undo) + '</button>' : ''));
-        }
-        if (data.focus) {
-            rows += kv(ICON.focus, 'Focus', '<span class="st-kv-v" title="' + esc(data.focus_reason || '') + '"><span>' + esc(data.focus_reason || 'on') + '</span></span>');
         }
         if (data.cmp_error) {
             rows += kv(ICON.cmp, 'CMP', '<span class="st-kv-v" title="' + esc(data.cmp_error) + '"><span class="st-dot amber"></span><span>unavailable</span></span>');

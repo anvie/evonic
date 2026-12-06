@@ -93,8 +93,7 @@ function _buildSkillBadges(skills) {
  */
 function _renderAgentStateCore(containerIds, data) {
     var empty = '<p class="text-sm text-gray-400 dark:text-gray-500 italic">No state yet.</p>';
-    var hasAnyState = data.focus ||
-        data.active_model ||
+    var hasAnyState = data.active_model ||
         data.mode ||
         data.plan_file ||
         (Array.isArray(data.tasks) && data.tasks.length > 0) ||
@@ -110,14 +109,8 @@ function _renderAgentStateCore(containerIds, data) {
         return;
     }
 
-    // Build status cards row (Focus + Model + Skills)
+    // Build status cards row (Model + Skills)
     var cards = '';
-
-    // Focus badge
-    if (data.focus) {
-        var reasonText = data.focus_reason ? ' \u2014 ' + esc(data.focus_reason) : '';
-        cards += '<span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-300 ml-1">Focus' + reasonText + '</span>';
-    }
 
     // Active model badge
     if (data.active_model) {

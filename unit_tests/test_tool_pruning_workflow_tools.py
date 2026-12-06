@@ -1,23 +1,20 @@
 """
-Regression test for the "agent finished the task but was never released from
-focus" bug (Aira session aira-5340cfec, 2026-09-23).
+Regression test for workflow/control-plane tools surviving mid-turn pruning.
 
-Root cause: _prune_tools() in backend/agent_runtime/llm_loop.py removes zero-call
-tools after _TOOL_PRUNE_THRESHOLD (=3) iterations within a turn, unless they are
+_prune_tools() in backend/agent_runtime/llm_loop.py removes zero-call tools
+after _TOOL_PRUNE_THRESHOLD (=3) iterations within a turn, unless they are
 essential, assigned to the agent, provided by an enabled skill, or have been
 called. Workflow / control-plane tools are characteristically needed LATE in a
 turn -- after the threshold has already been crossed -- or at the very start of
 the next one:
 
-  * ``state``        drives the plugin state machines. state('kanban:finish') is
-                     the ONLY thing that releases task focus (it clears
-                     agent_state.focus and the plugin's _active_tasks entry).
+  * ``state``        drives the plugin state machines (e.g. kanban:finish).
   * ``use_skill``    the only way to (re)load a lazy skill's toolset.
   * ``unload_skill`` its counterpart.
 
 When ``state`` was pruned, the agent could finish the work and mark the task
-'done' but could never close the workflow, leaving focus=True forever and
-blocking the kanban plugin from triggering the agent for subsequent tasks.
+'done' but could never close the workflow, blocking the kanban plugin from
+triggering the agent for subsequent tasks.
 
 Fix: add 'state', 'use_skill' and 'unload_skill' to _ESSENTIAL_TOOLS so the
 keep-condition at _prune_tools() retains them for the whole turn.

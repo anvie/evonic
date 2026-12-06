@@ -937,7 +937,7 @@ def _notify_stale_task(agent_id: str, task: dict, channel_type: str, sdk=None):
     # actually resume the task can be rolled back cleanly. Without this a
     # deduplicated or merely-injected reminder would strand `_active_tasks`
     # (blocking every later stale scan) and clobber the agent's persisted
-    # mode/plan/focus.
+    # mode/plan.
     with _state_lock:
         prev_active = _active_tasks.get(agent_id)
         prev_since = _task_state_since.get(agent_id)
@@ -1075,19 +1075,6 @@ def _scan_stale_tasks(sdk=None):
                 _progress_reminder_armed.pop(agent_id, None)
                 _approval_granted.pop(agent_id, None)
                 _awaiting_approval.discard(agent_id)
-            # Clear persisted focus mode so the agent can accept new messages/tasks
-            try:
-                from models.db import db as _mdb
-                from backend.agent_state import AgentState
-                _state_content = _mdb.get_agent_state(agent_id=agent_id)
-                if _state_content:
-                    _ms = AgentState.deserialize(_state_content)
-                    if _ms and _ms.focus:
-                        _ms.focus = False
-                        _ms.focus_reason = None
-                        _mdb.upsert_agent_state(_ms.serialize(), agent_id=agent_id)
-            except Exception:
-                pass
     except Exception:
         pass
 
@@ -1744,17 +1731,6 @@ def _state_handler(agent_id: str, session_id: str, agent_state, label: str, data
             _active_tasks[agent_id] = str(task_id)
             _task_state_since[agent_id] = time.time()
             _progress_reminder_armed[agent_id] = False
-        # Set focus mode so other sessions are rejected while this task is active
-        _title = task_id
-        if agent_state is not None:
-            try:
-                from plugins.kanban.db import kanban_db as _kdb
-                _task = _kdb.get(task_id)
-                _title = _task['title'] if _task else task_id
-            except Exception:
-                pass
-            agent_state.focus = True
-            agent_state.focus_reason = f"mengerjakan task #{task_id}: {_title}"
         # Build task detail snippet for the activation message (used after context clear)
         _task_detail = ''
         try:
@@ -1859,10 +1835,6 @@ def _state_handler(agent_id: str, session_id: str, agent_state, label: str, data
             _progress_reminder_armed.pop(agent_id, None)
             _approval_granted.pop(agent_id, None)
             _awaiting_approval.discard(agent_id)
-        # Clear focus mode — agent is now free to accept all sessions
-        if agent_state is not None:
-            agent_state.focus = False
-            agent_state.focus_reason = None
         finish_reminder = _load_config().get('FINISH_REMINDER', '').strip()
         msg = f"Task '{task_id}' completed. State cleared — ready for the next task."
         if finish_reminder:
@@ -1908,10 +1880,6 @@ def _state_handler(agent_id: str, session_id: str, agent_state, label: str, data
                     pass
         except Exception:
             pass  # DB unavailable \u2014 allow pause in memory
-        # Clear focus mode so other sessions are accepted while paused
-        if agent_state is not None:
-            agent_state.focus = False
-            agent_state.focus_reason = None
         return {
             'result': 'success',
             'state': 'paused',
@@ -1960,16 +1928,6 @@ def _state_handler(agent_id: str, session_id: str, agent_state, label: str, data
                     pass
         except Exception:
             pass  # DB unavailable \u2014 allow resume in memory
-        # Re-set focus mode
-        if agent_state is not None:
-            try:
-                from plugins.kanban.db import kanban_db as _kdb
-                _task = _kdb.get(task_id)
-                _title = _task['title'] if _task else task_id
-            except Exception:
-                _title = task_id
-            agent_state.focus = True
-            agent_state.focus_reason = f"mengerjakan task #{task_id}: {_title}"
         return {
             'result': 'success',
             'state': 'active',
@@ -2513,32 +2471,6 @@ def _on_final_answer(data: dict):
         _log(f'Failed to auto-comment final answer on task #{task_id}: {e}', 'error')
 
 
-# ─── Busy message provider ────────────────────────────────────────────────────
-
-def _busy_message_provider(agent_id: str, agent_state) -> Optional[str]:
-    """Return a contextual message when the agent is busy with a kanban task."""
-    with _state_lock:
-        task_id = _active_tasks.get(agent_id) or _pending_tasks.get(agent_id) or _paused_tasks.get(agent_id)
-    if not task_id:
-        return None
-    try:
-        from plugins.kanban.db import kanban_db
-        task = kanban_db.get(task_id)
-        if task:
-            status_text = {
-                'in-progress': 'working on',
-                'paused': 'pausing task',
-                'todo': 'waiting on task',
-            }.get(task.get('status', ''), 'working on')
-            return (
-                f"Sorry, I'm {status_text} #{task_id}: {task['title']}. "
-                f"Wait until it's done."
-            )
-    except Exception:
-        pass
-    return None
-
-
 # ─── One-time migration: kanban_agent → kanban skill ID ──────────────────────
 
 def _migrate_skill_id():
@@ -2571,14 +2503,12 @@ try:
         register_tool_suppressor,
         register_message_interceptor,
         register_builtin_suppressor,
-        register_busy_message_provider,
     )
     register_state_handler('kanban', _state_handler)
     register_tool_guard(_tool_guard)
     register_tool_suppressor(_ask_user_suppressor)
     register_message_interceptor(_message_interceptor)
     register_builtin_suppressor(_builtin_suppressor)
-    register_busy_message_provider(_busy_message_provider)
     # Subscribe to final_answer event for auto-comment on completed tasks
     from backend.event_stream import event_stream
     event_stream.on('final_answer', _on_final_answer)

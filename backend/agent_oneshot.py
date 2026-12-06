@@ -43,21 +43,12 @@ def is_oneshot_external_id(external_user_id: Optional[str]) -> bool:
 
 
 def _blocked(agent: dict, agent_id: str, acl_sender: Optional[str]) -> Optional[str]:
-    """Why this agent may not be asked right now (focus mode, the sender's messaging ACL), or None."""
+    """Why this agent may not be asked right now (the sender's messaging ACL), or None."""
     if acl_sender:
         from backend.tools.lib.messaging_acl import check_messaging_acl
         error = check_messaging_acl(db.get_agent(acl_sender), agent_id)
         if error:
             return error
-    if agent.get('enable_agent_state'):
-        try:
-            from backend.agent_state import AgentState
-            raw = db.get_agent_state(agent_id=agent_id)
-            state = AgentState.deserialize(raw) if raw else None
-            if state and state.focus:
-                return f"Agent '{agent_id}' is focused ({state.focus_reason or 'no reason given'}) and cannot be interrupted."
-        except Exception:
-            pass                                       # an unreadable state never blocks a question
     return None
 
 
@@ -73,8 +64,8 @@ def ask(agent_id: str, message: str, *, tag: str = 'SYSTEM', sender: str = 'ones
     ``__agent__oneshot__<sender>_<random>``. The session is left in place for ``purge()`` to remove later.
     ``key`` (letters, digits, ``_`` and ``-``) replaces the random part: every call with the same sender and key
     goes into the same session ``__agent__oneshot__<sender>_<key>``, so the agent sees the earlier exchanges there.
-    ``acl_sender`` is an agent whose messaging ACL must allow the question (as for agent-to-agent messages);
-    agents in focus mode are not interrupted. The session is never remembered and is removed after ``ttl``
+    ``acl_sender`` is an agent whose messaging ACL must allow the question (as for agent-to-agent messages).
+    The session is never remembered and is removed after ``ttl``
     seconds. ``override_model_id`` makes the agent answer with that model in this session, and
     ``override_fallback_model_ids`` are tried in order when it fails; see ``notify_agent``."""
     from backend.agent_runtime.notifier import notify_agent

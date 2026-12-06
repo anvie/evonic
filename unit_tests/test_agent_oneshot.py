@@ -122,21 +122,6 @@ def test_ordinary_agent_to_agent_sessions_are_not_oneshot():
     assert not agent_oneshot.is_oneshot_external_id('web_user') and not agent_oneshot.is_oneshot_external_id(None)
 
 
-def test_a_focused_agent_is_not_interrupted():
-    class Focused(FakeDb):
-        def get_agent_state(self, agent_id=None):
-            from backend.agent_state import AgentState
-            st = AgentState()
-            st.focus, st.focus_reason = True, 'working on a task'
-            return st.serialize()
-    fake = Focused({'id': 'asep', 'name': 'Asep', 'enabled': 1, 'enable_agent_state': 1})
-    sent = []
-    with patch.object(agent_oneshot, 'db', fake), \
-         patch('backend.agent_runtime.notifier.notify_agent', lambda **kw: sent.append(kw) or {'success': True, 'session_id': 's'}):
-        out = agent_oneshot.ask('asep', 'q', timeout=5)
-    assert out['success'] is False and 'focused' in out['error'] and 'working on a task' in out['error'] and sent == []
-
-
 def test_the_senders_messaging_acl_is_respected():
     class Acl(FakeDb):
         def get_agent(self, agent_id):

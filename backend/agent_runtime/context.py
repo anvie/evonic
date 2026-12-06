@@ -865,7 +865,6 @@ def build_system_prompt(agent: Dict[str, Any], injected_system_vars: Dict[str, s
         ("/fast", "Show or set Codex Fast mode for this session"),
     ]
     slash_commands.append(("/plan", "Switch to plan mode"))
-    slash_commands.append(("/unfocus", "Force-clear focus mode — use when agent is stuck in focus after a failed task"))
     # /cd and /cwd are available to super agents and agents with remote/tunnel workplaces
     has_remote_workplace = False
     if not is_super:

@@ -39,7 +39,6 @@ from backend.agent_state import AgentState
 from backend.channels.registry import channel_manager
 from backend.channels.base import BaseChannel
 from backend.event_stream import event_stream
-from backend.plugin_manager import get_busy_message
 from backend.slash_commands import parse_command, execute_command, COMMAND_SUPPRESSED
 from backend.agent_runtime.prefetch import TurnPrefetcher
 from backend.agent_runtime import simulation_spec as sim_spec
@@ -1845,21 +1844,6 @@ class AgentRuntime:
             # Do NOT return — fall through so the message is queued for processing
             # once the agent gate becomes available.
 
-        # Cross-session focus guard: if agent has focus mode active and is busy
-        # in a DIFFERENT session, reject this message with a contextual explanation.
-        # Check focus first (requires DB read) only when agent-level busy is confirmed.
-        if agent.get('enable_agent_state') and self.is_agent_busy(agent_id):
-            from backend.realtime_store import realtime_store
-            busy_sessions = {
-                turn['session_id'] for turn in realtime_store.active_turns(agent_id=agent_id)
-            }
-            if busy_sessions and session_id not in busy_sessions:
-                ms = self._restore_agent_state(agent_id)
-                if ms and ms.focus:
-                    busy_msg = self._handle_busy_rejection(
-                        agent_id, ms, session_id, external_user_id, channel_id, message)
-                    return {"response": busy_msg, "tool_trace": [], "timeline": []}
-
         # Mid-loop injection: if session is currently processing, inject message
         # into the active loop instead of blocking/queuing a new task.
         # Message is already saved to DB above, so DB order is preserved.
@@ -3159,11 +3143,11 @@ class AgentRuntime:
 
         When session_id is provided:
           - Per-session fields (mode/tasks/plan_file/states/auto_trivial) come from session_state.
-          - Global fields (focus/focus_reason) come from agent_state (__agent__).
+          - Global fields come from agent_state (__agent__).
           - They are merged into a single AgentState object.
 
-        When session_id is None (busy rejection path):
-          - Only global fields (focus/focus_reason) are loaded from agent_state.
+        When session_id is None:
+          - Only global fields are loaded from agent_state.
         """
         import json as _json
 
@@ -3174,11 +3158,8 @@ class AgentRuntime:
             session_content = db.get_session_state(session_id, agent_id=agent_id)
             session_data = _json.loads(session_content) if session_content else {}
             # Merge: session fields override global defaults.
-            # focus/focus_reason in agent_data act as fallback; session_data
-            # does not contain focus fields so global values are preserved.
             merged = {**agent_data, **session_data}
         else:
-            # Only need focus/focus_reason for busy rejection
             merged = agent_data
 
         if merged:
@@ -3195,113 +3176,6 @@ class AgentRuntime:
     def _is_approval(cls, text: str) -> bool:
         """Return True if the text looks like a user approval of a plan."""
         return bool(cls._APPROVAL_RE.search(text.strip()))
-
-    # ── Cross-session focus helpers ──────────────────────────────────────────
-
-    _NOTIFY_YES = None  # Lazy-compiled regex
-
-    @classmethod
-    def _is_notify_opt_in(cls, text: str) -> bool:
-        if cls._NOTIFY_YES is None:
-            cls._NOTIFY_YES = re.compile(
-                r'^(ya|yes|ok|oke|perlu|need|boleh|mau|sure|yep|silakan|iya)', re.IGNORECASE)
-        return bool(cls._NOTIFY_YES.match((text or '').strip()))
-
-    def _handle_busy_rejection(self, agent_id: str, agent_state: Any,
-                                session_id: str, external_user_id: str,
-                                channel_id: Optional[str], message: str) -> str:
-        """Generate and send a busy rejection response, handle notify opt-in."""
-        # Check if user is responding 'yes' to a previous rejection offer
-        if self._check_notify_opt_in(agent_id, session_id, external_user_id,
-                                      channel_id, message):
-            reply = "Okay, I'll let you know once I'm done!"
-        else:
-            reply = get_busy_message(agent_id, agent_state)
-            if not reply:
-                reason = agent_state.focus_reason or "something else"
-                reply = (f"Sorry, I'm busy with {reason}. "
-                         f"Want me to let you know when I'm done?")
-
-        message_id = _db_retry(
-            db.add_chat_message, session_id, 'assistant', reply,
-            agent_id=agent_id, metadata={"busy_rejection": True},
-            label="save busy rejection",
-        )
-        message_id = message_id if type(message_id) in (int, str) else None
-        chatlog_manager.get(agent_id, session_id).append({'type': 'final', 'session_id': session_id,
-                                                          'content': reply,
-                                                          'metadata': {'busy_rejection': True},
-                                                          'message_id': message_id})
-        event_stream.emit('message_received', {
-            'agent_id': agent_id, 'session_id': session_id,
-            'external_user_id': external_user_id, 'channel_id': channel_id,
-            'message': reply, 'message_id': message_id,
-            'metadata': {'busy_rejection': True}, 'role': 'assistant',
-        })
-        # Record the deferral so the pending user message is auto-resumed once the
-        # agent is free and unfocused (drained in _send_free_notification). Queued
-        # on the opt-in branch too — the real answer supersedes the notification.
-        self._queue_deferred_resume(agent_id, session_id, external_user_id, channel_id)
-        # Send via channel if applicable
-        if channel_id:
-            try:
-                instance = channel_manager._active.get(channel_id)
-                if instance and instance.is_running:
-                    instance.send_message(external_user_id, reply)
-                    if isinstance(instance, BaseChannel) and instance.has_send_error(external_user_id):
-                        err = instance.get_send_error(external_user_id)
-                        _logger.warning(
-                            "Channel send error for busy rejection (session %s): %s",
-                            session_id, err,
-                        )
-            except Exception:
-                pass
-        return reply
-
-    def _check_notify_opt_in(self, agent_id: str, session_id: str,
-                              external_user_id: str, channel_id: Optional[str], message: str) -> bool:
-        """Return True and create free-notification scheduler if user opted in."""
-        if not self._is_notify_opt_in(message):
-            return False
-        # Only trigger if last assistant message was a busy rejection
-        last_msg = db.get_last_assistant_message(session_id, agent_id=agent_id)
-        meta = last_msg.get('metadata') or {} if last_msg else {}
-        if not last_msg or not (meta.get('busy_rejection') or meta.get('busy_ack')):
-            return False
-        self._queue_free_notification(agent_id, session_id, external_user_id, channel_id)
-        return True
-
-    # Pending free-notifications: agent_id → {session_id, external_user_id, channel_id}
-    # Consumed by _on_agent_busy_changed when agent becomes free.
-    _free_notify_pending: dict = {}
-    _free_notify_lock = threading.Lock()
-
-    @classmethod
-    def _queue_free_notification(cls, agent_id: str, session_id: str,
-                                  external_user_id: str, channel_id: Optional[str]) -> None:
-        """Queue a one-shot notification for when the agent becomes free."""
-        with cls._free_notify_lock:
-            cls._free_notify_pending[agent_id] = {
-                'session_id': session_id,
-                'external_user_id': external_user_id,
-                'channel_id': channel_id,
-            }
-
-    # Sessions rejected while the agent was focus-busy, awaiting auto-resume:
-    # agent_id -> {session_id: {'external_user_id': str, 'channel_id': str|None}}
-    # Drained by _send_free_notification once the agent is free and unfocused.
-    _deferred_resume_pending: dict = {}
-    _deferred_resume_lock = threading.Lock()
-
-    @classmethod
-    def _queue_deferred_resume(cls, agent_id: str, session_id: str,
-                                external_user_id: str, channel_id: Optional[str]) -> None:
-        """Record a busy-rejected session so it is re-run when the agent frees up."""
-        with cls._deferred_resume_lock:
-            cls._deferred_resume_pending.setdefault(agent_id, {})[session_id] = {
-                'external_user_id': external_user_id,
-                'channel_id': channel_id,
-            }
 
     def clear_session(self, agent_id: str, external_user_id: str, channel_id: Optional[str] = None) -> None:
         """Clear chat history for a user's session."""
@@ -3762,9 +3636,7 @@ class AgentRuntime:
         """Re-enqueue a session for agent processing without saving a new message.
 
         Used at startup to follow up on unreplied user messages that were left
-        pending after a server restart, and by the deferred-resume drain to
-        answer messages rejected while the agent was focus-busy (pass
-        send_via_channel=True there so channel users receive the answer).
+        pending after a server restart.
         """
         if not agent.get('enabled', True):
             return

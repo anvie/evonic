@@ -186,7 +186,6 @@ def _sanitize_task_text(text: str) -> tuple[str, str | None]:
 class AgentState:
     def __init__(self, mode: str = "plan", tasks: list = None, next_task_id: int = 1,
                  plan_file: str = None, states: dict = None,
-                 focus: bool = False, focus_reason: str = None,
                  auto_trivial: bool = False,
                  cmp: dict = None, always_execute: bool = False,
                  active_goal: dict = None):
@@ -201,12 +200,6 @@ class AgentState:
         # Each slot: {state: str, data: any, blocked_tools: list|None, allowed_tools: list|None}
         self.states: dict = states or {}
         self.auto_trivial: bool = auto_trivial  # True when classifier auto-set execute mode
-        # Focus mode: when True, agent will not accept messages from other sessions.
-        # Plugins (e.g. kanban) set this when starting a long-running exclusive task
-        # and clear it when the task finishes. For short-term turn-level exclusivity,
-        # the runtime's _busy_agents flag is used instead.
-        self.focus: bool = focus
-        self.focus_reason: str | None = focus_reason
         # CMP (Context Memory Path) session-path store, set by
         # backend.agent_runtime.cmp when enable_cmp is on:
         # {version, active_id, next_id, paths: {P1: {...card+segments+snapshot}}, stats}
@@ -653,10 +646,6 @@ class AgentState:
                 "If this task is actually complex, call set_mode('plan') to switch to planning mode."
             )
 
-        if self.focus:
-            reason_note = f" — {self.focus_reason}" if self.focus_reason else ""
-            lines.append(f"**Focus**: active{reason_note} (messages from other sessions are rejected)")
-
         if self.active_goal:
             from backend.active_goal import render_active_goal_system_message
             _goal_block = render_active_goal_system_message(self.active_goal)
@@ -806,8 +795,6 @@ class AgentState:
             "next_task_id": self._next_task_id,
             "plan_file": self.plan_file,
             "states": self.states,
-            "focus": self.focus,
-            "focus_reason": self.focus_reason,
             "auto_trivial": self.auto_trivial,
             "cmp": self.cmp,
             "always_execute": self.always_execute,
@@ -825,8 +812,6 @@ class AgentState:
                 next_task_id=obj.get("next_task_id", 1),
                 plan_file=obj.get("plan_file"),
                 states=obj.get("states", {}),
-                focus=obj.get("focus", False),
-                focus_reason=obj.get("focus_reason"),
                 auto_trivial=obj.get("auto_trivial", False),
                 cmp=obj.get("cmp"),
                 always_execute=obj.get("always_execute", False),
