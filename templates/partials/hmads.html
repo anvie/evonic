@@ -10,6 +10,22 @@
         </button>
     </div>
 
+    <!-- Command tester -->
+    <div class="hm-card" style="padding:1rem">
+        <h3 class="text-sm font-semibold text-gray-700 dark:text-gray-200">Test a command</h3>
+        <p class="text-xs text-gray-500 mb-2">See what HMADS would decide for a command or script. It is only scored, never executed.</p>
+        <textarea id="hmads-eval-code" rows="3" placeholder="e.g. cd /tmp &amp;&amp; rm -rf test.bak"
+                  class="w-full border border-gray-300 dark:border-gray-600 rounded-md px-3 py-2 text-sm font-mono dark:bg-gray-700 dark:text-gray-100 focus:outline-none focus:ring-2 focus:ring-indigo-400"></textarea>
+        <div class="flex items-center gap-2 mt-2">
+            <select id="hmads-eval-tool" class="sf-select" aria-label="Tool type">
+                <option value="bash">bash</option>
+                <option value="python">python</option>
+            </select>
+            <button onclick="hmads.evaluate()" class="btn-primary">Run test</button>
+        </div>
+        <div id="hmads-eval-out" class="mt-3 text-sm" role="status" aria-live="polite" hidden></div>
+    </div>
+
     <!-- Rules: toolbar + table -->
     <div class="hm-card">
         <div class="hm-toolbar">
@@ -413,6 +429,35 @@ window.hmads = {
             console.error('Delete failed:', e);
             if (window.toast) toast.error('Failed to delete rule');
             else if (window.evToast) evToast('Failed to delete rule', 'error');
+        }
+    },
+
+    async evaluate() {
+        const code = document.getElementById('hmads-eval-code').value;
+        const tool_type = document.getElementById('hmads-eval-tool').value;
+        const out = document.getElementById('hmads-eval-out');
+        out.hidden = false;
+        if (!code.trim()) { out.className = 'mt-3 text-sm text-gray-500'; out.textContent = 'Enter a command first'; return; }
+        try {
+            const res = await fetch('/api/safety-rules/evaluate', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ code, tool_type }),
+            });
+            const d = await res.json();
+            if (!res.ok) throw new Error(d.error || 'HTTP ' + res.status);
+            const color = d.level === 'dangerous' ? 'text-red-600'
+                : d.level === 'requires_approval' ? 'text-amber-600'
+                : d.level === 'warning' ? 'text-yellow-600' : 'text-emerald-600';
+            const reasons = (d.reasons || []).map(r => '<li>' + esc(r) + '</li>').join('');
+            out.className = 'mt-3 text-sm';
+            out.innerHTML = '<div class="font-semibold ' + color + '">' + esc(d.outcome) +
+                ' <span class="font-normal text-gray-500">(level: ' + esc(d.level) + ', score: ' + d.score + ')</span></div>' +
+                (reasons ? '<ul class="list-disc pl-5 mt-1 text-gray-600 dark:text-gray-300">' + reasons + '</ul>'
+                         : '<div class="text-gray-500 mt-1">No rules matched.</div>');
+        } catch (e) {
+            out.className = 'mt-3 text-sm text-red-600';
+            out.textContent = 'Test failed: ' + e.message;
         }
     },
 

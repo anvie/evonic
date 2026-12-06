@@ -138,6 +138,44 @@ def api_test_rule():
     })
 
 
+@safety_rules_bp.route('/api/safety-rules/evaluate', methods=['POST'])
+def api_evaluate_command():
+    """Score a command or script with the deterministic HMADS pipeline.
+
+    The payload is only matched against patterns, never executed.  DMSS is not
+    consulted, so the answer is what HMADS alone would decide.
+    """
+    data = request.get_json(silent=True) or {}
+    code = data.get('code')
+    tool_type = data.get('tool_type', 'bash')
+    if not isinstance(code, str) or not code.strip():
+        return jsonify({'error': 'code is required'}), 400
+    if tool_type not in ('bash', 'python'):
+        return jsonify({'error': 'tool_type must be bash or python'}), 400
+
+    from backend.tools.lib.safety_pipeline import get_safety_pipeline
+    agent_id = data.get('agent_id')
+    ctx = {'agent_id': agent_id} if agent_id else None
+    result = get_safety_pipeline().check_deterministic(code, tool_type, ctx)
+
+    level = result['level']
+    outcome = {
+        'safe': 'allowed',
+        'warning': 'allowed',
+        'requires_approval': 'needs approval',
+        'dangerous': 'blocked',
+    }.get(level, level)
+    return jsonify({
+        'level': level,
+        'outcome': outcome,
+        'score': result['score'],
+        'reasons': result['reasons'],
+        'blocked_patterns': result['blocked_patterns'],
+        'requires_approval': result['requires_approval'],
+        'user_rules_level': (result.get('user_rules') or {}).get('level'),
+    })
+
+
 # ---- Agent ↔ Rule assignments ----
 
 @safety_rules_bp.route('/api/agents/<agent_id>/safety-rules', methods=['GET'])
