@@ -785,7 +785,7 @@ def _csrf_exempt(path):
 
 
 _CLI_TOKEN_PATHS = re.compile(
-    r'^/api/(agents/[^/]+/chat(/(session|approve))?|realtime/stream|sessions/[^/]+/stop)$'
+    r'^/api/(agents/[^/]+/chat(/(session|approve))?|realtime/stream|sessions/[^/]+/stop|plugins/[a-zA-Z0-9_-]+/reload)$'
 )
 
 

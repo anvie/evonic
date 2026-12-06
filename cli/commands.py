@@ -609,6 +609,32 @@ def plugin_reload(plugin_id):
         print("Error: plugin_id is required")
         return
     
+    # Prefer the running server: reloading inside this short-lived CLI process
+    # would leave the server's loaded module untouched.
+    import requests
+    import config
+    try:
+        resp = requests.post(
+            f"{_api_base_url()}/api/plugins/{plugin_id}/reload",
+            headers={"Authorization": f"Bearer {config.cli_api_token()}"},
+            timeout=30,
+        )
+    except requests.exceptions.ConnectionError:
+        print("Evonic server is not running; reloading in this process only.")
+    except Exception as exc:
+        print(f"Error contacting server: {exc}")
+        return
+    else:
+        if resp.ok:
+            print(f"Plugin reloaded in running server: {plugin_id}")
+            return
+        try:
+            detail = resp.json().get("error", resp.text)
+        except Exception:
+            detail = resp.text
+        print(f"Error: server could not reload plugin ({resp.status_code}): {detail}")
+        return
+
     pm = _get_plugin_manager()
     try:
         pm.reload_plugin(plugin_id)

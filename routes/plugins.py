@@ -204,6 +204,21 @@ def api_update_discard(plugin_id):
     return jsonify({'success': True})
 
 
+@plugins_bp.route('/api/plugins/<plugin_id>/reload', methods=['POST'])
+def api_reload_plugin(plugin_id):
+    """Reload a plugin inside the running server process."""
+    if not re.match(r'^[a-zA-Z0-9_-]+$', plugin_id):
+        return jsonify({'error': 'Invalid plugin id'}), 400
+    if plugin_id not in {p.get('id') for p in plugin_manager.list_plugins()}:
+        return jsonify({'error': f"Plugin '{plugin_id}' not found"}), 404
+    try:
+        plugin_manager.reload_plugin(plugin_id)
+    except Exception as e:
+        return jsonify({'error': f'Reload failed: {e}'}), 500
+    audit.log_plugin(user_id='admin', plugin_id=plugin_id, action='reload', ip=request.remote_addr or '')
+    return jsonify({'success': True, 'plugin_id': plugin_id})
+
+
 @plugins_bp.route('/api/plugins/<plugin_id>/toggle', methods=['PUT'])
 def api_toggle_plugin(plugin_id):
     """Toggle a plugin's enabled/disabled state."""
