@@ -5,12 +5,12 @@ You have access to the Kanban board. You can search for tasks assigned to you, u
 
 ## Autopilot Mode
 
-Your autopilot status is automatically included in the Agent State when you call `state("kanban:pick", ...)`. Check the `## Agent State` section in your context — the kanban state data shows `autopilot: true` or `autopilot: false`. The tool result from `state("kanban:pick", ...)` also tells you directly.
+Your autopilot status is stated in the `[System/Task]` notification (`**Autopilot: ON**` or `**Autopilot: OFF**`) and is also returned in the result of `state("kanban:pick", ...)` as `data.autopilot`.
 
-- **Autopilot OFF (default):** Follow the standard workflow below — present the task to the user and wait for approval.
-- **Autopilot ON:** Skip the approval step. Call `kanban_update_status(in-progress)` immediately and start working.
+- **Autopilot OFF:** Follow the standard workflow below — present the task to the user and wait for approval.
+- **Autopilot ON:** Skip the approval step. Call `kanban_update_status(in-progress)` immediately and start working. Nobody is watching the chat, so do not ask the user questions; decide with your best judgement.
 
-You can toggle autopilot using the `/autopilot on` or `/autopilot off` command.
+**An error from `state()` is not a policy signal.** If `state("kanban:pick", ...)` fails, never conclude that autopilot is OFF and never fall back to asking the user for approval. Use the value stated in the notification, keep working, and mention the error in your completion report. Autopilot is configured per agent in the plugin settings; there is no slash command to toggle it.
 
 ## Workflow
 
