@@ -69,6 +69,7 @@ window.settingsGeneral = {
                 cmpModelId: cmpModel ? cmpModel.model_id || "" : "",
                 taskDecisionProfile: this._profile(decisionProfiles.profiles, "agent.task_complexity"),
                 cmpDecisionProfile: this._profile(decisionProfiles.profiles, "cmp.path_route"),
+                taskRelevanceProfile: this._profile(decisionProfiles.profiles, "agent.task_relevance"),
             });
             const clsToggle = document.getElementById("task-classifier-toggle");
             if (clsToggle && classifier) clsToggle.checked = !!classifier.enabled;
@@ -401,6 +402,7 @@ window.settingsGeneral = {
             cmpModelId: val("cmp-model-select"),
             taskDecisionProfile: this._profileFromSelect("agent.task_complexity", "task-classifier-decision-model-select"),
             cmpDecisionProfile: this._profileFromSelect("cmp.path_route", "cmp-decision-model-select"),
+            taskRelevanceProfile: this._profileFromSelect("agent.task_relevance", "task-relevance-decision-model-select"),
         };
     },
 
@@ -444,6 +446,13 @@ window.settingsGeneral = {
             decisionCompatible,
             current.cmpDecisionProfile && current.cmpDecisionProfile.primary_model_id,
             "Use legacy CMP classifier",
+            "decision",
+        );
+        fill(
+            "task-relevance-decision-model-select",
+            decisionCompatible,
+            current.taskRelevanceProfile && current.taskRelevanceProfile.primary_model_id,
+            "Never clear tasks automatically",
             "decision",
         );
         const chain = this._getModelChain();
@@ -535,6 +544,7 @@ window.settingsGeneral = {
         };
         bindDecisionProfileSelect("agent.task_complexity", "task-classifier-decision-model-select");
         bindDecisionProfileSelect("cmp.path_route", "cmp-decision-model-select");
+        bindDecisionProfileSelect("agent.task_relevance", "task-relevance-decision-model-select");
 
         // Public history: guarded by an explicit confirm modal when enabling
         AutoSave.registerGuard("public_history", (enabling) => {

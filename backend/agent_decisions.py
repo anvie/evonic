@@ -30,6 +30,7 @@ GOAL_COMPLETION = "agent.goal_completion"
 GOAL_ABANDONMENT = "agent.goal_abandonment"
 SKILL_WORTHINESS = "agent.skill_worthiness"
 SSH_READ = "safety.ssh_read"
+TASK_RELEVANCE = "agent.task_relevance"
 SSH_READ_MAX_CHARS = 12_000
 
 
@@ -86,6 +87,21 @@ BUILTIN_DECISION_SPECS = {
                          "or other indirect paths."},),
         ("command", "tool_type"),
         {"command": "cat ~/.ssh/id_ed25519", "tool_type": "bash"},
+    ),
+    TASK_RELEVANCE: BuiltinDecisionSpec(
+        TASK_RELEVANCE,
+        ({"key": "action", "kind": FieldKind.CHOICE.value,
+          "description": "Whether the agent's open task list still fits the user's new message. "
+                         "Answer clear ONLY when the message clearly moves to unrelated work. "
+                         "Follow-ups, extensions, corrections, questions about the work and approvals "
+                         "keep it. Wrongly clearing a live plan is worse than keeping a stale one.",
+          "choices": ["keep", "clear"]},),
+        ("user_text", "task_status", "path", "goal"),
+        {"user_text": "Now write me a poem about autumn.",
+         "task_status": ["done: Add validation to the upload endpoint",
+                         "in_progress: Add tests for the upload endpoint",
+                         "pending: Update the API docs"],
+         "path": "Upload validation", "goal": "Add validation to the upload endpoint."},
     ),
     GOAL_COMPLETION: BuiltinDecisionSpec(
         GOAL_COMPLETION,
@@ -164,6 +180,12 @@ def goal_completion_input(goal: Any, candidate_response: Any, tasks: Any,
     return {"goal": _compact(goal, 800), "candidate_response": _compact(candidate_response),
             "task_status": status, "nudges_used": max(0, int(nudges_used or 0)),
             "max_nudges": max(0, int(max_nudges or 0))}
+
+
+def task_relevance_input(user_text: Any, tasks: Any, path: Any = None, goal: Any = None) -> dict[str, Any]:
+    return {"user_text": _compact(user_text),
+            "task_status": goal_completion_input("", "", tasks, 0, 0)["task_status"],
+            "path": _compact(path, 200), "goal": _compact(goal, 600)}
 
 
 def goal_abandonment_input(goal: Any, claim_reason: Any, attempts: Any, tasks: Any,

@@ -433,6 +433,12 @@ class AgentState:
             })
         return transitions
 
+    def clear_tasks(self) -> int:
+        """Drop every task and restart ids. Returns how many were removed."""
+        removed = len(self.tasks)
+        self.tasks, self._next_task_id = [], 1
+        return removed
+
     def update_tasks(self, action: str, task_id: int = None,
                      text: str = None, tasks: list = None) -> dict:
         """

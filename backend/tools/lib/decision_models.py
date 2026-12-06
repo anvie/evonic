@@ -24,6 +24,7 @@ BUILTIN_PROFILE_KEYS = frozenset({
     "safety.ssh_read",
     "agent.task_complexity",
     "cmp.path_route",
+    "agent.task_relevance",
     "agent.goal_completion",
     "agent.goal_abandonment",
 })

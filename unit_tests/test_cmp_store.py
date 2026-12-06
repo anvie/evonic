@@ -360,3 +360,43 @@ def test_transcript_search_prioritizes_user_evidence_and_cumulative_overlap(monk
     assert [h['id'] for h in hits] == ['A3', 'A2', 'A1']
     assert hits[0]['excerpts'] == ['return boots to the store',
                                     'pick up replacement clothing']
+
+
+# ── Per-path task lists ──────────────────────────────────────────────────────
+
+def test_branch_starts_with_its_own_empty_task_list_and_keeps_the_old_one():
+    ms = _init()
+    ms.update_tasks('set', tasks=['write report', 'send report'])
+    ms.update_tasks('in_progress', task_id=1)
+
+    store.create_path(ms.cmp, ms, 'invoice task', now_ts=2000)
+
+    assert ms.tasks == [] and ms._next_task_id == 1
+    saved = ms.cmp['paths']['A1']
+    assert [t['text'] for t in saved['tasks']] == ['write report', 'send report']
+    assert saved['next_task_id'] == 3
+
+
+def test_switch_restores_each_paths_tasks_round_trip():
+    ms = _init()
+    ms.update_tasks('set', tasks=['one-a', 'one-b'])
+    store.create_path(ms.cmp, ms, 'task two', now_ts=2000)
+    ms.update_tasks('set', tasks=['two-a'])
+
+    target = store.switch_to(ms.cmp, ms, 'A1', now_ts=3000)
+    assert [t['text'] for t in ms.tasks] == ['one-a', 'one-b'] and ms._next_task_id == 3
+    assert target['tasks'] is None  # no double truth while live
+    assert [t['text'] for t in ms.cmp['paths']['A2']['tasks']] == ['two-a']
+
+    store.switch_to(ms.cmp, ms, 'A2', now_ts=4000)
+    assert [t['text'] for t in ms.tasks] == ['two-a']
+
+
+def test_path_suspended_before_tasks_were_snapshotted_restores_empty():
+    ms = _init()
+    store.create_path(ms.cmp, ms, 'task two', now_ts=2000)
+    for key in ('tasks', 'next_task_id'):
+        ms.cmp['paths']['A1'].pop(key, None)  # legacy record
+
+    store.switch_to(ms.cmp, ms, 'A1', now_ts=3000)
+    assert ms.tasks == [] and ms._next_task_id == 1

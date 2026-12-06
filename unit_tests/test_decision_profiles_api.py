@@ -61,7 +61,7 @@ def test_schema_is_created_idempotently_and_profile_round_trips():
     assert created["revision"] == 1
 
     with sqlite3.connect(db.db_path) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM decision_profiles").fetchone()[0] == 8
+        assert conn.execute("SELECT COUNT(*) FROM decision_profiles").fetchone()[0] == 9
 
 
 def test_builtin_agent_profiles_are_seeded_disabled_and_idempotent():
@@ -380,3 +380,23 @@ def test_inactive_safety_command_profile_leaves_dmss_on_legacy_settings():
     db._init_tables()
     assert db.get_decision_profile("safety.command")["mode"] == "off"
     assert SafetyPipeline()._safety_command_profile() is None
+
+
+def test_new_builtin_profiles_ship_playground_samples():
+    from backend.agent_decisions import BUILTIN_DECISION_SPECS
+    from backend.dmss_decision_profile import SAFETY_COMMAND_SPEC
+    db._init_tables()
+    keys = ("cmp.path_route", "safety.ssh_read", "agent.task_relevance", "agent.goal_completion", "safety.command")
+    for key in keys:
+        sample = db.get_decision_profile(key)["sample_input"]
+        assert sample, key
+        if key in BUILTIN_DECISION_SPECS:
+            assert set(sample) == set(BUILTIN_DECISION_SPECS[key].input_fields), key
+    assert db.get_decision_profile("safety.command")["sample_input"] == SAFETY_COMMAND_SPEC["playground_preset"]
+
+    # An administrator's own sample is never overwritten, and a restart changes nothing.
+    profile = db.get_decision_profile("agent.task_relevance")
+    custom = {"user_text": "mine", "task_status": [], "path": "", "goal": ""}
+    db.update_decision_profile("agent.task_relevance", {**profile, "sample_input": custom}, profile["revision"])
+    db._init_tables()
+    assert db.get_decision_profile("agent.task_relevance")["sample_input"] == custom

@@ -2845,6 +2845,7 @@ class AgentRuntime:
             # late slot only covers turns it skipped — e.g. brand-new sessions
             # where agent state didn't exist yet at assembly time (first-path
             # init happens here, after the classifier created ms).
+            _late_cmp_decision = None
             if (not _cmp_early_handled
                     and agent.get('enable_cmp') and agent.get('enable_agent_state')
                     and not agent.get('is_subagent')):
@@ -2854,12 +2855,24 @@ class AgentRuntime:
                     _cmp_res = _cmp_pkg.on_turn_boundary(
                         agent, ms, _cmp_chatlog, _boundary_text,
                         session_id=ctx.session_id, agent_id=agent['id'])
+                    _late_cmp_decision = (_cmp_res or {}).get('decision')
                     if _cmp_res and _cmp_res.get('decision') not in ('continue', 'init'):
                         _logger.info("CMP boundary: %s -> %s (layer %s) for session %s",
                                      _cmp_res.get('decision'), _cmp_res.get('target'),
                                      _cmp_res.get('layer'), ctx.session_id)
                 except Exception:
                     _logger.exception("CMP boundary check failed — keeping current state")
+
+            # Drop an open task list the new message has moved on from (a CMP
+            # branch/return already gave the turn its own list).
+            if not is_new_session and not agent.get('is_subagent'):
+                from backend.agent_runtime.task_relevance import maybe_clear_stale_tasks
+                _cmp_moved = _cmp_switched_this_turn or (
+                    not _cmp_early_handled and _late_cmp_decision not in (None, 'continue', 'init'))
+                if maybe_clear_stale_tasks(ms, _boundary_text, cmp_switched=_cmp_moved,
+                                           is_approval=self._is_approval(_boundary_text or '')):
+                    from backend.agent_runtime.llm_loop import _persist_agent_state_split
+                    _persist_agent_state_split(ms, agent_id, ctx.session_id, db_agent_id)
 
             # Sub-agents receive delegated tasks from their parent and
             # should never require plan/approval cycles. Force execute mode.

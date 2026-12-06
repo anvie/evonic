@@ -1695,6 +1695,44 @@ class SchemaMixin:
                 ),
             )
 
+            # Clears an execute-mode task list that the user's new message has moved
+            # away from. Destructive, so opt-in: disabled/off until a model is chosen.
+            cursor.execute(
+                """INSERT OR IGNORE INTO decision_profiles (
+                    profile_key, display_name, description, enabled, mode,
+                    schema_version, policy_version, schema_json, primary_model_id,
+                    fallback_model_id, timeout_ms, retry_limit, minimum_confidence
+                ) VALUES (?, ?, ?, 0, 'off', 'decision-schema/v1', '1', ?, '', NULL, 3000, 0, 0.0)""",
+                (
+                    "agent.task_relevance",
+                    "Task Plan Relevance",
+                    "Decides whether an agent's open task list still fits the user's new message, or should be cleared because the conversation moved on.",
+                    json.dumps({"version": "decision-schema/v1", "fields": [{
+                        "key": "action", "kind": "choice",
+                        "description": "Whether the agent's open task list still fits the user's new message. "
+                                       "Answer clear ONLY when the message clearly moves to unrelated work. "
+                                       "Follow-ups, extensions, corrections, questions about the work and approvals "
+                                       "keep it. Wrongly clearing a live plan is worse than keeping a stale one.",
+                        "choices": ["keep", "clear"],
+                    }]}, sort_keys=True, separators=(",", ":")),
+                ),
+            )
+
+            # Playground sample inputs for the profiles added with the built-in
+            # decision work. The presets live next to each profile's spec; IS NULL
+            # keeps the backfill idempotent and never overwrites an edited sample.
+            from backend.agent_decisions import BUILTIN_DECISION_SPECS
+            from backend.dmss_decision_profile import SAFETY_COMMAND_SPEC
+            samples = {key: BUILTIN_DECISION_SPECS[key].playground_preset
+                       for key in ("cmp.path_route", "safety.ssh_read", "agent.task_relevance",
+                                   "agent.goal_completion")}
+            samples["safety.command"] = SAFETY_COMMAND_SPEC["playground_preset"]
+            cursor.executemany(
+                "UPDATE decision_profiles SET sample_input_json = ? "
+                "WHERE profile_key = ? AND sample_input_json IS NULL",
+                [(json.dumps(sample, ensure_ascii=False), key) for key, sample in samples.items()],
+            )
+
             # Decision Activity holds diagnostic metadata and, unless switched off, the
             # validated, secret-free input of each invocation (bounded; redactable). It never
             # stores policy metadata, credentials, raw provider content, candidates, or logits.

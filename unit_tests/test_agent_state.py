@@ -706,3 +706,11 @@ class TestStates:
         ])
         assert 'Keep this list current' in ms.render()
         assert 'Keep this list current' not in ms.render(update_tasks_available=False)
+
+
+def test_clear_tasks_empties_the_list_and_restarts_ids():
+    ms = AgentState(mode="execute")
+    ms.update_tasks("set", tasks=["a", "b"])
+    assert ms.clear_tasks() == 2
+    assert ms.tasks == [] and ms._next_task_id == 1
+    assert ms.clear_tasks() == 0

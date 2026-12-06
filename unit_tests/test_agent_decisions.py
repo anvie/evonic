@@ -9,12 +9,14 @@ from backend.agent_decisions import (
     GOAL_COMPLETION,
     PATH_ROUTE,
     SSH_READ,
+    TASK_RELEVANCE,
     TASK_COMPLEXITY,
     BuiltinDecisionRunner,
     goal_abandonment_input,
     goal_completion_input,
     path_route_input,
     ssh_read_input,
+    task_relevance_input,
     task_complexity_input,
 )
 from backend.tools.lib.decision_models import DecisionError, DecisionErrorCode, DecisionFieldResult, DecisionResult, ProviderMetadata, TimingMetadata
@@ -55,6 +57,8 @@ class Runtime:
     (PATH_ROUTE, path_route_input("Add one more test", {"title": "Tests"}, [], ""),
      {"route": "continue", "target": "none", "reference": "none"}),
     (SSH_READ, ssh_read_input("cat ~/.ssh/id_rsa", "bash"), {"reads_ssh": True}),
+    (TASK_RELEVANCE, task_relevance_input("Write a poem", [{"text": "Add tests", "status": "pending"}], "Path", "Goal"),
+     {"action": "clear"}),
     (GOAL_COMPLETION, goal_completion_input("Ship feature", "Done", [], 0, 5), {"decision": "complete"}),
     (GOAL_ABANDONMENT, goal_abandonment_input("Goal", "Impossible", "Tried", [], 1, 5), {"verdict": "accept"}),
 ])

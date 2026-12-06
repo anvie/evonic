@@ -4,10 +4,11 @@ CMP (Context Memory Path) — path store.
 Pure functions over the `ms.cmp` dict (persisted inside session_state).
 No I/O, no LLM calls. Each path record is a "path card" plus transcript
 segments (chatlog ts ranges) plus a snapshot of the per-task AgentState
-fields (mode/plan_file/auto_trivial) — restored on switch.
+fields (mode/plan_file/auto_trivial/tasks) — restored on switch.
 """
 from __future__ import annotations
 
+import copy
 import re
 import time
 
@@ -33,7 +34,7 @@ ARTIFACTS_MAX = 8
 VALID_STATUSES = {"active", "preserved", "archived"}
 
 # AgentState fields snapshotted per path (the single-slot per-task state)
-SNAPSHOT_FIELDS = ("mode", "plan_file", "auto_trivial")
+SNAPSHOT_FIELDS = ("mode", "plan_file", "auto_trivial", "tasks", "next_task_id")
 
 
 def _now_ms() -> int:
@@ -339,6 +340,8 @@ def _new_path_record(pid: str, title: str, goal: str, now_ts: int,
         "mode": None,
         "plan_file": None,
         "auto_trivial": False,
+        "tasks": None,
+        "next_task_id": 1,
     })
 
 
@@ -379,6 +382,9 @@ def create_path(cmp: dict, ms, title: str, goal: str = "",
     ms.mode = "execute" if trivial else "plan"
     ms.plan_file = None
     ms.auto_trivial = trivial
+    # A new deliverable starts with its own task list; the old path's list was
+    # snapshotted by _suspend_active and returns with it on switch_to.
+    ms.tasks, ms._next_task_id = [], 1
 
     cmp["stats"]["branches"] = cmp["stats"].get("branches", 0) + 1
     restore_lineage(cmp, pid, now_ts)
@@ -408,10 +414,16 @@ def switch_to(cmp: dict, ms, target_id: str, now_ts: int = None) -> dict:
     ms.mode = target.get("mode") or "execute"
     ms.plan_file = target.get("plan_file")
     ms.auto_trivial = bool(target.get("auto_trivial"))
+    # Paths suspended before tasks were snapshotted have none: they restore empty.
+    from backend.agent_state import AgentState
+    ms.tasks, ms._next_task_id = AgentState._normalize_task_list(
+        target.get("tasks"), target.get("next_task_id", 1))
     # Clear the stored snapshot while live (avoids stale double-truth)
     target["mode"] = None
     target["plan_file"] = None
     target["auto_trivial"] = False
+    target["tasks"] = None
+    target["next_task_id"] = 1
 
     _set_status(target, "active", now_ts)  # reactivation resets the clock
     target["last_active"] = now_ts
@@ -431,6 +443,8 @@ def _suspend_active(cmp: dict, ms, now_ts: int) -> dict:
     path["mode"] = ms.mode
     path["plan_file"] = ms.plan_file
     path["auto_trivial"] = ms.auto_trivial
+    path["tasks"] = copy.deepcopy(ms.tasks)
+    path["next_task_id"] = ms._next_task_id
     _set_status(path, "preserved", now_ts)
     path["last_active"] = now_ts
     # card_stale untouched: the compactor finalizes the card right before
