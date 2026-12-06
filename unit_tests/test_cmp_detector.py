@@ -475,3 +475,84 @@ def test_envelope_parse_matrix():
     with patch('backend.task_classifier._get_classifier_client',
                return_value=raising):
         assert detect(ms.cmp, ms, LONG_NEW_TASK)['decision'] == 'continue'
+
+
+# ── Decision model first (cmp.path_route), LLM as fallback ───────────────────
+
+def _routed(route, target='none', reference='none'):
+    runner = MagicMock()
+    runner.decide.return_value = {'route': route, 'target': target, 'reference': reference}
+    return patch('backend.agent_decisions.get_builtin_decision_runner', return_value=runner), runner
+
+
+def test_decision_model_routes_without_an_llm_call():
+    ms = _session()
+    for values, expected in [
+        (('continue',), ('continue', None)),
+        (('return', 'p1'), ('return', 'A1')),
+    ]:
+        routed, _ = _routed(*values)
+        with routed, patch('backend.task_classifier._get_classifier_client') as client:
+            result = detect(ms.cmp, ms, LONG_NEW_TASK)
+        assert (result['decision'], result['target']) == expected
+        assert result['layer'] == 'DecisionModel'
+        client.assert_not_called()
+    assert ms.cmp['stats']['detector_decision_calls'] == 2
+    assert ms.cmp['stats']['detector_llm_calls'] == 0
+
+
+def test_decision_model_branch_asks_the_llm_only_for_a_name():
+    ms = _session()
+    routed, _ = _routed('dep_branch', 'p1', reference='p1')
+    with routed, _patch_llm({'title': 'Price scraper', 'action': 'build scraper'}) as llm:
+        result = detect(ms.cmp, ms, LONG_NEW_TASK)
+
+    assert (result['decision'], result['target']) == ('dep_branch', 'A1')
+    assert result['new_path'] == {'title': 'Price scraper', 'action': 'build scraper'}
+    assert result['pin'] == ['A1']
+    assert result['card_delta'] is None
+    assert llm.return_value.chat_completion.call_count == 1
+
+
+def test_decision_model_branch_keeps_mechanical_title_when_naming_fails():
+    ms = _session()
+    routed, _ = _routed('indep_branch')
+    failing = MagicMock()
+    failing.chat_completion.return_value = {'success': False}
+    with routed, patch('backend.task_classifier._get_classifier_client', return_value=failing):
+        result = detect(ms.cmp, ms, LONG_NEW_TASK)
+    assert (result['decision'], result['new_path']) == ('indep_branch', None)
+
+
+def test_decision_model_invalid_target_degrades_safely():
+    ms = _session()
+    routed, _ = _routed('return', 'p8')  # slot with no candidate behind it
+    with routed:
+        result = detect(ms.cmp, ms, LONG_NEW_TASK)
+    assert (result['decision'], result['target']) == ('continue', None)
+    routed, _ = _routed('return', 'active')  # active path is not a return target
+    with routed:
+        assert detect(ms.cmp, ms, LONG_NEW_TASK)['decision'] == 'continue'
+
+
+def test_unavailable_decision_model_falls_back_to_the_llm():
+    ms = _session()
+    runner = MagicMock()
+    runner.decide.return_value = None
+    with patch('backend.agent_decisions.get_builtin_decision_runner', return_value=runner), \
+            _patch_llm({'route': 'return', 'target': 'A1'}):
+        result = detect(ms.cmp, ms, LONG_NEW_TASK)
+    assert (result['decision'], result['target'], result['layer']) == ('return', 'A1', 'LLM')
+    assert ms.cmp['stats']['detector_llm_calls'] == 1
+
+
+def test_route_candidates_rank_lexical_hits_first_and_cap_at_eight():
+    ms = _session()
+    for i in range(10):
+        store.create_path(ms.cmp, ms, f'filler {i}', goal='unrelated', now_ts=3000 + i)
+    ms.cmp['paths']['A1']['last_active'] = 1  # oldest: only the lexical hit can surface it
+    from backend.agent_runtime.cmp.detector import _route_candidates
+    cands = _route_candidates(ms.cmp, 'fix the client website deploy')
+    assert len(cands) == 8
+    assert cands[0]['id'] == 'A1' and cands[0]['slot'] == 'p1'
+    assert ms.cmp['active_id'] not in {c['id'] for c in cands}

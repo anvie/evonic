@@ -1552,13 +1552,23 @@ class SchemaMixin:
                     }]}, sort_keys=True, separators=(",", ":")),
                 ),
                 (
-                    "agent.path_boundary",
-                    "Path Detection (CMP)",
-                    "Determines whether a bounded incoming request belongs to the current task path.",
-                    json.dumps({"version": "decision-schema/v1", "fields": [{
-                        "key": "belongs_to_current", "kind": "boolean",
-                        "description": "Whether the incoming request belongs to the current task path.",
-                    }]}, sort_keys=True, separators=(",", ":")),
+                    "cmp.path_route",
+                    "Path Routing (CMP)",
+                    "Routes an incoming message to the active path, a previous path, or a new branch of the session path map.",
+                    json.dumps({"version": "decision-schema/v1", "fields": [
+                        {"key": "route", "kind": "choice",
+                         "description": "Where the new message goes: keep working the active path, resume another path, "
+                                        "start a new deliverable that consumes another path, or start an unrelated one.",
+                         "choices": ["continue", "return", "dep_branch", "indep_branch"]},
+                        {"key": "target", "kind": "choice",
+                         "description": "The candidate slot the route points to: the path to resume (return) or the path "
+                                        "the new deliverable consumes (dep_branch). none when the route needs no target.",
+                         "choices": ["none"] + [f"p{i}" for i in range(1, 9)]},
+                        {"key": "reference", "kind": "choice",
+                         "description": "A non-active candidate slot whose stored facts the message asks about or recaps, "
+                                        "or none.",
+                         "choices": ["none"] + [f"p{i}" for i in range(1, 9)]},
+                    ]}, sort_keys=True, separators=(",", ":")),
                 ),
             )
             cursor.executemany(
@@ -1569,6 +1579,20 @@ class SchemaMixin:
                 ) VALUES (?, ?, ?, 0, 'off', 'decision-schema/v1', '1', ?, '', NULL, 3000, 0, 0.0)""",
                 builtin_agent_profiles,
             )
+            # CMP routing replaced the narrower agent.path_boundary veto: an
+            # installation that had a model assigned there keeps it, and the
+            # retired row is dropped so the copy happens once.
+            cursor.execute(
+                """UPDATE decision_profiles SET
+                       enabled = (SELECT enabled FROM decision_profiles WHERE profile_key = 'agent.path_boundary'),
+                       mode = (SELECT mode FROM decision_profiles WHERE profile_key = 'agent.path_boundary'),
+                       primary_model_id = (SELECT primary_model_id FROM decision_profiles WHERE profile_key = 'agent.path_boundary'),
+                       fallback_model_ids_json = (SELECT fallback_model_ids_json FROM decision_profiles WHERE profile_key = 'agent.path_boundary')
+                   WHERE profile_key = 'cmp.path_route' AND mode = 'off' AND primary_model_id = ''
+                     AND EXISTS (SELECT 1 FROM decision_profiles
+                                 WHERE profile_key = 'agent.path_boundary' AND primary_model_id != '')"""
+            )
+            cursor.execute("DELETE FROM decision_profiles WHERE profile_key = 'agent.path_boundary'")
             # The learned-skill gate is active from the start: it names no model
             # and runs on the default decision models (System > General >
             # Models & Routing). Until those are set it has no effect and the

@@ -92,7 +92,7 @@ window.decisionModels = {
         </article>`;
     },
 
-    isBuiltin(key) { return ["safety.command", "agent.task_complexity", "agent.path_boundary", "agent.goal_completion", "agent.goal_abandonment", "agent.skill_worthiness"].includes(key); },
+    isBuiltin(key) { return ["safety.command", "agent.task_complexity", "cmp.path_route", "agent.goal_completion", "agent.goal_abandonment", "agent.skill_worthiness"].includes(key); },
     escape(value) { const el = document.createElement("div"); el.textContent = value == null ? "" : String(value); return el.innerHTML; },
 
     // Label with the model name only; ids and upstream names stay out of pickers.

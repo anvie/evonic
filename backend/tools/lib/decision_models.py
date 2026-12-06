@@ -22,7 +22,7 @@ FIELD_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 BUILTIN_PROFILE_KEYS = frozenset({
     "safety.command",
     "agent.task_complexity",
-    "agent.path_boundary",
+    "cmp.path_route",
     "agent.goal_completion",
     "agent.goal_abandonment",
 })

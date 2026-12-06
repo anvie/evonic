@@ -1,5 +1,12 @@
 """
-CMP single-pass turn detector — fully LLM-led routing plus card upkeep.
+CMP single-pass turn detector — decision-model-led routing, LLM fallback.
+
+The `cmp.path_route` Decision Profile routes the turn first (route, target,
+reference pin); the LLM is then only asked to name a new path. When the
+profile is off, unconfigured or fails, the original single LLM pass below
+decides everything.
+
+LLM fallback pass: fully LLM-led routing plus card upkeep.
 
 ONE LLM call per turn returns a structured op envelope: the 4-class boundary
 route, a delta for the ACTIVE path's card (outcome/new facts/new artifacts)
@@ -134,6 +141,91 @@ def _parse_envelope(content: str) -> dict | None:
             'card_delta': card, 'pin': pin}
 
 
+_MAX_ROUTE_CANDIDATES = 8
+
+
+def _route_candidates(cmp: dict, text: str) -> list:
+    """Up to _MAX_ROUTE_CANDIDATES non-active paths for the decision model,
+    best first: lexical hits on the message, the active path's parents, then
+    the most recently active. Each gets a `p<N>` slot — the profile schema is
+    fixed, so it cannot name session-specific path ids."""
+    from backend.agent_decisions import PATH_ROUTE_SLOTS
+    from backend.agent_runtime.cmp import store
+    paths = cmp['paths']
+    order = [h['id'] for h in store.search_cmp_paths(cmp, text, limit=_MAX_ROUTE_CANDIDATES)]
+    order += (paths[cmp['active_id']].get('depends_on') or [])
+    order += sorted((pid for pid in paths if pid != cmp['active_id']),
+                    key=lambda pid: paths[pid].get('last_active') or 0, reverse=True)
+    picked = []
+    for pid in order:
+        if pid in paths and pid != cmp['active_id'] and pid not in picked:
+            picked.append(pid)
+    out = []
+    for slot, pid in zip(PATH_ROUTE_SLOTS, picked[:_MAX_ROUTE_CANDIDATES]):
+        p = paths[pid]
+        out.append({'slot': slot, 'id': pid, 'title': p.get('title'),
+                    'goal': p.get('goal') or p.get('outcome'),
+                    'tags': p.get('tags') or [], 'builds_on': p.get('depends_on') or []})
+    return out
+
+
+def _validate_route(cmp: dict, decision: str, target):
+    """Check a verdict's target against the live graph. Returns
+    (decision, target, note); note is set when the verdict was downgraded."""
+    if decision == 'return' and (target not in cmp['paths'] or target == cmp['active_id']):
+        return 'continue', None, f'said return:{target} but target is invalid/active'
+    if decision == 'dep_branch' and target not in cmp['paths']:
+        return 'indep_branch', None, f'said dep_branch:{target} but target unknown — downgraded'
+    return decision, target, None
+
+
+def _name_path_llm(text: str, recent_dialogue: str, session_id: str = None,
+                   agent_id: str = None) -> dict | None:
+    """Name a new path — the one free-text output the decision model cannot
+    give. Returns {'title','action'} or None (mechanical title stays)."""
+    try:
+        from backend.agent_runtime.llm_json import extract_first_json
+        from backend.task_classifier import _get_classifier_client, classifier_chat
+        dialogue_block = (f"## Recent conversation (for context)\n{recent_dialogue}\n\n"
+                          if recent_dialogue else "")
+        response = classifier_chat(
+            _get_classifier_client('cmp_model_id'),
+            [{"role": "system", "content": prompts.NAME_SYSTEM},
+             {"role": "user", "content": prompts.NAME_USER.format(
+                 dialogue_block=dialogue_block, user_text=text[:4000])}],
+            max_tokens=512, log_label="CMP naming", source="cmp",
+            archive_category="naming", session_id=session_id, agent_id=agent_id)
+        if not response.get('success'):
+            return None
+        msg = ((response.get('response', {}).get('choices') or [{}])[0]).get('message', {})
+        env = extract_first_json((msg.get('content') or msg.get('reasoning_content') or '')
+                                 .translate(_SMART_QUOTES), require_key='title')
+        if isinstance(env, dict) and str(env.get('title') or '').strip():
+            return {'title': str(env['title']), 'action': str(env.get('action') or '')}
+    except Exception:
+        _logger.warning("CMP naming call failed — keeping the mechanical title", exc_info=True)
+    return None
+
+
+def _route_by_decision_model(cmp: dict, text: str, recent_dialogue: str):
+    """Ask the cmp.path_route profile. Returns (decision, target, pin) with the
+    target already mapped from its slot to a path id, or None when the profile
+    gave no usable answer (the caller falls back to the LLM)."""
+    from backend.agent_decisions import get_builtin_decision_runner, path_route_input
+    candidates = _route_candidates(cmp, text)
+    values = get_builtin_decision_runner().decide(
+        'cmp.path_route',
+        path_route_input(text, cmp['paths'][cmp['active_id']], candidates, recent_dialogue))
+    if not values:
+        return None
+    by_slot = {c['slot']: c['id'] for c in candidates}
+    target = values['target']
+    target = cmp['active_id'] if target == 'active' else by_slot.get(target)
+    ref = by_slot.get(values['reference'])
+    return values['route'], target, [ref] if ref else []
+
+
+
 def _call_turn_llm(cmp: dict, ms, text: str, recent_tail: str,
                    recent_dialogue: str, initializing: bool,
                    session_id: str = None, agent_id: str = None) -> dict | None:
@@ -247,18 +339,27 @@ def detect(cmp: dict, ms, user_text: str, recent_tail: str = '',
                      f'short message (<= {_SHORT_MSG_MAX_WORDS} words), no path id — '
                      'insufficient signal to switch')
 
-    # The Decision Profile has a narrower contract than CMP's route envelope:
-    # it can safely veto a path switch, but never creates one. This preserves
-    # the historic detector as the default for every profile failure.
-    try:
-        from backend.agent_decisions import get_builtin_decision_runner, path_boundary_input
-        active = cmp.get('paths', {}).get(cmp.get('active_id'), {})
-        boundary = get_builtin_decision_runner().decide(
-            'agent.path_boundary', path_boundary_input(text, active.get('goal'), active.get('title')))
-        if boundary and boundary.get('belongs_to_current') is True:
-            return _done('continue', None, 'DecisionProfile', 'profile says request belongs to active path')
-    except Exception:
-        _logger.debug('Decision Profile path boundary unavailable; using CMP detector', exc_info=True)
+    # Decision model first: it routes without any LLM call. Any profile
+    # failure (off, no model, timeout, low confidence, malformed) returns None
+    # and the LLM pass below decides, exactly as before.
+    if not initializing:
+        try:
+            routed = _route_by_decision_model(cmp, text, recent_dialogue)
+        except Exception:
+            _logger.debug('Decision Profile cmp.path_route unavailable; using the LLM', exc_info=True)
+            routed = None
+        if routed is not None:
+            cmp.setdefault('stats', {})['detector_decision_calls'] = \
+                cmp['stats'].get('detector_decision_calls', 0) + 1
+            decision, target, pin = routed
+            decision, target, note = _validate_route(cmp, decision, target)
+            new_path = None
+            if decision in ('dep_branch', 'indep_branch'):
+                new_path = _name_path_llm(text, recent_dialogue,
+                                          session_id=session_id, agent_id=agent_id)
+            return _done(decision, target, 'DecisionModel',
+                         f'decision model verdict{f" ({note})" if note else ""}',
+                         new_path=new_path, pin=pin)
 
     try:
         env = _call_turn_llm(cmp, ms, text, recent_tail, recent_dialogue,
@@ -282,14 +383,10 @@ def detect(cmp: dict, ms, user_text: str, recent_tail: str = '',
 
     # Validate targets against the live graph; anything off → continue.
     # The card delta stays valid either way (it describes the active path).
-    if decision == 'return' and (target not in cmp['paths']
-                                 or target == cmp['active_id']):
-        return _done('continue', None, 'LLM',
-                     f'LLM said return:{target} but target is invalid/active',
+    decision, target, note = _validate_route(cmp, decision, target)
+    if note:
+        return _done(decision, target, 'LLM', f'LLM {note}',
+                     new_path=new_path if decision == 'indep_branch' else None,
                      card_delta=card_delta)
-    if decision == 'dep_branch' and target not in cmp['paths']:
-        return _done('indep_branch', None, 'LLM',
-                     f'LLM said dep_branch:{target} but target unknown — downgraded',
-                     new_path=new_path, card_delta=card_delta)
     return _done(decision, target, 'LLM', 'LLM verdict',
                  new_path=new_path, card_delta=card_delta, pin=pin)

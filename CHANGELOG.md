@@ -4,6 +4,8 @@
 
 ### Features
 
+- **CMP routes each turn with a decision model first and falls back to the LLM.** The new `cmp.path_route` Decision Profile (replacing `agent.path_boundary`, which could only keep work on the active path) chooses continue, return, dep_branch or indep_branch and the path it points to, from up to eight ranked candidate paths. No LLM call runs on a decision-model turn, except a short one that names a newly created path. When the profile is off, has no model, or fails (timeout, error, low confidence, malformed answer), the original single-pass LLM detector decides. A decision-model turn does not refresh the active path's card; the existing mechanical fill covers it. A model already assigned to `agent.path_boundary` is carried over automatically.
+
 - **Kanban task creation procedure shipped as a default KB file.** Every new agent receives `kanban-task-creation-procedure.md`, which states the six principles of task creation, including the atomic-task rule: one concrete write deliverable per task, no purely read-only tasks, and investigation or review steps folded into the write task they serve. `DEFAULT_KB_FILES` now lives in `backend/default_kb.py` and is shared by the agent factory, the setup wizard and `evonic doctor --fix`, whose new section `10c. Default KB File Backfill` copies a missing default KB file into an existing agent without overwriting one the user has edited.
 
 ### Improvements

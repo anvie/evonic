@@ -22,9 +22,10 @@ _LOG = logging.getLogger(__name__)
 PROFILE_VERSION = "1"
 TIMEOUT_MS = 3_000
 MAX_TEXT_CHARS = 2_000
+PATH_ROUTE_SLOTS = tuple(f"p{i}" for i in range(1, 9))
 
 TASK_COMPLEXITY = "agent.task_complexity"
-PATH_BOUNDARY = "agent.path_boundary"
+PATH_ROUTE = "cmp.path_route"
 GOAL_COMPLETION = "agent.goal_completion"
 GOAL_ABANDONMENT = "agent.goal_abandonment"
 SKILL_WORTHINESS = "agent.skill_worthiness"
@@ -53,13 +54,26 @@ BUILTIN_DECISION_SPECS = {
         ("task_text",),
         {"task_text": "Add a README section explaining installation."},
     ),
-    PATH_BOUNDARY: BuiltinDecisionSpec(
-        PATH_BOUNDARY,
-        ({"key": "belongs_to_current", "kind": FieldKind.BOOLEAN.value,
-          "description": "Whether the incoming request belongs to the current task path."},),
-        ("user_text", "active_goal", "active_title"),
-        {"user_text": "Please add one more test for the current feature.",
-         "active_goal": "Add validation to the upload endpoint.", "active_title": "Upload validation"},
+    PATH_ROUTE: BuiltinDecisionSpec(
+        PATH_ROUTE,
+        ({"key": "route", "kind": FieldKind.CHOICE.value,
+          "description": "Where the new message goes: keep working the active path, resume another path, "
+                         "start a new deliverable that consumes another path, or start an unrelated one.",
+          "choices": ["continue", "return", "dep_branch", "indep_branch"]},
+         {"key": "target", "kind": FieldKind.CHOICE.value,
+          "description": "The candidate slot the route points to: the path to resume (return) or the path "
+                         "the new deliverable consumes (dep_branch). none when the route needs no target.",
+          "choices": ["none", *PATH_ROUTE_SLOTS]},
+         {"key": "reference", "kind": FieldKind.CHOICE.value,
+          "description": "A non-active candidate slot whose stored facts the message asks about or recaps, "
+                         "or none.",
+          "choices": ["none", *PATH_ROUTE_SLOTS]}),
+        ("user_text", "active_path", "candidates", "recent_dialogue"),
+        {"user_text": "Back to the upload validation and add a size limit.",
+         "active_path": {"title": "Invoice report", "goal": "Create the monthly invoice report.", "outcome": ""},
+         "candidates": [{"slot": "p1", "title": "Upload validation",
+                         "goal": "Add validation to the upload endpoint.", "tags": ["upload"], "builds_on": []}],
+         "recent_dialogue": "user: make the invoice report"},
     ),
     GOAL_COMPLETION: BuiltinDecisionSpec(
         GOAL_COMPLETION,
@@ -108,9 +122,18 @@ def task_complexity_input(task_text: Any) -> dict[str, str]:
     return {"task_text": _compact(task_text)}
 
 
-def path_boundary_input(user_text: Any, active_goal: Any, active_title: Any) -> dict[str, str]:
-    return {"user_text": _compact(user_text), "active_goal": _compact(active_goal, 600),
-            "active_title": _compact(active_title, 200)}
+def path_route_input(user_text: Any, active: Mapping[str, Any], candidates: Any,
+                     recent_dialogue: Any) -> dict[str, Any]:
+    return {"user_text": _compact(user_text),
+            "active_path": {"title": _compact(active.get("title"), 200),
+                            "goal": _compact(active.get("goal"), 600),
+                            "outcome": _compact(active.get("outcome"), 400)},
+            "candidates": [{"slot": _compact(c.get("slot"), 4), "title": _compact(c.get("title"), 200),
+                            "goal": _compact(c.get("goal"), 300),
+                            "tags": [_compact(t, 40) for t in list(c.get("tags") or [])[:6]],
+                            "builds_on": [_compact(b, 4) for b in list(c.get("builds_on") or [])[:4]]}
+                           for c in list(candidates or [])[:len(PATH_ROUTE_SLOTS)]],
+            "recent_dialogue": _compact(recent_dialogue, 1600)}
 
 
 def goal_completion_input(goal: Any, candidate_response: Any, tasks: Any,

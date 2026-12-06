@@ -67,7 +67,7 @@ def test_schema_is_created_idempotently_and_profile_round_trips():
 def test_builtin_agent_profiles_are_seeded_disabled_and_idempotent():
     db._init_tables()
     profiles = {profile["profile_key"]: profile for profile in db.list_decision_profiles()}
-    for key in ("agent.task_complexity", "agent.path_boundary"):
+    for key in ("agent.task_complexity", "cmp.path_route"):
         profile = profiles[key]
         assert profile["enabled"] is False
         assert profile["mode"] == "off"
@@ -77,7 +77,7 @@ def test_builtin_agent_profiles_are_seeded_disabled_and_idempotent():
     # A later startup preserves the same seed rows rather than replacing them.
     db._init_tables()
     assert len([profile for profile in db.list_decision_profiles()
-                if profile["profile_key"] in {"agent.task_complexity", "agent.path_boundary"}]) == 2
+                if profile["profile_key"] in {"agent.task_complexity", "cmp.path_route"}]) == 2
 
 
 def test_api_crud_disable_conflict_and_secret_free_model_reference(client):

@@ -7,7 +7,7 @@ Evonic can optionally route three bounded agent judgments through the generic De
 | Key | Result | Bounded Playground input | Legacy fallback |
 | --- | --- | --- | --- |
 | `agent.task_complexity` | `complexity`: `trivial` or `complex` | `task_text` (2,000 characters) | Existing heuristics and task-classifier call; defaults to `complex`. |
-| `agent.path_boundary` | `belongs_to_current`: boolean | `user_text`, `active_goal`, `active_title` | Existing CMP detector. A positive profile result may only keep work on the active path; it never creates or switches a path. |
+| `cmp.path_route` | `route`: `continue`, `return`, `dep_branch`, or `indep_branch`; `target` and `reference`: `none`, `active` (target only), or a candidate slot `p1`–`p8` | `user_text`, `active_path` (title, goal, outcome), up to 8 `candidates` (slot, title, goal, tags, builds_on), and `recent_dialogue` | CMP detector. The profile routes the turn; the LLM is then asked only to name a new path. Any profile failure runs the full single-pass LLM detector instead. |
 | `agent.goal_completion` | `decision`: `complete`, `continue`, or `blocked` | Goal, candidate response, at most 12 compact task-status strings, and nudge counts | Existing goal evaluator; it remains fail-open (`complete`) if evaluation fails. |
 | `agent.skill_worthiness` | `action`: `skip`, `create`, or `update` | User request, at most 40 `tool:ok/error` steps, final response, and at most 30 learned-skill briefs | The tool-count heuristic alone; the skill learner then decides for itself whether to write a skill. |
 

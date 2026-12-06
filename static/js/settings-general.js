@@ -68,7 +68,7 @@ window.settingsGeneral = {
                 classifierModelId: classifier ? classifier.model_id || "" : "",
                 cmpModelId: cmpModel ? cmpModel.model_id || "" : "",
                 taskDecisionProfile: this._profile(decisionProfiles.profiles, "agent.task_complexity"),
-                cmpDecisionProfile: this._profile(decisionProfiles.profiles, "agent.path_boundary"),
+                cmpDecisionProfile: this._profile(decisionProfiles.profiles, "cmp.path_route"),
             });
             const clsToggle = document.getElementById("task-classifier-toggle");
             if (clsToggle && classifier) clsToggle.checked = !!classifier.enabled;
@@ -400,7 +400,7 @@ window.settingsGeneral = {
             classifierModelId: val("task-classifier-model-select"),
             cmpModelId: val("cmp-model-select"),
             taskDecisionProfile: this._profileFromSelect("agent.task_complexity", "task-classifier-decision-model-select"),
-            cmpDecisionProfile: this._profileFromSelect("agent.path_boundary", "cmp-decision-model-select"),
+            cmpDecisionProfile: this._profileFromSelect("cmp.path_route", "cmp-decision-model-select"),
         };
     },
 
@@ -534,7 +534,7 @@ window.settingsGeneral = {
             });
         };
         bindDecisionProfileSelect("agent.task_complexity", "task-classifier-decision-model-select");
-        bindDecisionProfileSelect("agent.path_boundary", "cmp-decision-model-select");
+        bindDecisionProfileSelect("cmp.path_route", "cmp-decision-model-select");
 
         // Public history: guarded by an explicit confirm modal when enabling
         AutoSave.registerGuard("public_history", (enabling) => {

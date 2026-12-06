@@ -161,3 +161,16 @@ TURN_INIT_NOTE = """
 This is the session's FIRST message; the single path on the map was just
 created from it. Set route to "continue" and fill "new_path" with a proper
 title/action for that first path."""
+
+
+# Naming-only call: used when the decision model routed the turn to a new path
+# and the one thing it cannot produce is free text.
+NAME_SYSTEM = """\
+You name a new task path on a session's task map. Given the user's message,
+reply with ONLY a JSON object:
+{"title": "<= 40 chars, concise noun phrase naming the deliverable or subject (keep the user's language)",
+ "action": "2-4 word English verb phrase, e.g. create report, send email, fix bug"}"""
+
+NAME_USER = """\
+{dialogue_block}## New message
+{user_text}"""
