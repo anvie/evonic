@@ -8,11 +8,13 @@ from backend.agent_decisions import (
     GOAL_ABANDONMENT,
     GOAL_COMPLETION,
     PATH_ROUTE,
+    SSH_READ,
     TASK_COMPLEXITY,
     BuiltinDecisionRunner,
     goal_abandonment_input,
     goal_completion_input,
     path_route_input,
+    ssh_read_input,
     task_complexity_input,
 )
 from backend.tools.lib.decision_models import DecisionError, DecisionErrorCode, DecisionFieldResult, DecisionResult, ProviderMetadata, TimingMetadata
@@ -52,6 +54,7 @@ class Runtime:
     (TASK_COMPLEXITY, task_complexity_input("Small documentation change"), {"complexity": "trivial"}),
     (PATH_ROUTE, path_route_input("Add one more test", {"title": "Tests"}, [], ""),
      {"route": "continue", "target": "none", "reference": "none"}),
+    (SSH_READ, ssh_read_input("cat ~/.ssh/id_rsa", "bash"), {"reads_ssh": True}),
     (GOAL_COMPLETION, goal_completion_input("Ship feature", "Done", [], 0, 5), {"decision": "complete"}),
     (GOAL_ABANDONMENT, goal_abandonment_input("Goal", "Impossible", "Tried", [], 1, 5), {"verdict": "accept"}),
 ])

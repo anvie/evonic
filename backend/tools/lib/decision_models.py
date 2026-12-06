@@ -21,6 +21,7 @@ FIELD_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 
 BUILTIN_PROFILE_KEYS = frozenset({
     "safety.command",
+    "safety.ssh_read",
     "agent.task_complexity",
     "cmp.path_route",
     "agent.goal_completion",

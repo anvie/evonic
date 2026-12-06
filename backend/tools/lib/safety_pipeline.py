@@ -224,6 +224,55 @@ class SafetyPipeline:
     def check(self, code: str, tool_type: str = "python",
               agent_context: dict[str, Any] | None = None,
               decim_settings: Any = None) -> dict:
+        """Run the HMADS/DMSS verdict, then the decision-model SSH read guard."""
+        result = self._check_primary(code, tool_type, agent_context, decim_settings)
+        return self._apply_ssh_read_guard(result, code, tool_type)
+
+    def _apply_ssh_read_guard(self, result: dict, code: str, tool_type: str) -> dict:
+        """Raise a verdict to approval when the decision model sees a ~/.ssh read.
+
+        Complements DMSS: HMADS patterns catch a literal ``.ssh`` path, the
+        ``safety.ssh_read`` profile also catches ones assembled indirectly
+        (variables, globs, encoding).  It only ever makes a verdict stricter and
+        is a no-op without an available decision model (profile off, no model,
+        timeout, low confidence, malformed answer), so it never blocks work on
+        its own failure.  A verdict that already needs approval is left alone.
+        """
+        if tool_type not in SCOPED_TOOL_TYPES or \
+                _LEVEL_RANK.get(result.get("level"), 0) >= _LEVEL_RANK["requires_approval"]:
+            return result
+        try:
+            from backend.agent_decisions import get_builtin_decision_runner, ssh_read_input
+            verdict = get_builtin_decision_runner().decide(
+                "safety.ssh_read", ssh_read_input(code, tool_type))
+        except Exception:
+            logger.debug("SSH read guard unavailable; verdict unchanged", exc_info=True)
+            return result
+        if not verdict or verdict.get("reads_ssh") is not True:
+            return result
+
+        info = _generate_approval_info(["ssh_access"], 1)
+        info.update({"risk_level": "high",
+                     "description": "This action reads SSH keys or configuration, which may expose private credentials."})
+        guarded = dict(result)
+        guarded.update({
+            "level": "requires_approval",
+            "score": max(result.get("score", 0), 14),
+            "reasons": list(result.get("reasons") or []) + ["Decision model detected a read of the ~/.ssh directory."],
+            "blocked_patterns": list(result.get("blocked_patterns") or []) + ["ssh_access"],
+            "requires_approval": True,
+            "approval_info": info,
+            "decision_source": "ssh_read_guard",
+            "decim_safety": {**(result.get("decim_safety") or {}), "decision_source": "ssh_read_guard",
+                             "ssh_read_guard": True, "model_level": result.get("level")},
+        })
+        logger.warning("[safety_pipeline] SSH read guard raised %s -> requires_approval tool=%s",
+                       result.get("level"), tool_type)
+        return guarded
+
+    def _check_primary(self, code: str, tool_type: str = "python",
+                       agent_context: dict[str, Any] | None = None,
+                       decim_settings: Any = None) -> dict:
         """Apply Decim Safety when operational, otherwise preserve HMADS exactly.
 
         In ``enforce`` mode DMSS is consulted first and a confident decision is
@@ -383,7 +432,13 @@ class SafetyPipeline:
     def _safety_command_profile(self):
         try:
             from models.db import db
-            return db.get_decision_profile("safety.command")
+            profile = db.get_decision_profile("safety.command")
+            # Disabled or off means "legacy decim_safety.* settings own DMSS"
+            # (docs/dmss-safety-command-migration.md), so it is not a profile
+            # path.  The built-in row exists from install, inactive.
+            if profile and profile.get("enabled") and profile.get("mode") != "off":
+                return profile
+            return None
         except Exception:
             return None
 
@@ -650,6 +705,8 @@ def verdict_provenance(safety: dict | None) -> dict:
         source, mode = "rules", "shadow"
     elif decision_source == "deterministic_fallback":
         source, mode = "rules", "fallback"
+    elif decision_source == "ssh_read_guard":
+        source, mode = "dmss", "enforce"
     elif decision_source == "decim_floor":
         # DMSS answered, HMADS overruled it: attribute the decision to the rules
         # so the badge never claims the model cleared something it did not.

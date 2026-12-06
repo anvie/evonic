@@ -313,6 +313,14 @@ class DecisionProfilesMixin:
         if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
             _fail("invalid_revision", "revision", "must be a positive integer")
         profile = self.validate_decision_profile(data, existing=existing)
+        if profile_key in BUILTIN_PROFILE_KEYS:
+            # The definition belongs to the code that consumes it; only the
+            # operational settings (enabled, mode, models, limits) are editable.
+            current = dict(existing, schema=parse_schema(existing["schema"]).to_dict())
+            for field in ("display_name", "description", "schema_version", "policy_version", "schema"):
+                if profile[field] != current[field]:
+                    _fail("builtin_profile", field,
+                          "built-in profiles are read-only; only enablement, mode, models and limits can be changed")
         with self._connect() as conn:
             cursor = conn.execute("""UPDATE decision_profiles SET
                 display_name = ?, description = ?, enabled = ?, mode = ?, schema_version = ?,

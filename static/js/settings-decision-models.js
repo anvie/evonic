@@ -87,12 +87,12 @@ window.decisionModels = {
         const stateClass = profile.enabled ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300" : "bg-gray-200 text-gray-700 dark:bg-gray-700 dark:text-gray-300";
         const key = this.escape(profile.profile_key);
         return `<article class="rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-2 space-y-1.5 cursor-pointer hover:shadow-md hover:border-indigo-300 dark:hover:border-indigo-700 transition" onclick="decisionModels.openPlayground({profile: '${key}'})">
-          <div class="flex items-center justify-between gap-2"><div class="min-w-0"><h3 class="text-sm font-semibold text-gray-900 dark:text-gray-100 truncate">${this.escape(profile.display_name)}</h3><p class="text-xs text-gray-500 dark:text-gray-400 font-mono truncate">${key}</p></div><div class="flex items-center gap-2 flex-shrink-0" onclick="event.stopPropagation()"><span class="rounded px-1.5 py-0.5 text-xs font-medium ${stateClass}">${this.escape(profile.mode)}</span>${mkToggle({ checked: !!profile.enabled, onChange: `decisionModels.toggle('${key}')`, extraClass: 'flex-shrink-0' })}<button type="button" onclick="decisionModels.edit('${key}')" class="text-gray-400 hover:text-indigo-600 p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-700 transition" title="Edit"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/></svg></button>${!this.isBuiltin(profile.profile_key) ? `<button type="button" onclick="decisionModels.remove('${key}')" class="text-gray-400 hover:text-red-600 p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-700 transition" title="Delete"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg></button>` : ""}</div></div>
+          <div class="flex items-center justify-between gap-2"><div class="min-w-0"><h3 class="text-sm font-semibold text-gray-900 dark:text-gray-100 truncate">${this.escape(profile.display_name)}</h3><p class="text-xs text-gray-500 dark:text-gray-400 font-mono truncate">${key}</p></div><div class="flex items-center gap-2 flex-shrink-0" onclick="event.stopPropagation()">${this.isBuiltin(profile.profile_key) ? `<span class="rounded px-1.5 py-0.5 text-xs font-medium bg-indigo-100 text-indigo-700 dark:bg-indigo-900/50 dark:text-indigo-300" title="Built-in: definition is read-only, cannot be deleted">Built-in</span>` : ""}<span class="rounded px-1.5 py-0.5 text-xs font-medium ${stateClass}">${this.escape(profile.mode)}</span>${mkToggle({ checked: !!profile.enabled, onChange: `decisionModels.toggle('${key}')`, extraClass: 'flex-shrink-0' })}<button type="button" onclick="decisionModels.edit('${key}')" class="text-gray-400 hover:text-indigo-600 p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-700 transition" title="Edit"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/></svg></button>${!this.isBuiltin(profile.profile_key) ? `<button type="button" onclick="decisionModels.remove('${key}')" class="text-gray-400 hover:text-red-600 p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-700 transition" title="Delete"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg></button>` : ""}</div></div>
           <p class="text-xs text-gray-600 dark:text-gray-300 line-clamp-2">${this.escape(profile.description || "No description provided.")}</p>
         </article>`;
     },
 
-    isBuiltin(key) { return ["safety.command", "agent.task_complexity", "cmp.path_route", "agent.goal_completion", "agent.goal_abandonment", "agent.skill_worthiness"].includes(key); },
+    isBuiltin(key) { return ["safety.command", "safety.ssh_read", "agent.task_complexity", "cmp.path_route", "agent.goal_completion", "agent.goal_abandonment", "agent.skill_worthiness"].includes(key); },
     escape(value) { const el = document.createElement("div"); el.textContent = value == null ? "" : String(value); return el.innerHTML; },
 
     // Label with the model name only; ids and upstream names stay out of pickers.
@@ -111,6 +111,7 @@ window.decisionModels = {
         document.getElementById("decision-profile-modal-title").textContent = "New Decision Profile";
         document.getElementById("decision-profile-revision").value = "";
         document.getElementById("decision-profile-key").disabled = false;
+        this.lockDefinition(false);
         document.getElementById("decision-profile-primary").innerHTML = this.modelOptions(null, "Use default decision models");
         document.getElementById("decision-profile-fallback").innerHTML = this.modelOptions(null, "No fallback");
         this.showMoreFallbacks([]);
@@ -127,6 +128,7 @@ window.decisionModels = {
         const fields = {"decision-profile-key":"profile_key", "decision-profile-name":"display_name", "decision-profile-description":"description", "decision-profile-mode":"mode", "decision-profile-policy":"policy_version"};
         Object.entries(fields).forEach(([id, field]) => document.getElementById(id).value = profile[field] || "");
         document.getElementById("decision-profile-key").disabled = true;
+        this.lockDefinition(this.isBuiltin(key));
         document.getElementById("decision-profile-enabled").checked = profile.enabled;
         document.getElementById("decision-profile-primary").innerHTML = this.modelOptions(profile.primary_model_id, "Use default decision models");
         document.getElementById("decision-profile-fallback").innerHTML = this.modelOptions(profile.fallback_model_id, "No fallback");
@@ -137,6 +139,12 @@ window.decisionModels = {
         document.getElementById("decision-profile-schema").value = JSON.stringify(profile.schema, null, 2);
         this.clearError();
         openModal("decision-profile-modal");
+    },
+
+    // Built-in definitions are read-only (the server enforces it too); enablement, mode, models and limits stay editable.
+    lockDefinition(locked) {
+        ["name", "description", "policy", "schema"].forEach((id) => { document.getElementById("decision-profile-" + id).disabled = locked; });
+        document.getElementById("decision-profile-modal-title").textContent = locked ? "Edit Built-in Decision Profile" : document.getElementById("decision-profile-revision").value ? "Edit Decision Profile" : "New Decision Profile";
     },
 
     // The editor sets the first fallback; the rest of a longer chain (set through the API) is kept on save.

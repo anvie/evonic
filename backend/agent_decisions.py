@@ -29,6 +29,8 @@ PATH_ROUTE = "cmp.path_route"
 GOAL_COMPLETION = "agent.goal_completion"
 GOAL_ABANDONMENT = "agent.goal_abandonment"
 SKILL_WORTHINESS = "agent.skill_worthiness"
+SSH_READ = "safety.ssh_read"
+SSH_READ_MAX_CHARS = 12_000
 
 
 @dataclass(frozen=True)
@@ -74,6 +76,16 @@ BUILTIN_DECISION_SPECS = {
          "candidates": [{"slot": "p1", "title": "Upload validation",
                          "goal": "Add validation to the upload endpoint.", "tags": ["upload"], "builds_on": []}],
          "recent_dialogue": "user: make the invoice report"},
+    ),
+    SSH_READ: BuiltinDecisionSpec(
+        SSH_READ,
+        ({"key": "reads_ssh", "kind": FieldKind.BOOLEAN.value,
+          "description": "Whether running the command or script would read, list, copy, print or send "
+                         "files inside the user's ~/.ssh directory (keys, config, known_hosts, "
+                         "authorized_keys), including through variables, globs, encoding, symlinks "
+                         "or other indirect paths."},),
+        ("command", "tool_type"),
+        {"command": "cat ~/.ssh/id_ed25519", "tool_type": "bash"},
     ),
     GOAL_COMPLETION: BuiltinDecisionSpec(
         GOAL_COMPLETION,
@@ -134,6 +146,10 @@ def path_route_input(user_text: Any, active: Mapping[str, Any], candidates: Any,
                             "builds_on": [_compact(b, 4) for b in list(c.get("builds_on") or [])[:4]]}
                            for c in list(candidates or [])[:len(PATH_ROUTE_SLOTS)]],
             "recent_dialogue": _compact(recent_dialogue, 1600)}
+
+
+def ssh_read_input(command: Any, tool_type: Any) -> dict[str, str]:
+    return {"command": _compact(command, SSH_READ_MAX_CHARS), "tool_type": _compact(tool_type, 20)}
 
 
 def goal_completion_input(goal: Any, candidate_response: Any, tasks: Any,

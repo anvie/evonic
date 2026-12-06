@@ -61,7 +61,7 @@ def test_schema_is_created_idempotently_and_profile_round_trips():
     assert created["revision"] == 1
 
     with sqlite3.connect(db.db_path) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM decision_profiles").fetchone()[0] == 5
+        assert conn.execute("SELECT COUNT(*) FROM decision_profiles").fetchone()[0] == 8
 
 
 def test_builtin_agent_profiles_are_seeded_disabled_and_idempotent():
@@ -102,7 +102,7 @@ def test_api_crud_disable_conflict_and_secret_free_model_reference(client):
     assert stale.status_code == 409
     assert stale.get_json()["error"]["code"] == "conflict"
     enabled = client.get("/api/admin/decision-profiles?enabled_only=1").get_json()["profiles"]
-    assert [profile["profile_key"] for profile in enabled] == ["agent.goal_abandonment", "agent.skill_worthiness"]
+    assert [profile["profile_key"] for profile in enabled] == ["agent.goal_abandonment", "agent.skill_worthiness", "safety.ssh_read"]
 
 
 def test_api_rejects_invalid_values_and_unknown_model_with_actionable_errors(client):
@@ -133,17 +133,16 @@ def test_api_rejects_invalid_values_and_unknown_model_with_actionable_errors(cli
 
 
 def test_builtin_profile_cannot_be_deleted_but_can_be_deactivated(client):
-    _model()
-    create = client.post("/api/admin/decision-profiles", json=_payload("safety.command"))
-    profile = create.get_json()["profile"]
+    db._init_tables()
+    profile = client.get("/api/admin/decision-profiles/safety.command").get_json()["profile"]
 
     deleted = client.delete("/api/admin/decision-profiles/safety.command")
     assert deleted.status_code == 409
     assert deleted.get_json()["error"]["code"] == "builtin_profile"
 
-    disabled = client.put("/api/admin/decision-profiles/safety.command", json=_payload(
-        "safety.command", enabled=False, mode="off", revision=profile["revision"],
-    ))
+    disabled = client.put("/api/admin/decision-profiles/safety.command", json={
+        **profile, "enabled": False, "mode": "off", "revision": profile["revision"],
+    })
     assert disabled.status_code == 200
     assert disabled.get_json()["profile"]["enabled"] is False
 
@@ -339,3 +338,45 @@ def test_active_profile_without_a_model_needs_the_default_chain(client):
     assert created.status_code == 201
     assert created.get_json()["profile"]["primary_model_id"] == ""
     assert created.get_json()["profile"]["fallback_model_ids"] == []
+
+
+def test_every_builtin_profile_is_listed(client):
+    from backend.tools.lib.decision_models import BUILTIN_PROFILE_KEYS
+    db._init_tables()
+    keys = {p["profile_key"] for p in client.get("/api/admin/decision-profiles").get_json()["profiles"]}
+    assert BUILTIN_PROFILE_KEYS <= keys
+
+
+def test_builtin_definition_is_read_only_but_operational_settings_are_editable(client):
+    db._init_tables()
+    profile = client.get("/api/admin/decision-profiles/agent.goal_completion").get_json()["profile"]
+    revision = profile.pop("revision")
+
+    # Operational change: accepted (this is what the settings pages and toggles send).
+    ok = client.put("/api/admin/decision-profiles/agent.goal_completion",
+                    json={**profile, "timeout_ms": 5000, "revision": revision})
+    assert ok.status_code == 200 and ok.get_json()["profile"]["timeout_ms"] == 5000
+
+    revision = ok.get_json()["profile"]["revision"]
+    for field, value in (("display_name", "Renamed"), ("description", "Other"), ("policy_version", "2"),
+                         ("schema", {"version": "decision-schema/v1", "fields": [{"key": "x", "kind": "boolean"}]})):
+        bad = client.put("/api/admin/decision-profiles/agent.goal_completion",
+                         json={**profile, field: value, "timeout_ms": 5000, "revision": revision})
+        assert bad.status_code == 400, field
+        assert bad.get_json()["error"]["code"] == "builtin_profile" and bad.get_json()["error"]["path"] == field
+
+    restore = {**profile, "timeout_ms": 3000, "revision": revision}
+    assert client.put("/api/admin/decision-profiles/agent.goal_completion", json=restore).status_code == 200
+
+
+def test_builtin_profile_cannot_be_deleted(client):
+    db._init_tables()
+    assert client.delete("/api/admin/decision-profiles/agent.goal_completion").status_code == 409
+    assert db.get_decision_profile("agent.goal_completion")
+
+
+def test_inactive_safety_command_profile_leaves_dmss_on_legacy_settings():
+    from backend.tools.lib.safety_pipeline import SafetyPipeline
+    db._init_tables()
+    assert db.get_decision_profile("safety.command")["mode"] == "off"
+    assert SafetyPipeline()._safety_command_profile() is None

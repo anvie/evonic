@@ -1615,6 +1615,28 @@ class SchemaMixin:
                     }]}, sort_keys=True, separators=(",", ":")),
                 ),
             )
+            # SSH read guard (DMSS complement for bash/runpy): enabled from the
+            # start but names no model, so it runs on the default decision
+            # models and does nothing until one is available.
+            cursor.execute(
+                """INSERT OR IGNORE INTO decision_profiles (
+                    profile_key, display_name, description, enabled, mode,
+                    schema_version, policy_version, schema_json, primary_model_id,
+                    fallback_model_id, timeout_ms, retry_limit, minimum_confidence
+                ) VALUES (?, ?, ?, 1, 'enforce', 'decision-schema/v1', '1', ?, '', NULL, 3000, 0, 0.0)""",
+                (
+                    "safety.ssh_read",
+                    "SSH Read Guard",
+                    "Detects bash and Python commands that read files inside the ~/.ssh directory, including obfuscated or indirect paths the HMADS patterns miss.",
+                    json.dumps({"version": "decision-schema/v1", "fields": [{
+                        "key": "reads_ssh", "kind": "boolean",
+                        "description": "Whether running the command or script would read, list, copy, print or send "
+                                       "files inside the user's ~/.ssh directory (keys, config, known_hosts, "
+                                       "authorized_keys), including through variables, globs, encoding, symlinks "
+                                       "or other indirect paths.",
+                    }]}, sort_keys=True, separators=(",", ":")),
+                ),
+            )
             # Verifies an agent's claim that its /goal is unachievable. Active from
             # the start on the default decision models; until those are set the
             # goal evaluator's LLM verifier is used instead.
@@ -1633,6 +1655,43 @@ class SchemaMixin:
                         "description": "Whether the agent's claim that the goal is unachievable is justified by concrete evidence.",
                         "choices": ["accept", "reject"],
                     }]}, sort_keys=True, separators=(",", ":")),
+                ),
+            )
+
+            # The two remaining built-ins, so every built-in shows on the Profiles
+            # page. Both start disabled/off: goal completion keeps the goal
+            # evaluator's LLM, and safety.command (policy decim/v1) leaves DMSS on
+            # its decim_safety.* settings until an administrator enables it.
+            cursor.executemany(
+                """INSERT OR IGNORE INTO decision_profiles (
+                    profile_key, display_name, description, enabled, mode,
+                    schema_version, policy_version, schema_json, primary_model_id,
+                    fallback_model_id, timeout_ms, retry_limit, minimum_confidence
+                ) VALUES (?, ?, ?, 0, 'off', 'decision-schema/v1', ?, ?, '', NULL, ?, 0, ?)""",
+                (
+                    (
+                        "agent.goal_completion",
+                        "Goal Completion Check",
+                        "Decides whether an agent's active goal is complete, should continue, or is blocked.",
+                        "1",
+                        json.dumps({"version": "decision-schema/v1", "fields": [{
+                            "key": "decision", "kind": "choice",
+                            "description": "Whether the explicitly supplied goal is complete, should continue, or is blocked.",
+                            "choices": ["complete", "continue", "blocked"],
+                        }]}, sort_keys=True, separators=(",", ":")),
+                        3000, 0.0,
+                    ),
+                    (
+                        "safety.command",
+                        "Command Safety",
+                        "Classifies a synthetic command for DMSS; it never executes commands or tools.",
+                        "decim/v1",
+                        json.dumps({"version": "decision-schema/v1", "fields": [{
+                            "key": "decision", "kind": "choice", "description": "DMSS safety disposition.",
+                            "choices": ["allow", "review", "block"],
+                        }]}, sort_keys=True, separators=(",", ":")),
+                        3000, 0.9,
+                    ),
                 ),
             )
 
