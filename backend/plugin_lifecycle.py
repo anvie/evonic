@@ -111,8 +111,13 @@ class PluginManager:
         # Parsed-JSON cache keyed by path with mtime invalidation (tool-def
         # files are read on every agent context build via get_all_plugin_tool_defs).
         self._json_file_cache: Dict[str, tuple] = {}
+        # plugin_id -> (handler path, mtime at load). A handler edited after it was
+        # imported keeps running the old code until a reload/restart; this lets us say so.
+        self._loaded_handler_mtimes: Dict[str, Tuple[str, float]] = {}
+        self._stale_warned: Dict[str, float] = {}  # plugin_id -> on-disk mtime already warned about
         if load_plugins:
             self._load_all()
+            self._start_stale_watch()
 
     def _is_plugin_enabled(self, plugin_id: str) -> bool:
         """Check if a plugin is enabled. DB is authoritative; absent = disabled."""
@@ -127,6 +132,50 @@ class PluginManager:
         whether a plugin's tools may be used must ask this instead.
         """
         return self._is_plugin_enabled(plugin_id)
+
+    STALE_SCAN_INTERVAL = 60.0
+
+    def find_stale_plugins(self) -> List[Dict[str, Any]]:
+        """Plugins whose handler file on disk is newer than the module in memory."""
+        stale = []
+        for plugin_id, (path, loaded_mtime) in list(self._loaded_handler_mtimes.items()):
+            try:
+                disk_mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            if disk_mtime > loaded_mtime:
+                stale.append({'plugin_id': plugin_id, 'handler': path,
+                              'loaded_mtime': loaded_mtime, 'disk_mtime': disk_mtime})
+        return stale
+
+    def check_stale_plugins(self) -> List[Dict[str, Any]]:
+        """Log one WARNING per plugin edit that the running process has not picked up."""
+        stale = self.find_stale_plugins()
+        for item in stale:
+            pid = item['plugin_id']
+            if self._stale_warned.get(pid) == item['disk_mtime']:
+                continue
+            self._stale_warned[pid] = item['disk_mtime']
+            message = (f"Plugin '{pid}' handler on disk is newer than the loaded module "
+                       f"- reload or restart required for the change to take effect")
+            _logger.warning(message)
+            self.add_log(pid, 'warn', message)
+        return stale
+
+    def _start_stale_watch(self) -> None:
+        """Periodically run check_stale_plugins() on a daemon thread."""
+        import threading
+
+        def _loop():
+            import time as _time
+            while True:
+                _time.sleep(self.STALE_SCAN_INTERVAL)
+                try:
+                    self.check_stale_plugins()
+                except Exception:
+                    _logger.debug("Stale plugin scan failed", exc_info=True)
+
+        threading.Thread(target=_loop, name='plugin-stale-watch', daemon=True).start()
 
     def _load_all(self):
         """Load handlers from all enabled plugins at startup."""
@@ -176,6 +225,12 @@ class PluginManager:
             try:
                 # Load handler.py as a submodule of that package
                 module_name = f'{pkg_name}.handler'
+                try:
+                    # Recorded before exec so an edit landing mid-import still reads as stale.
+                    self._loaded_handler_mtimes[plugin_id] = (handler_path, os.path.getmtime(handler_path))
+                    self._stale_warned.pop(plugin_id, None)
+                except OSError:
+                    pass
                 spec = importlib.util.spec_from_file_location(module_name, handler_path)
                 module = importlib.util.module_from_spec(spec)
                 module.__package__ = pkg_name
@@ -312,6 +367,8 @@ class PluginManager:
         self._nav_cache = None  # covers reload (install/enable/disable) and uninstall
         self._agent_tabs_cache.clear()
         module = self._modules.pop(plugin_id, None)
+        self._loaded_handler_mtimes.pop(plugin_id, None)
+        self._stale_warned.pop(plugin_id, None)
         if module is not None:
             self._call_lifecycle_hook(plugin_id, module, 'on_disable')
         prefix = f'plugin_pkg_{plugin_id}_'
