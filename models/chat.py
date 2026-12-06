@@ -173,7 +173,6 @@ class AgentChatDB:
                 )
             """)
             # Per-session state table -- stores mode/tasks/plan_file/states/auto_trivial per session_id.
-            # focus/focus_reason remain in agent_state (global) for cross-session busy rejection.
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS session_state (
                     session_id TEXT PRIMARY KEY,
@@ -485,7 +484,7 @@ class AgentChatDB:
 
         If no session_state exists yet, performs one-time migration from the
         global agent_state (__agent__): copies mode/tasks/plan_file/states/auto_trivial
-        to session_state while leaving focus/focus_reason in agent_state.
+        to session_state.
         """
         if not os.path.exists(self.db_path):
             return None  # DB removed (e.g. destroyed ephemeral sub-agent)

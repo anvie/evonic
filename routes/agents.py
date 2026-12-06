@@ -2209,7 +2209,7 @@ def _rowless_agent_model(agent_id: str, cfg: Dict[str, Any]):
 def api_chat_agent_state(agent_id):
     """Return merged agent state (global + per-session fields).
 
-    Global fields (focus, focus_reason) come from agent_state.
+    Global fields come from agent_state.
     Per-session fields (mode, tasks, plan_file, states, auto_trivial) come from
     session_state when ?session_id= is passed — matching how _restore_agent_state
     and _persist_agent_state_split work in the runtime.
@@ -2309,8 +2309,6 @@ def api_chat_agent_state(agent_id):
             'tasks': state.tasks,
             'plan_file': state.plan_file,
             'states': state.states,
-            'focus': state.focus,
-            'focus_reason': state.focus_reason,
             # Goal state is session-scoped and intentionally compact. Expose the
             # bounded title/summary so the Session State panel can show that work
             # is still evaluated against a goal without rendering the raw request.
