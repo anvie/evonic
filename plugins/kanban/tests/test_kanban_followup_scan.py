@@ -67,7 +67,7 @@ def scan(kanban_db):
 
 
 def test_busy_agent_defers_the_comment_instead_of_consuming_it(scan, kanban_db):
-    handler._active_tasks['agent-a'] = '99'
+    handler._active_tasks[handler._k('agent-a', 'sess-1')] = '99'
 
     classifier, notifier = scan()
 

@@ -953,8 +953,12 @@ def build_system_prompt(agent: Dict[str, Any], injected_system_vars: Dict[str, s
     return prompt
 
 
-def build_tools(agent: Dict[str, Any], channel_id: Optional[str] = None) -> List[Dict[str, Any]]:
+def build_tools(agent: Dict[str, Any], channel_id: Optional[str] = None,
+                session_id: Optional[str] = None) -> List[Dict[str, Any]]:
     """Build the OpenAI function tool list for this agent.
+
+    ``session_id`` is the chat session the list is built for; plugin tool
+    suppressors use it to hide a tool only in the session that owns the reason.
 
     ``channel_id`` is the external channel the session runs on (None for the
     web chat). Tools declared ``"web_only": true`` in their definition are left
@@ -1066,7 +1070,8 @@ def build_tools(agent: Dict[str, Any], channel_id: Optional[str] = None) -> List
     ask_user_available = bool(agent.get('ask_user_enabled', 1))
     if ask_user_available:
         from backend.plugin_manager import suppressed_tool_reason
-        ask_user_available = suppressed_tool_reason(eid, 'ask_user') is None
+        ask_user_available = suppressed_tool_reason(
+            eid, 'ask_user', session_id=session_id or agent.get('session_id')) is None
     if ask_user_available:
         assigned_ids.add('ask_user')
     else:

@@ -16,6 +16,7 @@ from typing import Optional
 import json as _json
 import os
 import re
+import logging
 import threading
 import time
 
@@ -55,15 +56,104 @@ def _is_autopilot(agent_id: str) -> bool:
 
 # ─── Shared workflow state ─────────────────────────────────────────────────────
 
-_pending_tasks: dict = {}            # agent_id -> task_id (acknowledged, not started)
-_active_tasks: dict = {}             # agent_id -> task_id (in-progress)
-_paused_tasks: dict = {}             # agent_id -> task_id (paused, waiting to resume)
-_task_state_since: dict = {}         # agent_id -> float (time.time() when state last entered)
-_progress_reminder_armed: dict = {}  # agent_id -> bool
-_approval_granted: dict = {}         # agent_id -> task_id (user approved, autopilot=OFF)
-_awaiting_approval: set = set()      # agents that have already presented task, now waiting silently
-_recently_completed: dict = {}       # agent_id -> task_id (just set to done, waiting for final answer)
+# Workflow state is SESSION-scoped: every map below is keyed by the tuple
+# (agent_id, session_id) built with _k(). One agent can run several chat sessions
+# at once, and a task picked in one session must never inject reminders, nudges,
+# tool guards or ask_user suppression into another session of the same agent.
+_pending_tasks: dict = {}            # (agent_id, session_id) -> task_id (acknowledged, not started)
+_active_tasks: dict = {}             # (agent_id, session_id) -> task_id (in-progress)
+_paused_tasks: dict = {}             # (agent_id, session_id) -> task_id (paused, waiting to resume)
+_task_state_since: dict = {}         # (agent_id, session_id) -> float (time.time() when state last entered)
+_progress_reminder_armed: dict = {}  # (agent_id, session_id) -> bool
+_approval_granted: dict = {}         # (agent_id, session_id) -> task_id (user approved, autopilot=OFF)
+_awaiting_approval: set = set()      # (agent_id, session_id) pairs that already presented the task, now waiting silently
+_recently_completed: dict = {}       # (agent_id, session_id) -> task_id (just set to done, waiting for final answer)
 _notifier_paused: bool = False       # global notifier pause flag (UI toggle)
+_logger = logging.getLogger('kanban.handler')
+
+
+def _k(agent_id: str, session_id) -> tuple:
+    """Build the workflow-state key for one session of an agent.
+
+    A missing session id maps to ``(agent_id, '')``, which no real session owns,
+    so callers that cannot tell the session never match another session's state.
+    """
+    return (agent_id, session_id or '')
+
+
+def _busy_task_nolock(agent_id: str, session_id=None):
+    """Task an agent (or one of its sessions) is committed to, or None.
+
+    With ``session_id`` only that session is consulted; without it every session
+    of the agent counts (the scanner's agent-wide "is this agent free" check).
+    The caller must hold ``_state_lock``.
+    """
+    for mapping in (_pending_tasks, _active_tasks, _paused_tasks):
+        if session_id is not None:
+            task = mapping.get(_k(agent_id, session_id))
+            if task:
+                return task
+            continue
+        for key, task in mapping.items():
+            if key[0] == agent_id and task:
+                return task
+    return None
+
+
+def _clear_task_state(agent_id: str, task_id, drop_approval: bool = True) -> None:
+    """Drop pending/active entries of *agent_id* that point at *task_id*, in every session.
+
+    The caller must hold ``_state_lock``.
+    """
+    for key in [k for k, v in _pending_tasks.items()
+                if k[0] == agent_id and str(v) == str(task_id)]:
+        _pending_tasks.pop(key, None)
+        if drop_approval:
+            _approval_granted.pop(key, None)
+            _awaiting_approval.discard(key)
+    for key in [k for k, v in _active_tasks.items()
+                if k[0] == agent_id and str(v) == str(task_id)]:
+        _active_tasks.pop(key, None)
+
+
+def _release_pending(resolved: dict, task_id) -> None:
+    """Undo the pending entry a notification registered when its delivery failed."""
+    key = resolved.get('key')
+    if not key:
+        return
+    with _state_lock:
+        if _pending_tasks.get(key) == str(task_id):
+            _pending_tasks.pop(key, None)
+            _task_state_since.pop(key, None)
+
+
+def _durable_task_for_session(agent_id: str, session_id) -> Optional[str]:
+    """Kanban task a session works on according to its *persisted* state, or None.
+
+    After a restart the in-memory maps are empty while the session still holds
+    its kanban state slot. Reading that slot keeps session-scoped guards closed
+    mid-task without consulting the agent-wide board row, which cannot say which
+    session owns the task and would leak the task into every other session.
+    """
+    if not session_id:
+        return None
+    try:
+        from models.db import db
+        raw = db.get_session_state(session_id, agent_id=agent_id)
+        data = _json.loads(raw) if raw else {}
+        slot = ((data or {}).get('states') or {}).get('kanban') or {}
+        if slot.get('state') not in ('active', 'pending'):
+            return None
+        task_id = (slot.get('data') or {}).get('task_id')
+        if not task_id:
+            return None
+        from plugins.kanban.db import kanban_db
+        task = kanban_db.get(str(task_id))
+        if task and task.get('status') != 'done':
+            return str(task_id)
+    except Exception:
+        pass
+    return None
 
 
 def _is_notifier_paused() -> bool:
@@ -457,8 +547,9 @@ def _notify_agent(agent_id: str, task: dict, channel_type: str, sdk=None, force:
             return {'success': False, 'reason': 'delayed'}
 
     with _state_lock:
-        if not force and (agent_id in _pending_tasks or agent_id in _active_tasks or agent_id in _paused_tasks):
-            busy_task_id = _pending_tasks.get(agent_id) or _active_tasks.get(agent_id) or _paused_tasks.get(agent_id)
+        # Agent-wide on purpose: the scanner hands out one task at a time per agent.
+        busy_task_id = _busy_task_nolock(agent_id)
+        if not force and busy_task_id:
             _log(
                 f'Agent {agent_id} is busy with task {busy_task_id}, '
                 f'deferring task "{task["title"]}" until current task is done',
@@ -474,10 +565,9 @@ def _notify_agent(agent_id: str, task: dict, channel_type: str, sdk=None, force:
             from plugins.kanban.db import kanban_db
             active = kanban_db.get_active_task_for_agent(agent_id)
             if active:
-                # Self-heal: restore _active_tasks so subsequent checks are fast
-                with _state_lock:
-                    _active_tasks[agent_id] = str(active["id"])
-                    _task_state_since.setdefault(agent_id, time.time())
+                # The durable row cannot say which session owns the task, so no
+                # in-memory state is restored here; this DB check alone keeps
+                # the agent busy.
                 _log(
                     f'Agent {agent_id} has in-progress task {active["id"]} in DB, '
                     f'deferring task "{task["title"]}"',
@@ -489,7 +579,8 @@ def _notify_agent(agent_id: str, task: dict, channel_type: str, sdk=None, force:
 
     if force:
         with _state_lock:
-            _pending_tasks.pop(agent_id, None)
+            for _key in [k for k in _pending_tasks if k[0] == agent_id]:
+                _pending_tasks.pop(_key, None)
 
     if not _agent_has_kanban_skill(agent_id):
         _log(f'Agent {agent_id} does not have kanban skill assigned, skipping', 'warn', sdk)
@@ -564,8 +655,17 @@ def _notify_agent(agent_id: str, task: dict, channel_type: str, sdk=None, force:
         except Exception as _clr_exc:
             _log(f'Failed to pre-clear session for agent {agent_id}: {_clr_exc}', 'warn', sdk)
 
-    # Pre-set agent to execute mode when autopilot is ON
-    _pre_set_execute_mode(agent_id, task, sdk)
+    # Autopilot ON pre-sets execute mode, but only on the session that will really
+    # receive the notification, so other sessions of this agent keep their own mode.
+    resolved: dict = {}
+
+    def _on_session_resolved(sid):
+        key = _k(agent_id, sid)
+        resolved['key'] = key
+        _pre_set_execute_mode(agent_id, task, sdk, session_id=sid)
+        with _state_lock:
+            _pending_tasks[key] = str(task_id)
+            _task_state_since[key] = time.time()
 
     from backend.agent_runtime.notifier import notify_agent
     result = notify_agent(
@@ -574,22 +674,26 @@ def _notify_agent(agent_id: str, task: dict, channel_type: str, sdk=None, force:
         message=body,
         channel_type=channel_type,
         dedup=True,
+        on_session_resolved=_on_session_resolved,
     )
     if result['success']:
-        with _state_lock:
-            _pending_tasks[agent_id] = str(task_id)
-            _task_state_since[agent_id] = time.time()
         _log(f'Notified agent {agent_id} about task "{task["title"]}"', 'info', sdk)
         return {'success': True}
     elif result.get('reason') == 'deduplicated':
         _log(f'Skipped duplicate notification for agent {agent_id} task "{task["title"]}"', 'info', sdk)
         return {'success': False, 'reason': 'deduplicated'}
     else:
+        _release_pending(resolved, task_id)
         _log(f'Failed to notify agent {agent_id}: {result.get("reason")}', 'error', sdk)
         return {'success': False, 'reason': 'no_session'}
 
-def _pre_set_execute_mode(agent_id: str, task: dict, sdk=None) -> bool:
-    """When autopilot is ON, pre-set agent state to execute mode with a task plan file.
+def _pre_set_execute_mode(agent_id: str, task: dict, sdk=None,
+                          session_id: Optional[str] = None) -> bool:
+    """When autopilot is ON, pre-set the session to execute mode with a task plan file.
+
+    The mode is written to the *session* state of ``session_id`` only. The
+    agent-wide state is merged into every session of the agent on restore, so
+    writing there would make unrelated sessions inherit execute mode.
 
     Prevents the runtime from resetting to plan mode when it sees a [System/Task]
     notification. Returns True if state was set, False if autopilot is OFF or error.
@@ -597,6 +701,8 @@ def _pre_set_execute_mode(agent_id: str, task: dict, sdk=None) -> bool:
     autopilot = _is_autopilot(agent_id)
     if not autopilot:
         return False
+    if not session_id:
+        return False  # no target session: never fall back to agent-wide state
 
     task_id = task['id']
     title = task['title']
@@ -613,17 +719,22 @@ def _pre_set_execute_mode(agent_id: str, task: dict, sdk=None) -> bool:
     except Exception:
         pass  # Plan file is optional; state can still work without it
 
-    # Persist agent state in execute mode with the plan file
+    # Persist execute mode + plan file in this session's state, keeping its other keys
     try:
-        from backend.agent_state import AgentState
         from models.db import db as _db2
-        state = AgentState(
-            mode='execute',
-            plan_file=f'plan/kanban-task-{task_id}.md',
-        )
-        _db2.upsert_agent_state(state.serialize(), agent_id=agent_id)
+        raw = _db2.get_session_state(session_id, agent_id=agent_id)
+        try:
+            data = _json.loads(raw) if raw else {}
+        except (ValueError, TypeError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data['mode'] = 'execute'
+        data['plan_file'] = f'plan/kanban-task-{task_id}.md'
+        _db2.upsert_session_state(session_id, _json.dumps(data), agent_id=agent_id)
         _log(
-            f'Pre-set agent {agent_id} to execute mode for task #{task_id} (autopilot ON)',
+            f'Pre-set agent {agent_id} session {session_id} to execute mode '
+            f'for task #{task_id} (autopilot ON)',
             'info', sdk,
         )
         return True
@@ -678,8 +789,7 @@ def _format_followup_comment(comment: dict, attachments: list) -> str:
 def _busy_task_for(agent_id: str) -> str | None:
     """Task the agent is already committed to, or None if it can take work."""
     with _state_lock:
-        return (_pending_tasks.get(agent_id) or _active_tasks.get(agent_id)
-                or _paused_tasks.get(agent_id))
+        return _busy_task_nolock(agent_id)
 
 
 # ─── Task title flash (Kanban board realtime push) ───────────────────────────
@@ -687,7 +797,7 @@ def _busy_task_for(agent_id: str) -> str | None:
 _FLASH_CONFIG_TTL = 10.0
 _flash_config_cache: dict = {'at': 0.0, 'enabled': True, 'decay': 1}
 _flash_last_emit: dict = {}        # task_id -> time.time() of last activity emit
-_flash_agent_tasks: dict = {}      # agent_id -> task_id last flashed
+_flash_agent_tasks: dict = {}      # (agent_id, session_id) -> task_id last flashed
 _FLASH_MIN_EMIT_INTERVAL = 0.25
 
 
@@ -727,13 +837,14 @@ def _publish_task_flash(task_id, agent_id: str, event_name: str, extra: dict) ->
     realtime_store.publish('kanban', event_name, payload)
 
 
-def _emit_task_activity(agent_id: str, tool_name: str = '', task_id=None) -> None:
+def _emit_task_activity(agent_id: str, tool_name: str = '', task_id=None,
+                        session_id=None) -> None:
     """Flash the active task title on the board; throttled to 4 events/second."""
     if not agent_id:
         return
     if task_id is None:
         with _state_lock:
-            task_id = _active_tasks.get(agent_id)
+            task_id = _active_tasks.get(_k(agent_id, session_id))
     if not task_id:
         return
     enabled, decay = _flash_settings()
@@ -744,7 +855,7 @@ def _emit_task_activity(agent_id: str, tool_name: str = '', task_id=None) -> Non
     if now - _flash_last_emit.get(key, 0.0) < _FLASH_MIN_EMIT_INTERVAL:
         return
     _flash_last_emit[key] = now
-    _flash_agent_tasks[agent_id] = key
+    _flash_agent_tasks[_k(agent_id, session_id)] = key
     try:
         _publish_task_flash(key, agent_id, 'kanban_task_activity', {
             'tool_name': tool_name or '',
@@ -754,11 +865,11 @@ def _emit_task_activity(agent_id: str, tool_name: str = '', task_id=None) -> Non
         _log(f'Failed to publish kanban task activity for #{key}: {exc}', 'error')
 
 
-def _emit_task_idle(agent_id: str, grace_seconds: int = 3) -> None:
+def _emit_task_idle(agent_id: str, grace_seconds: int = 3, session_id=None) -> None:
     """Tell the board to end the flash shortly after the agent stops working."""
     if not agent_id:
         return
-    task_id = _flash_agent_tasks.pop(agent_id, None)
+    task_id = _flash_agent_tasks.pop(_k(agent_id, session_id), None)
     if not task_id:
         return
     _flash_last_emit.pop(str(task_id), None)
@@ -829,8 +940,17 @@ def _notify_agent_followup(agent_id: str, task: dict, merged_content: str,
         f'\nStart by calling state("kanban:pick", ...) now.'
     )
 
-    # Pre-set agent to execute mode when autopilot is ON
-    _pre_set_execute_mode(agent_id, task, sdk)
+    # Autopilot ON pre-sets execute mode, but only on the session that will really
+    # receive the notification, so other sessions of this agent keep their own mode.
+    resolved: dict = {}
+
+    def _on_session_resolved(sid):
+        key = _k(agent_id, sid)
+        resolved['key'] = key
+        _pre_set_execute_mode(agent_id, task, sdk, session_id=sid)
+        with _state_lock:
+            _pending_tasks[key] = str(task_id)
+            _task_state_since[key] = time.time()
 
     from backend.agent_runtime.notifier import notify_agent
     result = notify_agent(
@@ -839,17 +959,16 @@ def _notify_agent_followup(agent_id: str, task: dict, merged_content: str,
         message=body,
         channel_type=channel_type,
         dedup=True,
+        on_session_resolved=_on_session_resolved,
     )
     if result['success']:
-        with _state_lock:
-            _pending_tasks[agent_id] = str(task_id)
-            _task_state_since[agent_id] = time.time()
         _log(f'Notified agent {agent_id} about follow-up on task "{task["title"]}"', 'info', sdk)
         return True
     elif result.get('reason') == 'deduplicated':
         _log(f'Skipped duplicate follow-up notification for agent {agent_id} task "{task["title"]}"', 'info', sdk)
         return False
     else:
+        _release_pending(resolved, task_id)
         _log(f'Failed to notify agent {agent_id} about follow-up: {result.get("reason")}', 'error', sdk)
         return False
 
@@ -933,50 +1052,62 @@ def _notify_stale_task(agent_id: str, task: dict, channel_type: str, sdk=None):
     except Exception:
         pass
 
-    # Snapshot whatever we are about to overwrite so a delivery that does not
-    # actually resume the task can be rolled back cleanly. Without this a
-    # deduplicated or merely-injected reminder would strand `_active_tasks`
-    # (blocking every later stale scan) and clobber the agent's persisted
-    # mode/plan.
-    with _state_lock:
-        prev_active = _active_tasks.get(agent_id)
-        prev_since = _task_state_since.get(agent_id)
-        prev_pending = _pending_tasks.get(agent_id)
-        prev_paused = _paused_tasks.get(agent_id)
-    try:
-        from models.db import db as _mdb_state
-        prev_state_content = _mdb_state.get_agent_state(agent_id=agent_id)
-    except Exception:
+    # The reminder lands in whichever session the notifier resolves, so the
+    # reservation is made per session once that session is known (callback below).
+    # Whatever it overwrites is snapshotted so a delivery that does not actually
+    # resume the task can be rolled back cleanly. Without this a deduplicated or
+    # merely-injected reminder would strand the session's active entry (blocking
+    # every later stale scan) and clobber its persisted mode/plan.
+    reserved: dict = {}
+
+    def _reserve(sid):
+        key = _k(agent_id, sid)
         prev_state_content = None
-
-    # Mark as active directly — task is already in-progress, skip pick/approve
-    with _state_lock:
-        _active_tasks[agent_id] = str(task_id)
-        _task_state_since[agent_id] = time.time()
-        _pending_tasks.pop(agent_id, None)
-        _paused_tasks.pop(agent_id, None)
-
-    # Pre-set agent to execute mode when autopilot is ON
-    mode_preset = _pre_set_execute_mode(agent_id, task, sdk)
+        try:
+            from models.db import db as _mdb_state
+            prev_state_content = _mdb_state.get_session_state(sid, agent_id=agent_id)
+        except Exception:
+            pass
+        with _state_lock:
+            reserved.update(
+                sid=sid, key=key,
+                prev_active=_active_tasks.get(key),
+                prev_since=_task_state_since.get(key),
+                prev_pending=_pending_tasks.get(key),
+                prev_paused=_paused_tasks.get(key),
+                prev_state_content=prev_state_content,
+            )
+            # Mark as active directly: task is already in-progress, skip pick/approve
+            _active_tasks[key] = str(task_id)
+            _task_state_since[key] = time.time()
+            _pending_tasks.pop(key, None)
+            _paused_tasks.pop(key, None)
+        # Pre-set the session to execute mode when autopilot is ON
+        reserved['mode_preset'] = _pre_set_execute_mode(agent_id, task, sdk, session_id=sid)
 
     def _rollback_reservation():
+        key = reserved.get('key')
+        if key is None:
+            return
         with _state_lock:
-            if prev_active is None:
-                _active_tasks.pop(agent_id, None)
+            if reserved['prev_active'] is None:
+                _active_tasks.pop(key, None)
             else:
-                _active_tasks[agent_id] = prev_active
-            if prev_since is None:
-                _task_state_since.pop(agent_id, None)
+                _active_tasks[key] = reserved['prev_active']
+            if reserved['prev_since'] is None:
+                _task_state_since.pop(key, None)
             else:
-                _task_state_since[agent_id] = prev_since
-            if prev_pending is not None:
-                _pending_tasks[agent_id] = prev_pending
-            if prev_paused is not None:
-                _paused_tasks[agent_id] = prev_paused
-        if mode_preset and prev_state_content is not None:
+                _task_state_since[key] = reserved['prev_since']
+            if reserved['prev_pending'] is not None:
+                _pending_tasks[key] = reserved['prev_pending']
+            if reserved['prev_paused'] is not None:
+                _paused_tasks[key] = reserved['prev_paused']
+        if reserved.get('mode_preset'):
             try:
                 from models.db import db as _mdb_state
-                _mdb_state.upsert_agent_state(prev_state_content, agent_id=agent_id)
+                _mdb_state.upsert_session_state(
+                    reserved['sid'], reserved['prev_state_content'] or '{}',
+                    agent_id=agent_id)
             except Exception:
                 pass
 
@@ -994,6 +1125,7 @@ def _notify_stale_task(agent_id: str, task: dict, channel_type: str, sdk=None):
         channel_type=channel_type,
         dedup=True,
         dedup_max_age_seconds=dedup_max_age,
+        on_session_resolved=_reserve,
     )
     # A reminder only counts as delivered when the runtime actually processed the
     # turn. A deduplicated send, a failure, or a bare hand-off to a live loop
@@ -1037,7 +1169,7 @@ def _scan_stale_tasks(sdk=None):
         # ── Check 1: agents NOT in any dict but with in-progress task in DB ─────
         for agent_id in eligible:
             with _state_lock:
-                is_in_dict = agent_id in _active_tasks or agent_id in _pending_tasks or agent_id in _paused_tasks
+                is_in_dict = _busy_task_nolock(agent_id) is not None
             if is_in_dict:
                 continue
             if _ar is not None and _ar.is_agent_busy(agent_id):
@@ -1055,26 +1187,32 @@ def _scan_stale_tasks(sdk=None):
         now = time.time()
         for agent_id in list(eligible):
             with _state_lock:
-                stuck_task_id = _pending_tasks.get(agent_id) or _active_tasks.get(agent_id)
-                since = _task_state_since.get(agent_id)
-            if not stuck_task_id:
-                continue  # paused is intentional, skip
+                candidates = [
+                    (k, _pending_tasks.get(k) or _active_tasks.get(k), _task_state_since.get(k))
+                    for k in set(_pending_tasks) | set(_active_tasks)
+                    if k[0] == agent_id
+                ]
+            candidates = [c for c in candidates if c[1]]  # paused is intentional, skip
+            if not candidates:
+                continue
             if _ar is not None and _ar.is_agent_busy(agent_id):
-                continue  # actively running an LLM turn — not stuck
-            if since is None or (now - since) < stale_timeout:
-                continue  # within grace period
-            _log(
-                f'Agent {agent_id} stuck in kanban state for {int(now - since)}s with task '
-                f'{stuck_task_id} but no active LLM turn — clearing stale state',
-                'warn', sdk,
-            )
-            with _state_lock:
-                _pending_tasks.pop(agent_id, None)
-                _active_tasks.pop(agent_id, None)
-                _task_state_since.pop(agent_id, None)
-                _progress_reminder_armed.pop(agent_id, None)
-                _approval_granted.pop(agent_id, None)
-                _awaiting_approval.discard(agent_id)
+                continue  # actively running an LLM turn - not stuck
+            for key, stuck_task_id, since in candidates:
+                if since is None or (now - since) < stale_timeout:
+                    continue  # within grace period
+                _log(
+                    f'Agent {agent_id} session {key[1] or "-"} stuck in kanban state for '
+                    f'{int(now - since)}s with task {stuck_task_id} but no active LLM turn '
+                    f'- clearing stale state',
+                    'warn', sdk,
+                )
+                with _state_lock:
+                    _pending_tasks.pop(key, None)
+                    _active_tasks.pop(key, None)
+                    _task_state_since.pop(key, None)
+                    _progress_reminder_armed.pop(key, None)
+                    _approval_granted.pop(key, None)
+                    _awaiting_approval.discard(key)
     except Exception:
         pass
 
@@ -1541,6 +1679,7 @@ def _state_handler(agent_id: str, session_id: str, agent_state, label: str, data
 
     raw = data.get('task_id') if isinstance(data, dict) else data
     task_id = str(raw) if raw is not None else None
+    key = _k(agent_id, session_id)
 
     # ── kanban:pick ───────────────────────────────────────────────────────────
     if label == 'kanban:pick':
@@ -1550,7 +1689,7 @@ def _state_handler(agent_id: str, session_id: str, agent_state, label: str, data
                 'message': "Missing task_id. Call state('kanban:pick', {'task_id': '<id>'}).",
             }
         with _state_lock:
-            existing_active = _active_tasks.get(agent_id)
+            existing_active = _active_tasks.get(key)
         if existing_active and existing_active != task_id:
             return {
                 'result': 'error',
@@ -1585,9 +1724,9 @@ def _state_handler(agent_id: str, session_id: str, agent_state, label: str, data
                 ),
             }
         with _state_lock:
-            _pending_tasks[agent_id] = str(task_id)
-            _task_state_since[agent_id] = time.time()
-            _awaiting_approval.discard(agent_id)
+            _pending_tasks[key] = str(task_id)
+            _task_state_since[key] = time.time()
+            _awaiting_approval.discard(key)
         autopilot = _is_autopilot(agent_id)
         if autopilot:
             return {
@@ -1653,7 +1792,7 @@ def _state_handler(agent_id: str, session_id: str, agent_state, label: str, data
         # Gate: autopilot=OFF requires explicit user approval before activation
         autopilot = _is_autopilot(agent_id)
         with _state_lock:
-            granted_task = _approval_granted.get(agent_id)
+            granted_task = _approval_granted.get(key)
         if not autopilot and str(granted_task) != task_id:
             # Inline fallback: if approval wasn't pre-set (e.g. model called activate
             # without waiting for the SYSTEM REMINDER), check the DB conversation now.
@@ -1677,11 +1816,11 @@ def _state_handler(agent_id: str, session_id: str, agent_state, label: str, data
                 if last_user_msg and last_agent_msg:
                     if _classify_approval(last_agent_msg, last_user_msg):
                         with _state_lock:
-                            _approval_granted[agent_id] = task_id  # task_id is already string
+                            _approval_granted[key] = task_id  # task_id is already string
             except Exception:
                 pass
         with _state_lock:
-            granted_task = _approval_granted.get(agent_id)
+            granted_task = _approval_granted.get(key)
         if not autopilot and str(granted_task) != task_id:
             return {
                 'result': 'error',
@@ -1692,8 +1831,8 @@ def _state_handler(agent_id: str, session_id: str, agent_state, label: str, data
             }
         # Clear approval flag and waiting state now that activation is proceeding
         with _state_lock:
-            _approval_granted.pop(agent_id, None)
-            _awaiting_approval.discard(agent_id)
+            _approval_granted.pop(key, None)
+            _awaiting_approval.discard(key)
         # Validate task existence and archive status before activation
         try:
             from plugins.kanban.db import kanban_db
@@ -1727,10 +1866,10 @@ def _state_handler(agent_id: str, session_id: str, agent_state, label: str, data
         except Exception:
             pass  # DB unavailable — allow activation
         with _state_lock:
-            _pending_tasks.pop(agent_id, None)
-            _active_tasks[agent_id] = str(task_id)
-            _task_state_since[agent_id] = time.time()
-            _progress_reminder_armed[agent_id] = False
+            _pending_tasks.pop(key, None)
+            _active_tasks[key] = str(task_id)
+            _task_state_since[key] = time.time()
+            _progress_reminder_armed[key] = False
         # Build task detail snippet for the activation message (used after context clear)
         _task_detail = ''
         try:
@@ -1828,13 +1967,13 @@ def _state_handler(agent_id: str, session_id: str, agent_state, label: str, data
             pass  # Never block task completion on archive failure
 
         with _state_lock:
-            _active_tasks.pop(agent_id, None)
-            _pending_tasks.pop(agent_id, None)
-            _paused_tasks.pop(agent_id, None)
-            _task_state_since.pop(agent_id, None)
-            _progress_reminder_armed.pop(agent_id, None)
-            _approval_granted.pop(agent_id, None)
-            _awaiting_approval.discard(agent_id)
+            _active_tasks.pop(key, None)
+            _pending_tasks.pop(key, None)
+            _paused_tasks.pop(key, None)
+            _task_state_since.pop(key, None)
+            _progress_reminder_armed.pop(key, None)
+            _approval_granted.pop(key, None)
+            _awaiting_approval.discard(key)
         finish_reminder = _load_config().get('FINISH_REMINDER', '').strip()
         msg = f"Task '{task_id}' completed. State cleared — ready for the next task."
         if finish_reminder:
@@ -1852,7 +1991,7 @@ def _state_handler(agent_id: str, session_id: str, agent_state, label: str, data
                 'result': 'error',
                 'message': "Missing task_id. Call state('kanban:pause', {'task_id': '<id>'}).",
             }
-        if _active_tasks.get(agent_id) != task_id:
+        if _active_tasks.get(key) != task_id:
             return {
                 'result': 'error',
                 'message': (
@@ -1862,9 +2001,9 @@ def _state_handler(agent_id: str, session_id: str, agent_state, label: str, data
             }
         # Pause the task: move from active to paused, set status to 'paused'
         with _state_lock:
-            _active_tasks.pop(agent_id, None)
-            _paused_tasks[agent_id] = task_id
-            _task_state_since[agent_id] = time.time()
+            _active_tasks.pop(key, None)
+            _paused_tasks[key] = task_id
+            _task_state_since[key] = time.time()
         try:
             from plugins.kanban.db import kanban_db
             task = kanban_db.get(task_id)
@@ -1899,7 +2038,7 @@ def _state_handler(agent_id: str, session_id: str, agent_state, label: str, data
                 'result': 'error',
                 'message': "Missing task_id. Call state('kanban:resume', {'task_id': '<id>'}).",
             }
-        if _paused_tasks.get(agent_id) != task_id:
+        if _paused_tasks.get(key) != task_id:
             return {
                 'result': 'error',
                 'message': (
@@ -1909,10 +2048,10 @@ def _state_handler(agent_id: str, session_id: str, agent_state, label: str, data
             }
         # Resume the task: move from paused to active, set status back to 'in-progress'
         with _state_lock:
-            _paused_tasks.pop(agent_id, None)
-            _active_tasks[agent_id] = str(task_id)
-            _task_state_since[agent_id] = time.time()
-            _progress_reminder_armed[agent_id] = False
+            _paused_tasks.pop(key, None)
+            _active_tasks[key] = str(task_id)
+            _task_state_since[key] = time.time()
+            _progress_reminder_armed[key] = False
         try:
             from plugins.kanban.db import kanban_db
             task = kanban_db.get(task_id)
@@ -1948,7 +2087,7 @@ def _state_handler(agent_id: str, session_id: str, agent_state, label: str, data
                 'message': "Missing task_id. Call state('kanban:postpone', {'task_id': '<id>'}).",
             }
         # Only allow postponing a task that is pending (not yet activated)
-        if _pending_tasks.get(agent_id) != task_id:
+        if _pending_tasks.get(key) != task_id:
             return {
                 'result': 'error',
                 'message': (
@@ -1957,9 +2096,9 @@ def _state_handler(agent_id: str, session_id: str, agent_state, label: str, data
                 ),
             }
         # Clear pending state — task stays in 'todo' so scanner will re-notify later
-        _pending_tasks.pop(agent_id, None)
-        _approval_granted.pop(agent_id, None)
-        _awaiting_approval.discard(agent_id)
+        _pending_tasks.pop(key, None)
+        _approval_granted.pop(key, None)
+        _awaiting_approval.discard(key)
         return {
             'result': 'success',
             'state': '',
@@ -1976,7 +2115,8 @@ def _state_handler(agent_id: str, session_id: str, agent_state, label: str, data
 
 # ─── Interactive-question suppressor ──────────────────────────────────────────
 
-def _ask_user_suppressor(agent_id: str, tool_name: str) -> Optional[str]:
+def _ask_user_suppressor(agent_id: str, tool_name: str,
+                         session_id: Optional[str] = None) -> Optional[str]:
     """Hide ``ask_user`` while autopilot works a task with nobody watching.
 
     Autopilot means the agent starts and runs a task on its own. An open question
@@ -1990,19 +2130,15 @@ def _ask_user_suppressor(agent_id: str, tool_name: str) -> Optional[str]:
     if not _is_autopilot(agent_id):
         return None
 
+    key = _k(agent_id, session_id)
     with _state_lock:
-        task_id = _active_tasks.get(agent_id) or _pending_tasks.get(agent_id)
+        task_id = _active_tasks.get(key) or _pending_tasks.get(key)
     if not task_id:
-        # After a restart the in-memory maps are empty while the board still
-        # holds the task as in-progress. Fall back to the durable row so the
-        # hole cannot reopen mid-task.
-        try:
-            from plugins.kanban.db import kanban_db
-            task = kanban_db.get_active_task_for_agent(agent_id)
-            if task:
-                task_id = task.get('id')
-        except Exception:
-            pass
+        # After a restart the in-memory maps are empty while the session still
+        # holds its kanban state slot. Fall back to that durable per-session
+        # slot (never the agent-wide board row, which would leak the task into
+        # every other session of the agent) so the hole cannot reopen mid-task.
+        task_id = _durable_task_for_session(agent_id, session_id)
     if not task_id:
         return None
     return (f'autopilot is working on kanban task #{task_id} without a human '
@@ -2011,16 +2147,18 @@ def _ask_user_suppressor(agent_id: str, tool_name: str) -> Optional[str]:
 
 # ─── Tool guard ───────────────────────────────────────────────────────────────
 
-def _tool_guard(agent_id: str, tool_name: str, args: dict) -> Optional[dict]:
+def _tool_guard(agent_id: str, tool_name: str, args: dict,
+                context: Optional[dict] = None) -> Optional[dict]:
     """Block tools for agents with a pending or paused task.
 
     Pending: Autopilot=ON allows KANBAN_ALLOWED_TOOLS. Autopilot=OFF allows
              KANBAN_APPROVAL_PENDING_TOOLS (excludes update_status/update_task).
     Paused:  Only allow state(kanban:resume) and minimal kanban read tools.
     """
+    key = _k(agent_id, (context or {}).get('session_id'))
     # \u2500\u2500 Paused guard \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
     with _state_lock:
-        paused_task_id = _paused_tasks.get(agent_id)
+        paused_task_id = _paused_tasks.get(key)
     if paused_task_id:
         # Allow only state (to resume) and kanban read tools
         if tool_name in ('state', 'kanban_search_tasks', 'kanban_get_task', 'kanban_add_comment'):
@@ -2032,7 +2170,7 @@ def _tool_guard(agent_id: str, tool_name: str, args: dict) -> Optional[dict]:
         return {'block': True, 'error': msg}
 
     with _state_lock:
-        task_id = _pending_tasks.get(agent_id)
+        task_id = _pending_tasks.get(key)
     if not task_id:
         return None
 
@@ -2049,12 +2187,12 @@ def _tool_guard(agent_id: str, tool_name: str, args: dict) -> Optional[dict]:
         task = kanban_db.get(task_id)
         if task is None or task.get('status') in ('done', 'in-progress'):
             with _state_lock:
-                _pending_tasks.pop(agent_id, None)
+                _pending_tasks.pop(key, None)
             return None
         # Clear if task is no longer assigned to this agent
         if task.get('assignee') and task.get('assignee') != agent_id:
             with _state_lock:
-                _pending_tasks.pop(agent_id, None)
+                _pending_tasks.pop(key, None)
             return None
     except Exception as e:
         import logging
@@ -2079,7 +2217,8 @@ def _tool_guard(agent_id: str, tool_name: str, args: dict) -> Optional[dict]:
 
 # ─── Message interceptor ──────────────────────────────────────────────────────
 
-def _message_interceptor(agent_id: str, content: str, messages: list):
+def _build_injection(agent_id: str, content: str, messages: list,
+                     session_id: Optional[str] = None):
     """Inject kanban reminders based on workflow state.
 
     on_tool_executed updates state asynchronously via the event stream, so we
@@ -2088,6 +2227,7 @@ def _message_interceptor(agent_id: str, content: str, messages: list):
     tool calls and results directly from the messages list, which is already
     populated synchronously before this function is called.
     """
+    key = _k(agent_id, session_id)
     # ── derive what tools were called+succeeded in this LLM iteration ──────────
     # Walk messages in reverse: collect tool results, stop at assistant message.
     just_called: dict = {}   # fn_name -> {'args': dict, 'result': dict}
@@ -2116,16 +2256,16 @@ def _message_interceptor(agent_id: str, content: str, messages: list):
 
     # ── sync _progress_reminder_armed from just_called (compensate for async) ──
     with _state_lock:
-        if agent_id in _active_tasks:
+        if key in _active_tasks:
             if just_called:
                 if any(fn not in KANBAN_ALLOWED_TOOLS for fn in just_called):
-                    _progress_reminder_armed[agent_id] = True
+                    _progress_reminder_armed[key] = True
                 else:
-                    _progress_reminder_armed[agent_id] = False
+                    _progress_reminder_armed[key] = False
 
     # ── pending: agent picked task but hasn't started it yet ────────────────────
     with _state_lock:
-        pending_task_id = _pending_tasks.get(agent_id)
+        pending_task_id = _pending_tasks.get(key)
     if pending_task_id:
         task_id = pending_task_id
 
@@ -2145,10 +2285,10 @@ def _message_interceptor(agent_id: str, content: str, messages: list):
         autopilot = _is_autopilot(agent_id)
 
         print(f'[kanban/interceptor] pending agent={agent_id} task={task_id} '
-              f'autopilot={autopilot} granted={_approval_granted.get(agent_id)!r} '
-              f'awaiting={agent_id in _awaiting_approval}')
+              f'autopilot={autopilot} granted={_approval_granted.get(key)!r} '
+              f'awaiting={key in _awaiting_approval}')
         with _state_lock:
-            granted_task = _approval_granted.get(agent_id)
+            granted_task = _approval_granted.get(key)
         if not autopilot and str(granted_task) != task_id:
             # Find last real user message and last agent text (for classifier context)
             last_user_msg = None
@@ -2172,18 +2312,18 @@ def _message_interceptor(agent_id: str, content: str, messages: list):
                 approved = _classify_approval(last_agent_msg, last_user_msg)
                 if approved:
                     with _state_lock:
-                        _approval_granted[agent_id] = task_id
+                        _approval_granted[key] = task_id
                     _log(f'Approval granted for agent {agent_id} on task {task_id} '
                          f'(user: {last_user_msg!r:.60})')
 
         with _state_lock:
-            granted_task = _approval_granted.get(agent_id)
-            is_awaiting = agent_id in _awaiting_approval
+            granted_task = _approval_granted.get(key)
+            is_awaiting = key in _awaiting_approval
         if not autopilot and str(granted_task) != task_id:
             if not is_awaiting:
                 # First time in this pending state — tell agent to present the task
                 with _state_lock:
-                    _awaiting_approval.add(agent_id)
+                    _awaiting_approval.add(key)
                 _present_reminder = (
                     f"[SYSTEM REMINDER] You have acknowledged task '{task_id}'. "
                     f"Present the task to the user and ask for their confirmation. "
@@ -2224,7 +2364,7 @@ def _message_interceptor(agent_id: str, content: str, messages: list):
         return {'inject': _approved_reminder}
 
     with _state_lock:
-        active_task_id = _active_tasks.get(agent_id)
+        active_task_id = _active_tasks.get(key)
     if not active_task_id:
         return None
 
@@ -2260,9 +2400,9 @@ def _message_interceptor(agent_id: str, content: str, messages: list):
 
     # ── progress reminder: agent used a real tool, time to log progress ─────
     with _state_lock:
-        is_armed = _progress_reminder_armed.get(agent_id, False)
+        is_armed = _progress_reminder_armed.get(key, False)
         if is_armed:
-            _progress_reminder_armed[agent_id] = False
+            _progress_reminder_armed[key] = False
     if is_armed:
         return {
             'inject': (
@@ -2273,6 +2413,32 @@ def _message_interceptor(agent_id: str, content: str, messages: list):
         }
 
     return None
+
+
+def _message_interceptor(agent_id: str, content: str, messages: list,
+                         session_id: Optional[str] = None):
+    """Session-scoped message interceptor; audit-logs every injected reminder.
+
+    Injected reminders are not stored in chat_messages, so a debug log line with
+    agent, session and task is the only trace for auditing which session got what.
+    """
+    result = _build_injection(agent_id, content, messages, session_id=session_id)
+    if result and _logger.isEnabledFor(logging.DEBUG):
+        try:
+            key = _k(agent_id, session_id)
+            with _state_lock:
+                task_id = (_active_tasks.get(key) or _pending_tasks.get(key)
+                           or _paused_tasks.get(key))
+            inject = result.get('inject')
+            if isinstance(inject, list):
+                inject = ' | '.join(str(m.get('content', '')) if isinstance(m, dict) else str(m)
+                                    for m in inject)
+            _logger.debug(
+                'kanban reminder injected agent=%s session=%s task=%s text=%.120s',
+                agent_id, session_id or '-', task_id or '-', str(inject).replace('\n', ' '))
+        except Exception:
+            pass
+    return result
 
 
 # ─── Builtin suppressor ───────────────────────────────────────────────────────
@@ -2308,17 +2474,21 @@ def on_kanban_task_updated(event, sdk):
     if status in ('todo', 'done', 'paused'):
         # Clear agent's pending/active state for this task so the next scan
         # can re-notify them (handles agent stopped mid-workflow, task reset, etc.)
+        # The event carries no session, so clear the entry in whichever session
+        # of the assignee holds this task (only that session's state is touched).
         with _state_lock:
             if assignee:
-                if _pending_tasks.get(assignee) == task_id:
-                    _pending_tasks.pop(assignee, None)
-                    _approval_granted.pop(assignee, None)
-                    _awaiting_approval.discard(assignee)
-                if _active_tasks.get(assignee) == task_id:
-                    _active_tasks.pop(assignee, None)
-                if _paused_tasks.get(assignee) == task_id:
-                    # Task was manually changed to 'paused' from outside (not via state)
-                    pass  # _paused_tasks already correct
+                _tid = str(task_id)
+                for _key in [k for k, v in _pending_tasks.items()
+                             if k[0] == assignee and str(v) == _tid]:
+                    _pending_tasks.pop(_key, None)
+                    _approval_granted.pop(_key, None)
+                    _awaiting_approval.discard(_key)
+                for _key in [k for k, v in _active_tasks.items()
+                             if k[0] == assignee and str(v) == _tid]:
+                    _active_tasks.pop(_key, None)
+                # _paused_tasks: a task manually changed to 'paused' from outside
+                # (not via state) is already tracked correctly.
 
 
 def on_schedule_fired(event, sdk):
@@ -2340,9 +2510,11 @@ def on_tool_executed(event, sdk):
     agent_id = event.get('agent_id', '')
     if not agent_id:
         return
+    session_id = event.get('session_id')
+    key = _k(agent_id, session_id)
 
-    # Flash the title of the task this agent is working on (throttled inside).
-    _emit_task_activity(agent_id, tool_name)
+    # Flash the title of the task this session is working on (throttled inside).
+    _emit_task_activity(agent_id, tool_name, session_id=session_id)
 
     # ── kanban_add_comment: re-arm progress reminder ──────────────────────────
     if tool_name == 'kanban_add_comment':
@@ -2354,7 +2526,7 @@ def on_tool_executed(event, sdk):
                 pass
         if isinstance(result, dict) and result.get('status') == 'success':
             with _state_lock:
-                _progress_reminder_armed[agent_id] = True
+                _progress_reminder_armed[key] = True
         return
 
     # ── kanban_update_status: update workflow state ───────────────────────────
@@ -2371,36 +2543,36 @@ def on_tool_executed(event, sdk):
         if task_status == 'in-progress':
             task_id = task.get('id', '')
             with _state_lock:
-                _pending_tasks.pop(agent_id, None)
+                _pending_tasks.pop(key, None)
                 if task_id:
-                    _active_tasks[agent_id] = str(task_id)
-                    _task_state_since[agent_id] = time.time()
-                _progress_reminder_armed[agent_id] = False
+                    _active_tasks[key] = str(task_id)
+                    _task_state_since[key] = time.time()
+                _progress_reminder_armed[key] = False
             # Flash the newly activated task on the board right away.
-            _emit_task_activity(agent_id, tool_name, task_id=task_id)
+            _emit_task_activity(agent_id, tool_name, task_id=task_id, session_id=session_id)
             _log(f'Guard cleared for agent {agent_id} — task activated', 'info', sdk)
 
         elif task_status == 'paused':
             task_id = task.get('id', '')
             with _state_lock:
-                _pending_tasks.pop(agent_id, None)
+                _pending_tasks.pop(key, None)
                 if task_id:
-                    _active_tasks.pop(agent_id, None)
-                    _paused_tasks[agent_id] = task_id
-                    _task_state_since[agent_id] = time.time()
-                _progress_reminder_armed.pop(agent_id, None)
+                    _active_tasks.pop(key, None)
+                    _paused_tasks[key] = str(task_id)
+                    _task_state_since[key] = time.time()
+                _progress_reminder_armed.pop(key, None)
             _log(f'Task paused for agent {agent_id} — task {task_id}', 'info', sdk)
 
         elif task_status == 'done':
             with _state_lock:
-                _pending_tasks.pop(agent_id, None)
-                _active_tasks.pop(agent_id, None)
-                _paused_tasks.pop(agent_id, None)
-                _task_state_since.pop(agent_id, None)
-                _progress_reminder_armed.pop(agent_id, None)
+                _pending_tasks.pop(key, None)
+                _active_tasks.pop(key, None)
+                _paused_tasks.pop(key, None)
+                _task_state_since.pop(key, None)
+                _progress_reminder_armed.pop(key, None)
                 task_id = task.get('id', '')
                 if task_id:
-                    _recently_completed[agent_id] = str(task_id)
+                    _recently_completed[key] = str(task_id)
             _log(f'Agent {agent_id} marked task done -- will auto-comment on final answer', 'info', sdk)
             _log(f'Guard cleared for agent {agent_id} — task done, triggering scan in 10s', 'info', sdk)
             global _pending_scan_timer
@@ -2418,11 +2590,11 @@ def on_tool_executed(event, sdk):
     # ── Any other non-kanban tool: arm the progress reminder ──────────────────
     # Only arm if tool succeeded — don't trigger reminder for blocked/errored calls
     with _state_lock:
-        is_active = agent_id in _active_tasks
+        is_active = key in _active_tasks
     if tool_name not in KANBAN_ALLOWED_TOOLS and is_active:
         if not event.get('has_error', False):
             with _state_lock:
-                _progress_reminder_armed[agent_id] = True
+                _progress_reminder_armed[key] = True
 
 
 def on_tool_call_started(event, sdk):
@@ -2430,7 +2602,8 @@ def on_tool_call_started(event, sdk):
     agent_id = event.get('agent_id', '')
     if not agent_id:
         return
-    _emit_task_activity(agent_id, event.get('tool_name', ''))
+    _emit_task_activity(agent_id, event.get('tool_name', ''),
+                        session_id=event.get('session_id'))
 
 
 def on_turn_complete(event, sdk):
@@ -2438,7 +2611,7 @@ def on_turn_complete(event, sdk):
     agent_id = event.get('agent_id', '')
     if not agent_id:
         return
-    _emit_task_idle(agent_id)
+    _emit_task_idle(agent_id, session_id=event.get('session_id'))
 
 
 
@@ -2452,7 +2625,7 @@ def _on_final_answer(data: dict):
     if not agent_id:
         return
     with _state_lock:
-        task_id = _recently_completed.pop(agent_id, None)
+        task_id = _recently_completed.pop(_k(agent_id, data.get('session_id')), None)
     if not task_id:
         return
     answer = data.get('answer', '') or ''

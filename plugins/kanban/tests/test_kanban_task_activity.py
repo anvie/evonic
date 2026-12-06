@@ -37,7 +37,7 @@ def reset_flash_state():
 
 def _set_active(task_id, agent_id='agent-1'):
     with handler._state_lock:
-        handler._active_tasks[agent_id] = str(task_id)
+        handler._active_tasks[handler._k(agent_id, None)] = str(task_id)
 
 
 def _publish_mock():
@@ -133,7 +133,7 @@ def test_status_update_activation_flashes_newly_picked_task():
 
 def with_active(h, agent_id):
     with h._state_lock:
-        return h._active_tasks.get(agent_id)
+        return h._active_tasks.get(h._k(agent_id, None))
 
 
 def test_turn_complete_publishes_idle_with_grace():

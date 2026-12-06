@@ -21,6 +21,9 @@ TASK = {
     'description': 'Resume the interrupted compaction task.',
 }
 
+SESSION = 'sess-1'
+KEY = ('agent-a', SESSION)
+
 
 @pytest.fixture(autouse=True)
 def clean_state():
@@ -35,16 +38,23 @@ def clean_state():
 
 def _run(notify_result, *, config=None, prev_active=None, prev_since=None,
          prev_state='PREV-STATE', mode_preset=False):
-    notifier = MagicMock(return_value=notify_result)
+    def _deliver(*_args, **kwargs):
+        # The real notifier reports the resolved session before sending.
+        callback = kwargs.get('on_session_resolved')
+        if callback:
+            callback(SESSION)
+        return notify_result
+
+    notifier = MagicMock(side_effect=_deliver)
     kanban_db = MagicMock()
     kanban_db.get_attachments.return_value = []
     model_db = MagicMock()
-    model_db.get_agent_state.return_value = prev_state
+    model_db.get_session_state.return_value = prev_state
 
     if prev_active is not None:
-        handler._active_tasks['agent-a'] = str(prev_active)
+        handler._active_tasks[KEY] = str(prev_active)
     if prev_since is not None:
-        handler._task_state_since['agent-a'] = prev_since
+        handler._task_state_since[KEY] = prev_since
 
     with patch.object(handler, '_is_autopilot', return_value=False), \
             patch.object(handler, '_load_config', return_value=(config or {})), \
@@ -62,37 +72,37 @@ def _run(notify_result, *, config=None, prev_active=None, prev_since=None,
 
 def test_confirmed_runtime_delivery_keeps_the_reservation():
     _run({'success': True, 'delivery': 'runtime'})
-    assert handler._active_tasks.get('agent-a') == '842'
-    assert 'agent-a' in handler._task_state_since
+    assert handler._active_tasks.get(KEY) == '842'
+    assert KEY in handler._task_state_since
 
 
 def test_deduplicated_reminder_releases_the_reservation():
     _run({'success': False, 'reason': 'deduplicated'})
-    assert 'agent-a' not in handler._active_tasks
-    assert 'agent-a' not in handler._task_state_since
+    assert KEY not in handler._active_tasks
+    assert KEY not in handler._task_state_since
 
 
 def test_failed_reminder_releases_the_reservation():
     _run({'success': False, 'reason': 'error'})
-    assert 'agent-a' not in handler._active_tasks
-    assert 'agent-a' not in handler._task_state_since
+    assert KEY not in handler._active_tasks
+    assert KEY not in handler._task_state_since
 
 
 def test_injected_reminder_releases_the_reservation_for_retry():
     _run({'success': True, 'delivery': 'injected'})
-    assert 'agent-a' not in handler._active_tasks
+    assert KEY not in handler._active_tasks
 
 
 def test_buffered_reminder_releases_the_reservation_for_retry():
     _run({'success': True, 'delivery': 'buffered'})
-    assert 'agent-a' not in handler._active_tasks
+    assert KEY not in handler._active_tasks
 
 
 def test_rollback_restores_a_previous_reservation():
     _run({'success': False, 'reason': 'deduplicated'},
          prev_active=111, prev_since=123.5)
-    assert handler._active_tasks.get('agent-a') == '111'
-    assert handler._task_state_since.get('agent-a') == 123.5
+    assert handler._active_tasks.get(KEY) == '111'
+    assert handler._task_state_since.get(KEY) == 123.5
 
 
 def test_dedup_max_age_is_forwarded_from_config():
@@ -116,8 +126,9 @@ def test_preset_mode_is_reverted_when_delivery_is_not_confirmed():
         prev_state='PREV-STATE', mode_preset=True,
     )
     preset.assert_called_once()
-    model_db.upsert_agent_state.assert_called_once_with(
-        'PREV-STATE', agent_id='agent-a')
+    model_db.upsert_session_state.assert_called_once_with(
+        SESSION, 'PREV-STATE', agent_id='agent-a')
+    model_db.upsert_agent_state.assert_not_called()
 
 
 def test_preset_mode_is_kept_on_confirmed_delivery():
@@ -126,4 +137,5 @@ def test_preset_mode_is_kept_on_confirmed_delivery():
         prev_state='PREV-STATE', mode_preset=True,
     )
     preset.assert_called_once()
+    model_db.upsert_session_state.assert_not_called()
     model_db.upsert_agent_state.assert_not_called()

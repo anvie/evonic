@@ -1204,7 +1204,7 @@ def run_tool_loop(agent: Dict[str, Any],
     # can classify the incoming user message and pre-set state (e.g. _approval_granted)
     # before the LLM attempts any tool calls.
     from backend.plugin_manager import run_message_interceptors as _pre_run_interceptors
-    for _pre_inj in _pre_run_interceptors(agent_id, '', messages):
+    for _pre_inj in _pre_run_interceptors(agent_id, '', messages, session_id=session_id):
         messages.append(_pre_inj)
 
     _iteration = 0          # counts actual tool-call rounds (what the user sees)
@@ -2508,7 +2508,8 @@ def run_tool_loop(agent: Dict[str, Any],
             # Plugins (e.g. kanban) can inspect the content and inject a
             # follow-up instruction that forces the LLM back into the loop.
             from backend.plugin_manager import run_message_interceptors
-            pre_final_injections = run_message_interceptors(agent_id, content, messages)
+            pre_final_injections = run_message_interceptors(
+                agent_id, content, messages, session_id=session_id)
 
             # Core guard: never let a final answer link local filesystem
             # paths — the user cannot open them (they render as broken
@@ -3631,7 +3632,8 @@ def run_tool_loop(agent: Dict[str, Any],
 
         # Run message interceptors — plugins can inject system messages after intermediate responses
         from backend.plugin_manager import run_message_interceptors
-        for inj_msg in run_message_interceptors(agent_id, content, messages):
+        for inj_msg in run_message_interceptors(
+                agent_id, content, messages, session_id=session_id):
             messages.append(inj_msg)
 
     _logger.error("Maximum tool iterations reached (%d tool rounds, %d LLM calls)", _iteration, _llm_call_count)

@@ -36,7 +36,8 @@ def notify_agent(agent_id: str, tag: str, message: str,
                  override_model_id: str = None,
                  override_fallback_model_ids: list = None,
                  lend_tools: list = None,
-                 lend_tools_from: str = None) -> dict:
+                 lend_tools_from: str = None,
+                 on_session_resolved=None) -> dict:
     """Send a system notification to an agent.
 
     Args:
@@ -89,6 +90,11 @@ def notify_agent(agent_id: str, tag: str, message: str,
                      that conversation keeps them (see ``backend.agent_runtime.session_tools``). They never become
                      part of the agent's tool assignment.
         lend_tools_from: The plugin those tools belong to; a lent id must be that plugin's own.
+        on_session_resolved: Optional callable ``fn(session_id: str)`` invoked once the target
+                     session is known, after the duplicate check passes and before the message is
+                     delivered (so before any LLM turn starts). Lets a caller attach per-session
+                     state (e.g. the kanban plugin's pending task) to the session that will really
+                     receive the message. Errors raised by the callback are logged and ignored.
 
     Returns:
         dict with keys:
@@ -214,6 +220,15 @@ def notify_agent(agent_id: str, tag: str, message: str,
             "route": route_kind,
             "fallback_reason": fallback_reason,
         }
+
+    if on_session_resolved is not None:
+        try:
+            on_session_resolved(target_session_id)
+        except Exception:
+            _logger.exception(
+                "notify_agent: on_session_resolved callback failed for agent '%s' "
+                "(session='%s').", agent_id, target_session_id,
+            )
 
     if ephemeral or not save_memory:
         try:

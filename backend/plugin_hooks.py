@@ -169,12 +169,36 @@ def unregister_message_interceptor(fn: Callable) -> None:
         _message_interceptors.remove(fn)
 
 
-def run_message_interceptors(agent_id: str, content: str, messages: list) -> list:
-    """Run all registered interceptors. Returns a flat list of message dicts to inject."""
+def _accepts_session_id(fn: Callable) -> bool:
+    """Return True if *fn* can take a ``session_id`` keyword argument.
+
+    Lets hooks opt in to session scoping while legacy hooks that only know
+    ``(agent_id, ...)`` keep working unchanged.
+    """
+    try:
+        import inspect
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if 'session_id' in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def run_message_interceptors(agent_id: str, content: str, messages: list,
+                             session_id: Optional[str] = None) -> list:
+    """Run all registered interceptors. Returns a flat list of message dicts to inject.
+
+    ``session_id`` is forwarded (as a keyword) to interceptors that accept it so
+    they can scope their state to the session that is running the turn.
+    """
     injections = []
     for interceptor in list(_message_interceptors):
         try:
-            result = interceptor(agent_id, content, messages)
+            if _accepts_session_id(interceptor):
+                result = interceptor(agent_id, content, messages, session_id=session_id)
+            else:
+                result = interceptor(agent_id, content, messages)
             if not result:
                 continue
             inject = result.get('inject')
@@ -289,15 +313,21 @@ def unregister_tool_suppressor(fn: Callable) -> None:
         _tool_suppressors.remove(fn)
 
 
-def suppressed_tool_reason(agent_id: str, tool_name: str) -> Optional[str]:
+def suppressed_tool_reason(agent_id: str, tool_name: str,
+                           session_id: Optional[str] = None) -> Optional[str]:
     """Return the first reason a plugin gives for hiding *tool_name*.
 
     Suppressors run in registration order and the first non-empty reason wins,
     so a later plugin cannot widen access a safety-oriented plugin removed.
+    ``session_id`` is forwarded to suppressors that accept it, so a standing
+    reason can apply to one session of the agent without leaking to the rest.
     """
     for suppressor in list(_tool_suppressors):
         try:
-            reason = suppressor(agent_id, tool_name)
+            if _accepts_session_id(suppressor):
+                reason = suppressor(agent_id, tool_name, session_id=session_id)
+            else:
+                reason = suppressor(agent_id, tool_name)
         except Exception:
             _logger.exception("Plugin tool suppressor failed for %s", tool_name)
             continue

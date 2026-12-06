@@ -95,7 +95,9 @@ def execute(agent: dict, args: dict) -> Any:
     # nothing would answer.
     from backend.plugin_manager import suppressed_tool_reason
 
-    suppressed = suppressed_tool_reason(agent.get('_db_agent_id') or agent.get('id') or '', 'ask_user')
+    suppressed = suppressed_tool_reason(
+        agent.get('_db_agent_id') or agent.get('id') or '', 'ask_user',
+        session_id=agent.get('session_id'))
     if suppressed:
         return {
             'status': 'unavailable',
