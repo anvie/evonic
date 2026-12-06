@@ -178,7 +178,7 @@ class TestKanbanStateHandler:
 
     def test_pick_sets_pending_tasks_dict(self):
         self._call('kanban:pick', {'task_id': 'task-7'})
-        assert self._h._pending_tasks.get('agent1') == 'task-7'
+        assert self._h._pending_tasks.get(('agent1', 'sess1')) == 'task-7'
 
     def test_pick_sets_allowed_tools(self):
         result = self._call('kanban:pick', {'task_id': 'task-1'})
@@ -198,20 +198,20 @@ class TestKanbanStateHandler:
         assert result['result'] == 'error'
 
     def test_pick_blocked_when_already_active_on_different_task(self):
-        self._h._active_tasks['agent1'] = 'task-old'
+        self._h._active_tasks[('agent1', 'sess1')] = 'task-old'
         result = self._call('kanban:pick', {'task_id': 'task-new'})
         assert result['result'] == 'error'
         assert 'task-old' in result['message']
 
     def test_pick_allowed_when_active_on_same_task(self):
         """Re-picking the same task is allowed (idempotent)."""
-        self._h._active_tasks['agent1'] = 'task-1'
+        self._h._active_tasks[('agent1', 'sess1')] = 'task-1'
         result = self._call('kanban:pick', {'task_id': 'task-1'})
         assert result['result'] == 'success'
 
     def test_pick_does_not_affect_other_agent(self):
         self._call('kanban:pick', {'task_id': 'task-1'}, agent_id='agent1')
-        assert 'agent2' not in self._h._pending_tasks
+        assert ('agent2', 'sess1') not in self._h._pending_tasks
 
     # ── kanban:activate ───────────────────────────────────────────────────────
 
@@ -224,10 +224,10 @@ class TestKanbanStateHandler:
         assert result['state'] == 'active'
 
     def test_activate_clears_pending_sets_active(self):
-        self._h._pending_tasks['agent1'] = 'task-1'
+        self._h._pending_tasks[('agent1', 'sess1')] = 'task-1'
         self._call('kanban:activate', {'task_id': 'task-1'}, task_status='in-progress', autopilot=True)
-        assert 'agent1' not in self._h._pending_tasks
-        assert self._h._active_tasks.get('agent1') == 'task-1'
+        assert ('agent1', 'sess1') not in self._h._pending_tasks
+        assert self._h._active_tasks.get(('agent1', 'sess1')) == 'task-1'
 
     def test_activate_no_tool_restrictions(self):
         result = self._call('kanban:activate', {'task_id': 'task-1'}, task_status='in-progress', autopilot=True)
@@ -276,24 +276,24 @@ class TestKanbanStateHandler:
     # ── kanban:finish ─────────────────────────────────────────────────────────
 
     def test_finish_returns_success_when_done(self):
-        self._h._active_tasks['agent1'] = 'task-1'
+        self._h._active_tasks[('agent1', 'sess1')] = 'task-1'
         result = self._call('kanban:finish', {'task_id': 'task-1'}, task_status='done')
         assert result['result'] == 'success'
 
     def test_finish_clears_active_and_pending(self):
-        self._h._active_tasks['agent1'] = 'task-1'
-        self._h._pending_tasks['agent1'] = 'task-1'
+        self._h._active_tasks[('agent1', 'sess1')] = 'task-1'
+        self._h._pending_tasks[('agent1', 'sess1')] = 'task-1'
         self._call('kanban:finish', {'task_id': 'task-1'}, task_status='done')
-        assert 'agent1' not in self._h._active_tasks
-        assert 'agent1' not in self._h._pending_tasks
+        assert ('agent1', 'sess1') not in self._h._active_tasks
+        assert ('agent1', 'sess1') not in self._h._pending_tasks
 
     def test_finish_returns_empty_state_to_trigger_clear(self):
-        self._h._active_tasks['agent1'] = 'task-1'
+        self._h._active_tasks[('agent1', 'sess1')] = 'task-1'
         result = self._call('kanban:finish', {'task_id': 'task-1'}, task_status='done')
         assert result['state'] == ''
 
     def test_finish_blocked_when_task_not_done(self):
-        self._h._active_tasks['agent1'] = 'task-1'
+        self._h._active_tasks[('agent1', 'sess1')] = 'task-1'
         result = self._call('kanban:finish', {'task_id': 'task-1'}, task_status='in-progress')
         assert result['result'] == 'error'
         assert 'done' in result['message']
