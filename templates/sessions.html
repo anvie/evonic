@@ -909,6 +909,10 @@ html.dark #chat-room { border-color: var(--color-gray-700, #364153); background:
 let allSessions = [];
 let currentSessionId = null;
 let currentAgentId = null;
+// KB owner for wiki-link previews. Ephemeral sub-agent rooms store a logical
+// agent id (``siwa_organizer_2``) with no row in ``agents``, so KB lookups
+// (kb-graph / kb/<slug>.md / avatar) must target the resolved parent agent.
+let currentKbAgentId = null;
 let currentAttachmentsEnabled = true;
 let sidebarPollTimer = null;
 let _selectGeneration = 0;  // incremented on every selectSession call; guards stale async renders
@@ -1095,11 +1099,11 @@ const chatUI = new ChatUI($('#chat-messages'), {
 // Wiki-link clicks from chat messages → preview modal
 document.addEventListener('evonic:wikilink-click', async function (e) {
     const title = e.detail && e.detail.title;
-    if (!title || !currentAgentId) return;
+    if (!title || !currentKbAgentId) return;
     const fromModal = !!(e.detail && e.detail._fromModal);
     var slug = null;
     try {
-        const res = await fetch('/api/agents/' + encodeURIComponent(currentAgentId) + '/kb-graph');
+        const res = await fetch('/api/agents/' + encodeURIComponent(currentKbAgentId) + '/kb-graph');
         const graphData = await res.json();
         const pages = (graphData && graphData.pages) || {};
         const want = title.trim().toLowerCase();
@@ -1110,7 +1114,7 @@ document.addEventListener('evonic:wikilink-click', async function (e) {
     } catch (err) { /* ignore */ }
     if (!slug) { showWikilinkPreview(title, null, fromModal); return; }
     try {
-        const res = await fetch('/api/agents/' + encodeURIComponent(currentAgentId) + '/kb/' + encodeURIComponent(slug + '.md'));
+        const res = await fetch('/api/agents/' + encodeURIComponent(currentKbAgentId) + '/kb/' + encodeURIComponent(slug + '.md'));
         const data = await res.json();
         if (data.error) { showWikilinkPreview(title, null, fromModal); return; }
         showWikilinkPreview(title, renderKBDocPreview(data.content), fromModal);
@@ -1324,8 +1328,9 @@ function renderSessionList() {
         const botDot = s.bot_enabled ? '' : '<span class="inline-block w-1.5 h-1.5 rounded-full bg-red-400" title="Bot disabled"></span>';
         const displayName = explorerDisplayName(s);
         const initial = esc(((s.agent_name || s.agent_id || '?') + '').trim().charAt(0).toUpperCase());
-        const avatar = s.agent_id
-            ? `<img class="sess-avatar" src="/api/agents/${encodeURIComponent(s.agent_id)}/avatar" alt="" loading="lazy" onerror="this.outerHTML='<div class=\\'sess-avatar-fallback\\'>${initial}</div>'">`
+        const avatarAgent = s.kb_agent_id || s.agent_id;
+        const avatar = avatarAgent
+            ? `<img class="sess-avatar" src="/api/agents/${encodeURIComponent(avatarAgent)}/avatar" alt="" loading="lazy" onerror="this.outerHTML='<div class=\\'sess-avatar-fallback\\'>${initial}</div>'">`
             : `<div class="sess-avatar-fallback">${initial}</div>`;
         return `
         <div class="session-item sess-item${selected}${activeClass}" onclick="selectSession('${s.id}')">
@@ -1407,6 +1412,7 @@ async function selectSession(sessionId, opts = {}) {
     chatUI.clear();
     currentSessionId = sessionId;
     currentAgentId = null;
+    currentKbAgentId = null;
     _sseThinkingId = null;
     _sessionTurn = { phase: 'idle', lastSeq: 0, terminalSeq: 0 };
     _pendingSlashResponse = null;
@@ -1434,6 +1440,7 @@ async function selectSession(sessionId, opts = {}) {
     const s = data.session;
     const messages = data.messages || [];
     currentAgentId = s.agent_id || null;
+    currentKbAgentId = s.kb_agent_id || s.agent_id || null;
     currentAttachmentsEnabled = s.attachments_enabled == null ? true : !!s.attachments_enabled;
 
     // Remember last visited session
@@ -1446,7 +1453,8 @@ async function selectSession(sessionId, opts = {}) {
 
     document.getElementById('hdr-agent').textContent = explorerDisplayName(s);
     const hdrAv = document.getElementById('hdr-avatar');
-    if (hdrAv) { hdrAv.style.visibility = ''; hdrAv.src = s.agent_id ? `/api/agents/${encodeURIComponent(s.agent_id)}/avatar` : ''; }
+    const hdrAvatarAgent = s.kb_agent_id || s.agent_id;
+    if (hdrAv) { hdrAv.style.visibility = ''; hdrAv.src = hdrAvatarAgent ? `/api/agents/${encodeURIComponent(hdrAvatarAgent)}/avatar` : ''; }
     document.getElementById('hdr-user').textContent = s.external_user_id;
 
     const badge = document.getElementById('hdr-channel-badge');

@@ -6,6 +6,42 @@ from typing import Dict, Any, List, Optional, Tuple
 import sqlite3
 
 
+# Reserved suffix used for ephemeral sub-agent / explorer / organizer ids
+# (e.g. ``siwa_organizer_2``).  Same pattern as ``_find_agent_for_session``.
+_EPHEMERAL_AGENT_ID_RE = re.compile(r'^(.+)_(?:sub|explorer|organizer)_\d+$')
+
+
+def resolve_kb_agent_id(agent_id: Optional[str], agent_exists=None) -> Optional[str]:
+    """Resolve the knowledge-base owner for a session's (possibly logical) agent id.
+
+    Ephemeral sub-agent rooms store a *logical* agent id such as
+    ``siwa_organizer_2`` which has no row in the ``agents`` table.  Any
+    KB-backed lookup (``/kb-graph``, ``/kb/<slug>.md``, ``/avatar``) therefore
+    404s for those rooms.  This helper maps such an id back to the real agent
+    that owns the knowledge base, leaving genuine agent ids untouched.
+
+    Args:
+        agent_id: The session's stored (logical) agent id.
+        agent_exists: Optional callable ``agent_id -> bool`` used to check whether
+            an id is a real agent.  When omitted the resolution is purely
+            syntactic: a reserved ephemeral suffix is stripped, anything else is
+            returned unchanged.
+
+    Returns:
+        The real agent id, or ``agent_id`` unchanged when it already is one.
+        Never returns ``None`` for a non-empty input.
+    """
+    if not agent_id:
+        return agent_id
+    if agent_exists is not None and agent_exists(agent_id):
+        return agent_id
+    m = _EPHEMERAL_AGENT_ID_RE.match(agent_id)
+    if not m:
+        return agent_id
+    parent = m.group(1)
+    if agent_exists is None or agent_exists(parent):
+        return parent
+    return agent_id
 
 
 class ChatDelegationMixin:
@@ -306,6 +342,13 @@ class ChatDelegationMixin:
         session['agent_name'] = (agent['name'] if agent
                                  else (session.get('agent_id') or 'Unknown'))
         session['attachments_enabled'] = bool(agent.get('attachments_enabled', 1)) if agent else True
+        # KB owner for wiki-link previews.  Ephemeral sub-agent rooms carry a
+        # logical agent id (``siwa_organizer_2``) with no row in ``agents``, so
+        # KB lookups must be aimed at the real parent agent.
+        session['kb_agent_id'] = resolve_kb_agent_id(
+            session.get('agent_id') or agent_id,
+            agent_exists=lambda aid: self.get_agent(aid) is not None,
+        )
         # Resolve the peer agent name for inter-agent sessions
         # (external_user_id = '__agent__<peer_id>'), mirroring get_all_sessions so
         # explorer/sub-agent captions can show the real parent name instead of 'Unknown'.
@@ -452,9 +495,40 @@ class ChatDelegationMixin:
         if limit > 0:
             with self._connect() as conn:
                 conn.row_factory = sqlite3.Row
-                rows = conn.execute(data_sql, where_params + [limit, offset]).fetchall()
-                return [dict(r) for r in rows], total
-        return [], total
+                rows = [dict(r) for r in conn.execute(data_sql, where_params + [limit, offset])]
+        else:
+            rows = []
+        # ``kb_agent_id`` is resolved in Python: only the handful of ephemeral
+        # rows need a lookup, and doing it here keeps the SQL untouched.
+        return self._annotate_kb_agent_id(rows), total
+
+    def _annotate_kb_agent_id(self, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Add ``kb_agent_id`` (the real KB owner) to each session row.
+
+        Ephemeral sub-agent/explorer/organizer rooms store a logical agent id
+        with no ``agents`` row, so the sidebar avatar and the wiki-link preview
+        need the resolved parent id.  Only one ``get_agents()`` query is issued,
+        and only when at least one row actually carries an ephemeral id.
+        """
+        if not rows:
+            return rows
+        needs_resolution = any(
+            r.get('agent_id') and _EPHEMERAL_AGENT_ID_RE.match(r['agent_id'])
+            for r in rows
+        )
+        real_ids = None
+        if needs_resolution:
+            real_ids = {a.get('id') for a in self.get_agents()}
+        for r in rows:
+            aid = r.get('agent_id')
+            if not aid:
+                r['kb_agent_id'] = None
+            elif not needs_resolution:
+                r['kb_agent_id'] = aid
+            else:
+                r['kb_agent_id'] = resolve_kb_agent_id(
+                    aid, agent_exists=lambda x: x in real_ids)
+        return rows
 
     @functools.lru_cache(maxsize=256)
     def _find_agent_for_session(self, session_id: str) -> Optional[str]:
