@@ -296,9 +296,16 @@ def should_suppress_builtin(agent_id: str, tool_name: str, tool_def: dict) -> bo
 #   suppressor(agent_id: str, tool_name: str) -> Optional[str]
 # Return a short human-readable reason to hide the tool, or None to keep it.
 # The first non-empty reason wins; a raising suppressor is logged and ignored so
-# a broken optional hook never hides a working tool.
+# a broken optional hook never hides a working tool. The exception is a tool in
+# _FAIL_CLOSED_TOOLS (ask_user): a crashed suppressor hides it, because a
+# question nobody can answer blocks the run, whereas a hidden question only
+# makes the agent decide for itself.
 
 _tool_suppressors: list = []
+
+_FAIL_CLOSED_TOOLS = frozenset({'ask_user'})
+_FAIL_CLOSED_REASON = ('the interactive-question policy hook failed, so it is unknown '
+                       'whether anyone can answer')
 
 
 def register_tool_suppressor(fn: Callable) -> None:
@@ -330,6 +337,12 @@ def suppressed_tool_reason(agent_id: str, tool_name: str,
                 reason = suppressor(agent_id, tool_name)
         except Exception:
             _logger.exception("Plugin tool suppressor failed for %s", tool_name)
+            if tool_name in _FAIL_CLOSED_TOOLS:
+                # A crashed suppressor cannot say whether nobody is watching, and
+                # an unanswerable question card stalls the run indefinitely. Hide
+                # the tool instead: the worst case is that the agent decides on
+                # its own and keeps working.
+                return _FAIL_CLOSED_REASON
             continue
         if reason:
             return str(reason)

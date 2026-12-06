@@ -47,16 +47,26 @@ def test_first_non_empty_reason_wins():
     assert plugin_hooks.suppressed_tool_reason('a1', 'bash') == 'second reason'
 
 
-def test_broken_suppressor_is_ignored_and_does_not_hide_tools():
+def test_broken_suppressor_is_ignored_for_ordinary_tools():
     def broken(agent_id, tool_name):
         raise RuntimeError('suppressor crashed')
 
     later = lambda agent_id, tool_name: 'later reason'
     plugin_hooks.register_tool_suppressor(broken)
-    assert plugin_hooks.suppressed_tool_reason('a1', 'ask_user') is None  # fails open
+    assert plugin_hooks.suppressed_tool_reason('a1', 'bash') is None  # fails open
 
     plugin_hooks.register_tool_suppressor(later)
-    assert plugin_hooks.suppressed_tool_reason('a1', 'ask_user') == 'later reason'
+    assert plugin_hooks.suppressed_tool_reason('a1', 'bash') == 'later reason'
+
+
+def test_broken_suppressor_hides_ask_user_fail_closed():
+    def broken(agent_id, tool_name):
+        raise RuntimeError('suppressor crashed')
+
+    plugin_hooks.register_tool_suppressor(broken)
+    reason = plugin_hooks.suppressed_tool_reason('a1', 'ask_user')
+    assert reason and 'policy hook failed' in reason  # fails closed
+    assert plugin_hooks.suppressed_tool_reason('a1', 'bash') is None
 
 
 # ─── build_tools ─────────────────────────────────────────────────────────────
@@ -114,7 +124,7 @@ def test_execute_refuses_without_creating_a_pending_question(monkeypatch):
     monkeypatch.setattr(ask_user_tool, '_enabled_for', lambda agent: True)
     monkeypatch.setattr(
         'backend.plugin_manager.suppressed_tool_reason',
-        lambda agent_id, tool_name: 'autopilot is working on kanban task #12',
+        lambda agent_id, tool_name, session_id=None: 'autopilot is working on kanban task #12',
     )
     with mock.patch.object(question_registry, 'create') as create:
         result = ask_user_tool.execute(
@@ -134,7 +144,7 @@ def test_execute_still_asks_when_nothing_is_suppressed(monkeypatch):
 
     monkeypatch.setattr(ask_user_tool, '_enabled_for', lambda agent: True)
     monkeypatch.setattr('backend.plugin_manager.suppressed_tool_reason',
-                        lambda agent_id, tool_name: None)
+                        lambda agent_id, tool_name, session_id=None: None)
     # With no questions the tool stops at argument validation, which proves it
     # was not short-circuited by the suppressor.
     result = ask_user_tool.execute({'id': 'a1', 'user_id': 'web_test'}, {})
@@ -163,15 +173,16 @@ def kanban():
 
 
 def _suppress(monkeypatch, handler, agent_id, tool_name='ask_user', autopilot=True,
-              active=None, pending=None, db_task=None):
+              active=None, pending=None, durable=None, session_id='s1'):
     monkeypatch.setattr(handler, '_is_autopilot', lambda aid: autopilot)
+    key = handler._k(agent_id, session_id)
     if active:
-        handler._active_tasks[agent_id] = active
+        handler._active_tasks[key] = active
     if pending:
-        handler._pending_tasks[agent_id] = pending
-    with mock.patch('plugins.kanban.db.kanban_db.get_active_task_for_agent',
-                    return_value=db_task):
-        return handler._ask_user_suppressor(agent_id, tool_name)
+        handler._pending_tasks[key] = pending
+    monkeypatch.setattr(handler, '_durable_task_for_session',
+                        lambda aid, sid: durable)
+    return handler._ask_user_suppressor(agent_id, tool_name, session_id=session_id)
 
 
 def test_kanban_allows_ask_user_when_autopilot_is_off(kanban, monkeypatch):
@@ -194,9 +205,9 @@ def test_kanban_suppresses_ask_user_while_a_task_is_pending(kanban, monkeypatch)
     assert reason is not None and '#7' in reason
 
 
-def test_kanban_suppresses_ask_user_after_a_restart_via_the_board(kanban, monkeypatch):
-    """The in-memory maps are empty after a restart; the durable row still counts."""
-    reason = _suppress(monkeypatch, kanban, 'siwa', db_task={'id': 31, 'status': 'in-progress'})
+def test_kanban_suppresses_ask_user_after_a_restart_via_session_state(kanban, monkeypatch):
+    """The in-memory maps are empty after a restart; the persisted session slot still counts."""
+    reason = _suppress(monkeypatch, kanban, 'siwa', durable='31')
 
     assert reason is not None and '#31' in reason
 
