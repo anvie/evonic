@@ -158,9 +158,11 @@ def test_stale_running_job_is_still_reported_until_refreshed():
 def clean_refresh_state():
     bgmod._last_refresh.clear()
     bgmod._refresh_inflight.clear()
+    bgmod._probe_failures.clear()
     yield
     bgmod._last_refresh.clear()
     bgmod._refresh_inflight.clear()
+    bgmod._probe_failures.clear()
 
 
 def _count_refreshes(monkeypatch):
@@ -319,3 +321,159 @@ def test_db_failure_does_not_break_registration(monkeypatch):
     monkeypatch.setattr(db, 'upsert_background_job', boom)
     j = _job()
     assert background_jobs.get(j.job_id) is j
+
+
+# ---------------------------------------------------------------------------
+# Stale "running" jobs (task #977) - probe identity, exactness and failure accounting
+# ---------------------------------------------------------------------------
+
+def _patch_backend(monkeypatch, run_bash, seen=None):
+    class _Backend:
+        def run_bash(self, script, timeout, ctx):
+            return run_bash(script)
+
+    def get_backend(session_id, agent):
+        if seen is not None:
+            seen.append(agent)
+        return _Backend()
+
+    from backend.tools.lib import exec_backend
+    monkeypatch.setattr(exec_backend.registry, 'get_backend', get_backend)
+
+
+def _tmux_job(name='tj', ctx=None):
+    return background_jobs.register(
+        session_id='sess-bg', session_name=name, log_file='', pid_file='',
+        command=f'tmux new-session -d -s {name} "sleep 1"', kind='tmux',
+        backend_ctx=ctx)
+
+
+def test_tmux_probe_matches_session_name_exactly():
+    script = bgmod.build_manual_status_script('tmux', 'build', '', '')
+    assert 'has-session -t =build' in script
+
+
+def test_screen_probe_is_anchored_and_escaped():
+    script = bgmod.build_manual_status_script('screen', 'my.job', '', '')
+    assert 'grep -qE' in script
+    assert r'my\.job[[:space:]]' in script
+
+
+def test_nohup_pgrep_probe_quotes_single_quotes():
+    script = bgmod.build_manual_status_script('nohup', '', '', "it's a cmd")
+    assert "'it'\\''s a cmd'" in script
+
+
+def test_real_tmux_prefix_does_not_keep_dead_job_running(tmp_path):
+    """A live 'build2' session must not make a dead 'build' job read RUNNING."""
+    import shutil
+    import subprocess
+    if not shutil.which('tmux'):
+        pytest.skip('tmux not installed')
+    sock = str(tmp_path / 'tmux.sock')
+    env = {'PATH': '/usr/bin:/bin:/usr/local/bin', 'HOME': str(tmp_path)}
+
+    def tmux(*args):
+        return subprocess.run(['tmux', '-S', sock, *args], env=env,
+                              capture_output=True, text=True)
+
+    def probe(name):
+        script = bgmod.build_manual_status_script('tmux', name, '', '')
+        script = script.replace('tmux ', f'tmux -S {sock} ', 1)
+        return subprocess.run(['bash', '-c', script], env=env,
+                              capture_output=True, text=True).stdout.strip()
+
+    try:
+        assert tmux('new-session', '-d', '-s', 'build2', 'sleep 30').returncode == 0
+        assert probe('build2') == 'RUNNING'
+        assert probe('build') == 'DONE'
+        tmux('kill-session', '-t', '=build2')
+        assert probe('build2') == 'DONE'
+    finally:
+        tmux('kill-server')
+
+
+def test_refresh_probes_in_the_spawn_time_sandbox(monkeypatch):
+    ctx = {'sandbox_enabled': 1, 'workplace_id': None, 'workspace': '/ws/spawn',
+           'is_subagent': False, 'is_explorer': False, 'run_as_user': None,
+           'agent_name': 'x'}
+    job = _tmux_job('ctxjob', ctx=ctx)
+    seen = []
+    _patch_backend(monkeypatch, lambda s: {'stdout': f'{job.job_id}:RUNNING\n'}, seen)
+    bgmod.refresh_statuses('sess-bg', {'agent_id': 'a1', 'workspace': '/ws/raw'})
+    assert seen and seen[0]['workspace'] == '/ws/spawn'
+    assert seen[0]['agent_id'] == 'a1'
+
+
+def test_jobs_with_different_sandboxes_are_probed_separately(monkeypatch):
+    a = _tmux_job('ja', ctx={'workspace': '/ws/a'})
+    b = _tmux_job('jb', ctx={'workspace': '/ws/b'})
+    seen = []
+    _patch_backend(monkeypatch, lambda s: {'stdout': ''}, seen)
+    bgmod.refresh_statuses('sess-bg', {})
+    assert sorted(x['workspace'] for x in seen) == ['/ws/a', '/ws/b']
+    assert a.status == b.status == 'running'  # one blip does not end a job
+
+
+def _fail_probes(monkeypatch, n, min_span=0.0, result=None, raises=False):
+    monkeypatch.setattr(bgmod, '_PROBE_FAIL_MIN_SPAN', min_span)
+    if raises:
+        from backend.tools.lib import exec_backend
+
+        def boom(s, a):
+            raise RuntimeError('sandbox stopped')
+        monkeypatch.setattr(exec_backend.registry, 'get_backend', boom)
+    else:
+        _patch_backend(monkeypatch, lambda s: result or {'error': 'container gone'})
+    for _ in range(n):
+        bgmod.refresh_statuses('sess-bg', {})
+
+
+def test_single_probe_failure_keeps_job_running(monkeypatch):
+    job = _tmux_job()
+    _fail_probes(monkeypatch, bgmod._PROBE_FAIL_LIMIT - 1)
+    assert background_jobs.get(job.job_id).status == 'running'
+
+
+def test_repeated_backend_errors_mark_job_unknown(monkeypatch):
+    job = _tmux_job()
+    _fail_probes(monkeypatch, bgmod._PROBE_FAIL_LIMIT, raises=True)
+    j = background_jobs.get(job.job_id)
+    assert j.status == 'unknown'
+    assert j.finished_at is not None
+    assert background_jobs.running_for_session('sess-bg') == []
+
+
+def test_repeated_error_dicts_mark_job_unknown(monkeypatch):
+    job = _tmux_job()
+    _fail_probes(monkeypatch, bgmod._PROBE_FAIL_LIMIT)
+    assert background_jobs.get(job.job_id).status == 'unknown'
+
+
+def test_failures_must_span_the_minimum_window(monkeypatch):
+    """A burst of fast failures (e.g. rapid polling) must not condemn a job."""
+    job = _tmux_job()
+    _fail_probes(monkeypatch, bgmod._PROBE_FAIL_LIMIT + 2, min_span=3600.0)
+    assert background_jobs.get(job.job_id).status == 'running'
+
+
+def test_successful_probe_resets_failure_count(monkeypatch):
+    job = _tmux_job()
+    _fail_probes(monkeypatch, bgmod._PROBE_FAIL_LIMIT - 1)
+    _patch_backend(monkeypatch, lambda s: {'stdout': f'{job.job_id}:RUNNING\n'})
+    bgmod.refresh_statuses('sess-bg', {})
+    assert job.job_id not in bgmod._probe_failures
+    _fail_probes(monkeypatch, bgmod._PROBE_FAIL_LIMIT - 1)
+    assert background_jobs.get(job.job_id).status == 'running'
+
+
+def test_missing_probe_line_counts_as_failure(monkeypatch):
+    job = _tmux_job()
+    _fail_probes(monkeypatch, bgmod._PROBE_FAIL_LIMIT, result={'stdout': ''})
+    assert background_jobs.get(job.job_id).status == 'unknown'
+
+
+def test_unknown_job_is_not_listed_as_running_in_context(monkeypatch):
+    _tmux_job()
+    _fail_probes(monkeypatch, bgmod._PROBE_FAIL_LIMIT)
+    assert build_context_block('sess-bg', 'agent-1') == ''

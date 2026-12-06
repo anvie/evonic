@@ -1908,7 +1908,10 @@ def _register_builtins():
                 state = f"⏳ running, {int(_time.time() - j.started_at)}s"
             else:
                 code = '' if j.exit_code is None else f" (exit {j.exit_code})"
-                state = f"✅ {j.status}{code}"
+                if j.status == 'unknown':
+                    state = "❔ unknown (status could not be verified)"
+                else:
+                    state = f"✅ {j.status}{code}"
             watchers = by_job.get(j.job_id) or []
             watch = (" · 👁 " + "; ".join(m['condition'] for m in watchers)
                      if watchers else " · unmonitored")

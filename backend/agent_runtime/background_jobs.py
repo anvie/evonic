@@ -49,7 +49,7 @@ class BackgroundJob:
     kind: str = "wrapper"            # wrapper | tmux | screen | nohup
     pgrep_pattern: str = ""          # nohup fallback when no PID file
     backend_ctx: Optional[dict] = None  # spawn-time sandbox snapshot (see snapshot_backend_ctx)
-    status: str = "running"          # running | done | timeout
+    status: str = "running"          # running | done | timeout | stopped | unknown
     exit_code: Optional[int] = None
     finished_at: Optional[float] = None
 
@@ -381,14 +381,27 @@ def parse_manual_spawn(script: str) -> Optional[dict]:
     return None
 
 
+def _ere_escape(text: str) -> str:
+    """Escape ERE metacharacters so a session name is matched literally."""
+    return re.sub(r'([.\[\]*^$\\+?(){}|])', r'\\\1', text)
+
+
 def build_manual_status_script(kind: str, session_name: str, pid_file: str,
                                pgrep_pattern: str) -> str:
-    """RUNNING/DONE poll snippet for a manually spawned background process."""
+    """RUNNING/DONE poll snippet for a manually spawned background process.
+
+    tmux/screen names are matched EXACTLY. A bare ``tmux has-session -t NAME``
+    falls back to prefix/fnmatch matching, and ``screen -list | grep NAME`` is a
+    substring match, so an unrelated live session (``build2`` for ``build``)
+    kept a long-dead job reporting RUNNING forever.
+    """
     if kind == "tmux":
-        return (f'tmux has-session -t {session_name} 2>/dev/null '
+        target = shlex.quote(f"={session_name}")
+        return (f'tmux has-session -t {target} 2>/dev/null '
                 f'&& echo "RUNNING" || echo "DONE"')
     if kind == "screen":
-        return (f'screen -list 2>/dev/null | grep -q {session_name} '
+        pattern = shlex.quote(r'[0-9]+\.' + _ere_escape(session_name) + r'[[:space:]]')
+        return (f'screen -list 2>/dev/null | grep -qE {pattern} '
                 f'&& echo "RUNNING" || echo "DONE"')
     if pid_file:
         return (f'[ -f {pid_file} ] && kill -0 $(cat {pid_file}) 2>/dev/null '
@@ -466,41 +479,109 @@ _last_refresh: Dict[str, float] = {}   # session_id -> monotonic-ish timestamp
 _refresh_inflight: set = set()         # sessions with a refresh thread running
 
 
+# A probe that cannot be answered (backend unreachable / sandbox gone / no output)
+# says nothing about the job. One blip must not end it, but a job whose probe
+# keeps failing must not stay "running" forever either: after this many
+# consecutive failures spanning at least the minimum time, it becomes "unknown"
+# and drops out of the live Session State list.
+_PROBE_FAIL_LIMIT = 3
+_PROBE_FAIL_MIN_SPAN = 30.0
+_probe_failures: Dict[str, tuple] = {}   # job_id -> (consecutive failures, first failure ts)
+
+
+def _probe_ok(job_id: str) -> None:
+    with _refresh_guard:
+        _probe_failures.pop(job_id, None)
+
+
+def _probe_failed(job_id: str, reason: str) -> None:
+    """Count one unanswered probe; give up on the job once it keeps failing."""
+    now = time.time()
+    with _refresh_guard:
+        count, first = _probe_failures.get(job_id, (0, now))
+        count += 1
+        give_up = count >= _PROBE_FAIL_LIMIT and now - first >= _PROBE_FAIL_MIN_SPAN
+        if give_up:
+            _probe_failures.pop(job_id, None)
+        else:
+            _probe_failures[job_id] = (count, first)
+    if give_up:
+        _logger.warning("[bgjob] %s unreachable (%s) after %d probes; marking unknown",
+                        job_id, reason, count)
+        background_jobs.mark_finished(job_id, "unknown", None)
+
+
+def _probe_job_line(j: "BackgroundJob") -> str:
+    from backend.tools.lib.long_running_guard import build_status_scripts
+    if j.kind == "wrapper":
+        probe = build_status_scripts(
+            j.session_name, j.log_file, j.pid_file)["check_status_script"]
+    else:
+        probe = build_manual_status_script(
+            j.kind, j.session_name, j.pid_file, j.pgrep_pattern)
+    return f"{{ {probe} ; }} 2>/dev/null | tail -1 | sed 's/^/{j.job_id}:/'"
+
+
+def _refresh_group(session_id: str, agent: dict, jobs: List["BackgroundJob"]) -> None:
+    """Probe jobs that share one sandbox identity in a single round-trip."""
+    from backend.tools.lib.exec_backend import registry
+
+    script = "\n".join(_probe_job_line(j) for j in jobs)
+    try:
+        backend = registry.get_backend(session_id, agent)
+        res = backend.run_bash(script, 15, {})
+    except Exception as e:
+        _logger.warning("[bgjob] status refresh failed: %s", e)
+        for j in jobs:
+            _probe_failed(j.job_id, "backend error")
+        return
+
+    states: Dict[str, str] = {}
+    for line in ((res or {}).get("stdout") or "").splitlines():
+        job_id, _, state = line.partition(":")
+        states[job_id.strip()] = state.strip()
+
+    if not states and (res or {}).get("error"):
+        _logger.warning("[bgjob] status probe returned error: %s", res.get("error"))
+
+    for j in jobs:
+        state = states.get(j.job_id)
+        if state == "DONE":
+            _probe_ok(j.job_id)
+            background_jobs.mark_finished(j.job_id, "done", None)
+        elif state == "RUNNING":
+            _probe_ok(j.job_id)
+        else:
+            _probe_failed(j.job_id, "no probe answer")
+
+
 def refresh_statuses(session_id: str, agent: dict) -> None:
     """Probe every running job of a session in one round-trip; update statuses.
 
-    Synchronous and unthrottled — callers own the pacing. The ``/jobs`` command
+    Synchronous and unthrottled - callers own the pacing. The ``/jobs`` command
     calls it directly; browser-polled callers go through
     :func:`refresh_statuses_async`.
+
+    Jobs are probed in the sandbox they were SPAWNED in: the spawn-time
+    ``backend_ctx`` snapshot is overlaid on ``agent`` exactly as the monitor poll
+    does, so the probe cannot resolve (or recreate) a different sandbox from the
+    raw agent row. A probe that cannot be answered is counted, and the job is
+    marked ``unknown`` once it keeps failing instead of staying ``running`` forever.
     """
-    from backend.tools.lib.exec_backend import registry
-    from backend.tools.lib.long_running_guard import build_status_scripts
+    import json
 
     jobs = background_jobs.running_for_session(session_id)
     if not jobs:
         return
 
-    lines = []
+    groups: Dict[str, List["BackgroundJob"]] = {}
     for j in jobs:
-        if j.kind == "wrapper":
-            probe = build_status_scripts(
-                j.session_name, j.log_file, j.pid_file)["check_status_script"]
-        else:
-            probe = build_manual_status_script(
-                j.kind, j.session_name, j.pid_file, j.pgrep_pattern)
-        lines.append(f"{{ {probe} ; }} 2>/dev/null | tail -1 | sed 's/^/{j.job_id}:/'")
+        key = json.dumps(j.backend_ctx, sort_keys=True, default=str) if j.backend_ctx else ""
+        groups.setdefault(key, []).append(j)
 
-    try:
-        backend = registry.get_backend(session_id, agent or {})
-        res = backend.run_bash("\n".join(lines), 15, {})
-    except Exception as e:
-        _logger.warning("[bgjob] status refresh failed: %s", e)
-        return
-
-    for line in (res.get("stdout") or "").splitlines():
-        job_id, _, state = line.partition(":")
-        if state.strip() == "DONE":
-            background_jobs.mark_finished(job_id.strip(), "done", None)
+    for group in groups.values():
+        ctx = group[0].backend_ctx or {}
+        _refresh_group(session_id, {**(agent or {}), **ctx}, group)
 
 
 def refresh_statuses_async(session_id: str, agent: dict,
