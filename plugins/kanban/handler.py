@@ -611,6 +611,20 @@ def _notify_agent(agent_id: str, task: dict, channel_type: str, sdk=None, force:
 
     body += f"</task>\n"
 
+    # State the autopilot policy here so the agent never has to infer it from the
+    # result of state(): an erroring state() call says nothing about the policy.
+    if _is_autopilot(agent_id):
+        body += (
+            '\n**Autopilot: ON** — no human approval is needed and nobody is watching '
+            'the chat. Do not ask the user questions; decide with your best judgement. '
+            'If state() returns an error, this value still holds: continue with the steps.\n'
+        )
+    else:
+        body += (
+            '\n**Autopilot: OFF** — present the task to the user and wait for approval '
+            'before starting. If state() returns an error, this value still holds.\n'
+        )
+
     body += (
         f'\nPlease follow these steps:\n'
         f'1. Call `state("kanban:pick", {{"task_id": "{task_id}"}})` to acknowledge this task — '
