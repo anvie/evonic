@@ -571,6 +571,85 @@ def _attachment_marker(info: Dict[str, Any]) -> str:
             f"id={info['attachment_id']} path={path}]")
 
 
+# ==================== Effective model resolution helpers ====================
+
+
+def _effective_session_model(agent_id: str, session_id: str) -> Optional[Dict[str, Any]]:
+    """Return the session-level model override row, or None if there is none.
+
+    The UI model dialog stores a per-session ``model_override_id`` in the
+    session state (see ``routes/agents.py``); this is the same field the
+    runtime consults (``backend/agent_runtime/llm_loop.py``). Overrides that
+    point at a deleted or disabled model are ignored so callers fall back to
+    the legacy agent-level behaviour. Never raises: a missing session,
+    unreadable state, or broken JSON simply yields None.
+    """
+    try:
+        from models.db import db
+
+        raw = db.get_session_state(session_id, agent_id=agent_id)
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        override_id = data.get("model_override_id")
+        if not override_id:
+            return None
+        model = db.get_model_by_id(override_id)
+        if not model or not model.get("enabled", True):
+            return None
+        return model
+    except Exception:
+        return None
+
+
+def _resolve_effective_model(agent_id: str, session_id: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Resolve the model this session actually runs with, mirroring the runtime.
+
+    Priority: session override (``model_override_id``) -> active fallback
+    model (agent_state ``active_fallback_model_id``) -> agent primary model.
+
+    Returns ``(model_row, source)`` where ``source`` is one of
+    ``"session_override"``, ``"fallback"``, ``"primary"`` or None when no
+    model could be resolved at all. A fallback id whose model row is missing
+    is skipped (same behaviour as the legacy /model handler).
+    """
+    from models.db import db
+
+    override_model = _effective_session_model(agent_id, session_id)
+    if override_model:
+        return override_model, "session_override"
+
+    try:
+        state_content = db.get_agent_state(agent_id)
+        if state_content:
+            state_data = json.loads(state_content) if isinstance(state_content, str) else state_content
+            if isinstance(state_data, dict):
+                fb_id = state_data.get("active_fallback_model_id")
+                if fb_id:
+                    fb_model = db.get_model_by_id(fb_id)
+                    if fb_model:
+                        return fb_model, "fallback"
+    except Exception:
+        pass
+
+    return db.get_agent_model(agent_id), "primary"
+
+
+def _format_model_label(model: Dict[str, Any]) -> str:
+    """Format a model row as ``name (model_name) [#shortcode]``."""
+    sc = model.get("shortcode", "?")
+    name = model.get("name", "unknown")
+    mn = model.get("model_name", "")
+    if mn:
+        return f"{name} ({mn}) [#{sc}]"
+    return f"{name} [#{sc}]"
+
+
 # ==================== Built-in Command Handlers ====================
 
 
@@ -1284,15 +1363,20 @@ def _register_builtins():
             lines.append(f"**Status \u2014 {agent.get('name', agent_id)}**")
             lines.append(f"Session: {session_id}")
 
-        # Model — resolved via model_id column → llm_models table
-        model = db.get_agent_model(agent_id)
+        # Model — the one this session actually runs with:
+        # session override → active fallback → agent primary.
+        model, _model_source = _resolve_effective_model(agent_id, session_id)
+        _source_label = {
+            "session_override": " (session override)",
+            "fallback": " (fallback)",
+        }.get(_model_source, "")
         if model:
             model_name = model.get("name", "unknown")
             model_id = model.get("model_name", "")
             if model_id:
-                lines.append(f"Model: {model_name} ({model_id})")
+                lines.append(f"Model: {model_name} ({model_id}){_source_label}")
             else:
-                lines.append(f"Model: {model_name}")
+                lines.append(f"Model: {model_name}{_source_label}")
         else:
             lines.append("Model: unknown")
 
@@ -1360,24 +1444,17 @@ def _register_builtins():
         else:
             lines.append("Focus: no")
 
-        # Active model badge: check if fallback is active
-        if state_content:
-            try:
-                _state_data = json.loads(state_content) if isinstance(state_content, str) else state_content
-                _fb_active_id = _state_data.get('active_fallback_model_id')
-                if _fb_active_id:
-                    _active_m = db.get_model_by_id(_fb_active_id)
-                    if _active_m:
-                        _am_name = _active_m.get('name', _fb_active_id)
-                        lines.append(f"Active Model: {_am_name} (fallback)")
-                    else:
-                        lines.append(f"Active Model: {_fb_active_id} (fallback, unknown)")
-                else:
-                    # Show primary
-                    _prim_name = model.get('name', model.get('model_name', 'unknown')) if model else 'unknown'
-                    lines.append(f"Active Model: {_prim_name} (primary)")
-            except Exception:
-                pass
+        # Active model badge: mirrors the Model line priority
+        # (session override → fallback → primary).
+        if model:
+            _am_name = model.get('name', model.get('model_name', 'unknown'))
+            _badge_label = {
+                'session_override': 'session override',
+                'fallback': 'fallback',
+            }.get(_model_source, 'primary')
+            lines.append(f"Active Model: {_am_name} ({_badge_label})")
+        else:
+            lines.append("Active Model: unknown")
 
         # Workplace
         workplace_id = agent.get("workplace_id")
@@ -1471,58 +1548,37 @@ def _register_builtins():
     ) -> str:
         from models.db import db
 
-        import json as _json
-
         if not args or not args.strip():
-            # No args — show current model only (with fallback awareness)
-            current = db.get_agent_model(agent_id)
-            if not current:
+            # No args — show the model this session actually runs with:
+            # session override -> active fallback -> agent primary.
+            hint = "\n\nType /model list to see all available models. /model <number> to switch."
+            effective, source = _resolve_effective_model(agent_id, session_id)
+
+            if source == "session_override":
+                # Consistent with the runtime: an active override hides the
+                # fallback line. Mention the agent default when it differs.
+                current = db.get_agent_model(agent_id)
+                label = f"**Current model:** {_format_model_label(effective)} (session override)"
+                if current and current.get("id") != effective.get("id"):
+                    label += f"\n\nAgent default: {_format_model_label(current)}"
+                return label + hint
+
+            if not effective:
                 return "No model configured. Type /model list to see available models, or /model <number> to set one."
 
-            # Check for active fallback model in agent_state
-            try:
-                state_content = db.get_agent_state(agent_id)
-                if state_content:
-                    state_data = _json.loads(state_content) if isinstance(state_content, str) else state_content
-                    fb_active_id = state_data.get("active_fallback_model_id")
-                    if fb_active_id:
-                        fb_model = db.get_model_by_id(fb_active_id)
-                        if fb_model:
-                            fb_name = fb_model.get("name", fb_active_id)
-                            fb_mn = fb_model.get("model_name", "")
-                            fb_sc = fb_model.get("shortcode", "?")
-                            if fb_mn:
-                                return (
-                                    f"**Current model:** {fb_name} ({fb_mn}) [#{fb_sc}] (fallback)\n\n"
-                                    "Type /model list to see all available models. /model <number> to switch."
-                                )
-                            else:
-                                return (
-                                    f"**Current model:** {fb_name} [#{fb_sc}] (fallback)\n\n"
-                                    "Type /model list to see all available models. /model <number> to switch."
-                                )
-            except Exception:
-                pass
+            if source == "fallback":
+                return f"**Current model:** {_format_model_label(effective)} (fallback)" + hint
 
-            # No fallback — show primary
-            sc = current.get("shortcode", "?")
-            name = current.get("name", "unknown")
-            mn = current.get("model_name", "")
-            if mn:
-                return (
-                    f"**Current model:** {name} ({mn}) [#{sc}]\n\n"
-                    "Type /model list to see all available models. /model <number> to switch."
-                )
-            else:
-                return (
-                    f"**Current model:** {name} [#{sc}]\n\n"
-                    "Type /model list to see all available models. /model <number> to switch."
-                )
+            # No override, no fallback — show the agent primary model.
+            return f"**Current model:** {_format_model_label(effective)}" + hint
 
         if args.strip().lower() in ("list", "ls"):
-            # Full listing grouped by provider
+            # Full listing grouped by provider. The checkmark marks the model
+            # this session actually runs with (override -> fallback -> primary),
+            # not necessarily the agent-level default.
             current = db.get_agent_model(agent_id)
-            current_id = current.get("id") if current else None
+            effective, source = _resolve_effective_model(agent_id, session_id)
+            effective_id = effective.get("id") if effective else None
             providers = db.get_providers()
             all_models = db.get_enabled_llm_models()
 
@@ -1557,16 +1613,26 @@ def _register_builtins():
                     sc = m.get("shortcode", "?")
                     name = m.get("name", "unknown")
                     model_name = m.get("model_name", "")
-                    is_current = " ✓" if m.get("id") == current_id else ""
+                    is_current = " ✓" if m.get("id") == effective_id else ""
                     if model_name:
                         lines.append(f"{sc}{dot} {name} ({model_name}){is_current}")
                     else:
                         lines.append(f"{sc}{dot} {name}{is_current}")
                 lines.append("")
 
-            if current:
-                sc = current.get("shortcode", "?")
-                lines.append(f"**Current:** {current.get('name', 'unknown')} (#{sc})")
+            if source == "session_override" and effective:
+                sc = effective.get("shortcode", "?")
+                lines.append(
+                    f"**Current:** {effective.get('name', 'unknown')} (#{sc}) — session override")
+                if current and current.get("id") != effective.get("id"):
+                    dsc = current.get("shortcode", "?")
+                    lines.append(
+                        f"**Agent default:** {current.get('name', 'unknown')} (#{dsc})")
+            elif effective:
+                sc = effective.get("shortcode", "?")
+                suffix = " — fallback" if source == "fallback" else ""
+                lines.append(
+                    f"**Current:** {effective.get('name', 'unknown')} (#{sc}){suffix}")
             else:
                 lines.append("**Current:** none")
             lines.append("")
