@@ -15,23 +15,76 @@ task in the same ``tasks`` array), resolved to the real task id once that task i
 created — so 9C/9D can depend on 9B without knowing ids in advance.
 """
 
-import importlib.util
 import os
 
 _MAX_BATCH = 50
 _create_one = None  # cached reference to the single-create execute()
 
 
+def _load_sibling_fallback():
+    """Load kanban_create_task under a synthetic package namespace.
+
+    Defensive path for when this module is loaded outside the registry's
+    loading scheme (e.g. directly via importlib with a bare module name,
+    which leaves ``__package__`` empty and breaks relative imports).
+
+    Mirrors backend/tools/registry.py::_load_tool_module: a parent package
+    whose ``__path__`` is the skill backend dir, plus a ``tools`` subpackage
+    whose ``__path__`` is this directory. The namespace is deliberately
+    distinct (``skill_tools_kanban_fallback``) so it never collides with the
+    registry's ``skill_tools_kanban`` entries in ``sys.modules``.
+    """
+    import importlib.util
+    import sys
+    import types
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    backend_dir = os.path.dirname(here)
+
+    pkg_name = "skill_tools_kanban_fallback"
+    pkg = sys.modules.get(pkg_name)
+    if pkg is None:
+        pkg = types.ModuleType(pkg_name)
+        pkg.__package__ = pkg_name
+        sys.modules[pkg_name] = pkg
+    pkg.__path__ = [backend_dir]
+
+    tools_pkg_name = f"{pkg_name}.tools"
+    tools_pkg = sys.modules.get(tools_pkg_name)
+    if tools_pkg is None:
+        tools_pkg = types.ModuleType(tools_pkg_name)
+        tools_pkg.__package__ = tools_pkg_name
+        sys.modules[tools_pkg_name] = tools_pkg
+    tools_pkg.__path__ = [here]
+
+    mod_name = f"{tools_pkg_name}.kanban_create_task"
+    spec = importlib.util.spec_from_file_location(
+        mod_name, os.path.join(here, "kanban_create_task.py"))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(mod_name, None)
+        raise
+    return module.execute
+
+
 def _single_create():
-    """Load the sibling kanban_create_task tool by path (skills/ is not a package)."""
+    """Resolve the sibling kanban_create_task tool's execute().
+
+    The registry always loads skill tools inside a synthetic package
+    namespace (``skill_tools_kanban.tools.<name>``), so a plain relative
+    import resolves cleanly. If this module was loaded without a package
+    context, fall back to synthesizing one (see _load_sibling_fallback).
+    """
     global _create_one
     if _create_one is None:
-        here = os.path.dirname(__file__)
-        path = os.path.join(here, "kanban_create_task.py")
-        spec = importlib.util.spec_from_file_location("kanban_create_task_sibling", path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        _create_one = module.execute
+        try:
+            from .kanban_create_task import execute as _exec
+        except ImportError:
+            _exec = _load_sibling_fallback()
+        _create_one = _exec
     return _create_one
 
 
