@@ -206,6 +206,59 @@ def _count_tokens(text: str) -> int:
         return len(text) // 4
 
 
+# ── Reasoning-fallback guard (Kanban #995) ──────────────────────────────────
+# The reasoning_content fallback (run_tool_loop, "Fallback: when content is
+# empty ...") promotes a reasoning-only turn to the final answer for backends
+# like Qwen via llama.cpp that put the whole answer in reasoning_content.
+# Such answers are short chat replies. A deliberation that runs to tens of
+# thousands of characters is chain-of-thought, not an answer: in session
+# opung-d6b92821 a 55,503-char thinking block (finish_reason=stop, 15,972 of
+# 16,384 completion tokens spent deliberating) was published verbatim as the
+# final response. Refuse promotion when the generation was truncated or the
+# reasoning is far above a sane answer size; the turn is then recovered
+# through the existing bounded empty-response nudge path — no second retry
+# mechanism.
+_MAX_PROMOTABLE_REASONING_CHARS = 4000
+
+# Nudge injected when the fallback was refused: the model deliberated but
+# never answered. Shares the empty-response recovery budget (2 injections)
+# so reasoning-only turns cannot spin the loop forever.
+_REASONING_ONLY_NUDGE = (
+    "[SYSTEM] Your previous response contained only reasoning "
+    "(chain-of-thought) and no answer or tool call. Stop deliberating: "
+    "give your final answer now, or call the tool you need."
+)
+
+# Shown to the user when reasoning-only recovery exhausts its budget. Short
+# and clear — the raw thinking is never dumped as the reply.
+_REASONING_EXHAUSTED_MSG = (
+    "Model produced only internal reasoning (no answer or tool call) even "
+    "after 2 recovery attempts — the turn was stopped to avoid showing raw "
+    "thinking as the reply. Please retry your request."
+)
+
+
+def _reasoning_fallback_safe(reasoning_text: str, finish_reason: str) -> bool:
+    """Whether a reasoning-only turn may be promoted to the final answer.
+
+    Promotion is refused when the generation was truncated
+    (``finish_reason == 'length'``) or the reasoning is far above a sane
+    answer size — either signal means the text is deliberation, not an
+    answer. A normal ``stop`` with a reasonably sized reasoning-only reply
+    (the llama.cpp Qwen case) is still promoted. Calls that ended by
+    ``generation_timeout`` never reach this code: the client converts them
+    to errors upstream (llm_client.py, finish_reason=length handling) and
+    the loop preserves their partial reasoning as ``thinking`` instead.
+    """
+    if not reasoning_text or not reasoning_text.strip():
+        return False
+    if (finish_reason or '').strip().lower() == 'length':
+        return False
+    if len(reasoning_text) > _MAX_PROMOTABLE_REASONING_CHARS:
+        return False
+    return True
+
+
 def _shutdown_parallel_pool(pool, futures) -> None:
     """Cancel pending parallel work and release the pool without waiting.
 
@@ -2289,6 +2342,10 @@ def run_tool_loop(agent: Dict[str, Any],
         raw_content = msg.get('content', '')
         reasoning_content = msg.get('reasoning_content') or msg.get('reasoning')
         tool_calls = msg.get('tool_calls')
+        # Per-iteration flag (Kanban #995): set when the reasoning_content
+        # fallback was refused because the text is deliberation, not an
+        # answer. Drives the specific recovery nudge below.
+        _reasoning_fallback_refused = False
 
         # Fallback: parse Gemma4's native <|tool_call> pipe-delimited format
         # BEFORE checking for Qwen XML format. Gemma4's <|tool_call> contains
@@ -2341,10 +2398,24 @@ def run_tool_loop(agent: Dict[str, Any],
             # as the actual response content.
             # BUT: if reasoning_text contains XML tool calls (Qwen/Gemma4 format),
             # don't steal it — the CoT parser below handles those (line 1387+).
+            # AND (Kanban #995): only promote when the text is plausibly an answer.
+            # A truncated (finish_reason=length) or huge deliberation is raw
+            # chain-of-thought — refuse promotion, keep the reasoning as a
+            # timeline 'thinking' entry, and let the bounded empty-response
+            # recovery below nudge the model to answer.
             if not content and not embedded_final_in_reasoning and not tool_calls:
                 if '<tool_call>' not in reasoning_text and '<|tool_call>' not in reasoning_text:
-                    content = reasoning_text
-                    reasoning_text = ''
+                    _fr = (choice.get('finish_reason') or '').strip().lower()
+                    if _reasoning_fallback_safe(reasoning_text, _fr):
+                        content = reasoning_text
+                        reasoning_text = ''
+                    else:
+                        _reasoning_fallback_refused = True
+                        _logger.warning(
+                            "Reasoning fallback refused (agent=%s session=%s "
+                            "finish_reason=%s reasoning_chars=%d) — turn treated "
+                            "as incomplete, recovering via nudge",
+                            agent_id, session_id, _fr or '?', len(reasoning_text))
             event_stream.emit('llm_thinking', {
                 'agent_id': agent_id, 'session_id': session_id,
                 'external_user_id': external_user_id, 'channel_id': channel_id,
@@ -2496,18 +2567,29 @@ def run_tool_loop(agent: Dict[str, Any],
             # This handles models (e.g. Qwen3) that sometimes swallow the response
             # inside <think> tags, leaving content blank.
             # Allow up to 2 injections to recover from a bad first follow-up reply.
+            # The same bounded budget covers reasoning-only refusals (#995): the
+            # nudge there tells the model to stop deliberating and answer, so no
+            # second parallel retry mechanism is needed.
             _FOLLOWUP_SENTINEL = '[SYSTEM] Please continue and give your response.'
             if not content:
                 inject_count = sum(
                     1 for m in messages
-                    if m.get('role') == 'user' and m.get('content') == _FOLLOWUP_SENTINEL
+                    if m.get('role') == 'user'
+                    and m.get('content') in (_FOLLOWUP_SENTINEL, _REASONING_ONLY_NUDGE)
                 )
                 _logger.warning("Empty response detected (reasoning=%s, tool_calls=none, inject_count=%d)",
                                'present' if reasoning_content else 'none', inject_count)
                 if inject_count < 2:
-                    _logger.warning("Response recovery rule (%d/2) — injecting follow-up sentinel", inject_count + 1)
+                    if _reasoning_fallback_refused:
+                        _logger.warning(
+                            "Reasoning-only refusal recovery (%d/2) — injecting stop-deliberating nudge",
+                            inject_count + 1)
+                        _nudge_text = _REASONING_ONLY_NUDGE
+                    else:
+                        _logger.warning("Response recovery rule (%d/2) — injecting follow-up sentinel", inject_count + 1)
+                        _nudge_text = _FOLLOWUP_SENTINEL
                     messages.append({"role": "assistant", "content": ""})
-                    messages.append({"role": "user", "content": _FOLLOWUP_SENTINEL})
+                    messages.append({"role": "user", "content": _nudge_text})
                     continue
                 _logger.warning("Max recovery attempts reached — returning empty response")
 
@@ -2676,8 +2758,14 @@ def run_tool_loop(agent: Dict[str, Any],
             # When recovery exhausted with empty content (e.g. the model wrapped
             # its whole reply in think tags — #642), still surface a visible final
             # so the chat UI renders a bubble and the thinking indicator resolves
-            # instead of hanging silently.
-            _display_content = content or "(No response)"
+            # instead of hanging silently. A reasoning-only refusal (#995) gets a
+            # specific error message instead of the generic placeholder — the raw
+            # thinking is never dumped as the reply.
+            _empty_placeholder = (
+                _REASONING_EXHAUSTED_MSG if _reasoning_fallback_refused
+                else "(No response)"
+            )
+            _display_content = content or _empty_placeholder
             _cl_meta = {'thinking_duration': _final_dur}
             if agent.get('send_intermediate_responses'):
                 _cl_meta['send_intermediate_responses'] = True
@@ -2719,7 +2807,7 @@ def run_tool_loop(agent: Dict[str, Any],
             ms = agent_context.get('agent_state')
             if ms is not None:
                 _persist_agent_state_split(ms, agent_id, session_id, db_agent_id)
-            final = content or "(No response)"
+            final = content or _empty_placeholder
             event_stream.emit('final_answer', {
                 'agent_id': agent_id, 'session_id': session_id,
                 'external_user_id': external_user_id, 'channel_id': channel_id,
