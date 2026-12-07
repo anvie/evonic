@@ -1,7 +1,14 @@
-"""Directories an agent's tools touch are recorded and recallable via mode='paths'."""
+"""Directories an agent's tools touch are recorded and recallable via mode='paths'.
+
+The write path is exercised through a real EventStream (emit -> thread pool ->
+listener) with the flat payload shape that backend/agent_runtime/llm_loop.py
+actually sends, so a regression like #1033 (listener reading a nonexistent
+'payload' envelope) fails here.
+"""
 
 import os
 import sys
+import threading
 import uuid
 
 import pytest
@@ -10,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from models.db import db
 from backend.agent_runtime.path_memory import extract_dirs, on_tool_executed
+from backend.event_stream import EventStream
 from backend.tools.registry import _builtin_recall_factory
 
 
@@ -27,9 +35,27 @@ def agent_id(tmp_path):
     db.db_path = original_path
 
 
-def _event(aid, tool, args, has_error=False):
-    return {'payload': {'agent_id': aid, 'session_id': 's1', 'tool_name': tool,
-                        'tool_args': args, 'has_error': has_error}}
+def _emit_via_bus(aid, tool, args, has_error=False):
+    """Emit a flat tool_executed event through a real EventStream and wait.
+
+    Listeners run on the bus's ThreadPoolExecutor, so we wrap the handler with
+    a threading.Event to make the assertion deterministic instead of polling.
+    """
+    bus = EventStream()
+    done = threading.Event()
+
+    def _cb(data):
+        try:
+            on_tool_executed(data)
+        finally:
+            done.set()
+
+    bus.on('tool_executed', _cb)
+    # Flat shape — exactly what event_stream.emit() delivers (plus _seq/_event).
+    bus.emit('tool_executed', {'agent_id': aid, 'session_id': 's1',
+                               'tool_name': tool, 'tool_args': args,
+                               'has_error': has_error})
+    assert done.wait(timeout=5), 'path_memory listener never ran'
 
 
 def test_extract_file_tools():
@@ -63,10 +89,29 @@ def test_touch_and_rank(agent_id):
 
 
 def test_listener_records_and_ignores_errors(agent_id):
-    on_tool_executed(_event(agent_id, 'read_file', {'file_path': 'src/a.py'}, has_error=True))
+    _emit_via_bus(agent_id, 'read_file', {'file_path': 'src/a.py'}, has_error=True)
     assert db.get_frequent_dirs(agent_id) == []
-    on_tool_executed(_event(agent_id, 'read_file', {'file_path': 'src/a.py'}))
+    _emit_via_bus(agent_id, 'read_file', {'file_path': 'src/a.py'})
     assert [r['path'] for r in db.get_frequent_dirs(agent_id)] == ['/work/proj/src']
+
+
+def test_legacy_envelope_shape_still_works(agent_id):
+    """Backward compat: callers that wrap data in {'payload': {...}} still work."""
+    on_tool_executed({'payload': {'agent_id': agent_id, 'session_id': 's1',
+                                  'tool_name': 'read_file',
+                                  'tool_args': {'file_path': 'src/a.py'}}})
+    assert [r['path'] for r in db.get_frequent_dirs(agent_id)] == ['/work/proj/src']
+
+
+def test_event_bus_emit_writes_frequent_dirs_and_recall(agent_id):
+    """Regression #1033: a flat emit through the event bus must record dirs and
+    recall(mode='paths') must return them."""
+    _emit_via_bus(agent_id, 'write_file', {'file_path': 'deep/nested/x.py'})
+    assert [r['path'] for r in db.get_frequent_dirs(agent_id)] == ['/work/proj/deep/nested']
+
+    _, executor = _builtin_recall_factory({'id': agent_id})
+    out = executor({'query': '', 'mode': 'paths'})
+    assert [r['path'] for r in out['frequent_dirs']] == ['/work/proj/deep/nested']
 
 
 def test_recall_paths(agent_id):
@@ -75,3 +120,11 @@ def test_recall_paths(agent_id):
     db.touch_dirs(agent_id, ['/work/proj'])
     out = executor({'query': 'proj', 'mode': 'paths'})
     assert [r['path'] for r in out['frequent_dirs']] == ['/work/proj']
+
+
+def test_production_wiring_registered():
+    """backend.agent_runtime must register the listener on the global bus;
+    without it the feature is silently dead regardless of handler correctness."""
+    import backend.agent_runtime  # noqa: F401  (import registers listeners)
+    from backend.event_stream import event_stream
+    assert on_tool_executed in event_stream._listeners.get('tool_executed', [])

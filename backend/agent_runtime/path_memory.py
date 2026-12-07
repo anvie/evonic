@@ -51,7 +51,10 @@ def extract_dirs(tool_name: str, args: Dict[str, Any], workspace: str) -> Set[st
 def on_tool_executed(event: Dict[str, Any]) -> None:
     """event_stream listener for `tool_executed`."""
     try:
-        payload = event.get('payload', {})
+        # event_stream.emit() delivers flat data (plus _seq/_event keys), not an
+        # envelope. Read flat, but keep the old {'payload': {...}} shape working
+        # for any plugin/caller that wraps events.
+        payload = event.get('payload') or event
         agent_id = payload.get('agent_id')
         if not agent_id or payload.get('has_error'):
             return
