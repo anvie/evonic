@@ -236,6 +236,11 @@ window.settingsModels = {
                 : budget <= 24576 ? "high" : budget <= 65536 ? "xhigh" : "max";
             return "Thinking · " + lvl;
         }
+        if (model.api_format === "agy_cli") {
+            const lvl = budget <= 0 ? "medium" : budget <= 2048 ? "low" : budget <= 8192 ? "medium"
+                : budget <= 24576 ? "high" : "xhigh";
+            return "Thinking · " + lvl;
+        }
         if (model.reasoning_effort) return "Thinking · " + model.reasoning_effort;
         return budget > 0 ? "Thinking · " + this._fmtTokens(budget) : "Thinking";
     },
@@ -248,7 +253,7 @@ window.settingsModels = {
         const I = this._ICON;
         const e = (v) => this._escapeHtml(v);
         const apiFormat = prov.api_format;
-        const hasCredentialSetup = ["codex", "anthropic", "claude_cli"].includes(apiFormat);
+        const hasCredentialSetup = ["codex", "anthropic", "claude_cli", "agy_cli"].includes(apiFormat);
         const connected = Boolean(prov.credential_configured);
         const kind = prov.type === "local" ? "Local" : "Remote";
 
@@ -1150,7 +1155,8 @@ window.settingsModels = {
         if (!provider) return;
         this.closeCredentialSetup();
         this._authProviderId = providerId;
-        this._authKind = provider.api_format === "codex" ? "codex" : "claude";
+        this._authKind = provider.api_format === "codex" ? "codex"
+            : provider.api_format === "agy_cli" ? "agy" : "claude";
         document.getElementById("provider-auth-title").textContent = `Set up ${provider.name}`;
         document.getElementById("provider-auth-content").innerHTML =
             '<div class="text-center py-10"><div class="spinner mx-auto" style="width:28px;height:28px;border-width:2px;"></div><p class="mt-3 text-sm text-gray-600 dark:text-gray-300">Checking available credentials…</p></div>';
@@ -1158,6 +1164,7 @@ window.settingsModels = {
         try {
             const status = await apiGet(this._authBase() + "/status");
             if (status.api_format === "claude_cli") this._renderClaudeCliSetup(status);
+            else if (status.api_format === "agy_cli") this._renderAgyCliSetup(status);
             else if (status.api_format === "anthropic") this._renderAnthropicKeySetup(status);
             else this._renderCredentialChoices(status);
         } catch (error) {
@@ -1199,6 +1206,30 @@ window.settingsModels = {
             await this.load();
         } catch (error) {
             this._showAuthError(error.message || "Could not check the Claude Code CLI.");
+        }
+    },
+
+    _renderAgyCliSetup(status) {
+        const cli = status.cli || {};
+        const detail = status.connected
+            ? `Antigravity CLI ${cli.version || ""} signed in.`
+            : (cli.error || "Antigravity CLI is not signed in.");
+        document.getElementById("provider-auth-content").innerHTML = `
+            ${this._statusHeader(status.connected, status.connected ? "Connected" : "Sign in with the Antigravity CLI", detail)}
+            <div class="py-5 space-y-3 text-sm text-gray-600 dark:text-gray-300">
+                <p>Evonic runs the official <code>agy</code> command and never reads or stores your Google login. Sign in once in a terminal:</p>
+                <pre class="rounded-lg bg-gray-100 dark:bg-gray-900 px-3 py-2 text-gray-900 dark:text-gray-100 select-all">agy</pre>
+                <p>Antigravity's built-in tools are blocked for these calls; Evonic's own tools and safety checks stay in charge.</p>
+            </div>
+            <button type="button" onclick="settingsModels.authRecheckAgyCli()" class="px-3 py-2 text-sm font-medium rounded-lg border border-gray-300 dark:border-gray-600 text-gray-800 dark:text-gray-100 hover:bg-gray-100 dark:hover:bg-gray-700 focus:outline-none focus:ring-2 focus:ring-indigo-400">Check again</button>`;
+    },
+
+    async authRecheckAgyCli() {
+        try {
+            this._renderAgyCliSetup(await apiGet(this._authBase() + "/status?refresh=1"));
+            await this.load();
+        } catch (error) {
+            this._showAuthError(error.message || "Could not check the Antigravity CLI.");
         }
     },
 
