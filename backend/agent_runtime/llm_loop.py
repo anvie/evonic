@@ -128,6 +128,12 @@ _TASK_BOOKKEEPING_REMINDER = (
 # agent is reminded to reconcile its (still open) task list.
 _TASK_PROGRESS_NUDGE_EVERY = 8
 
+# A reply that claims an offered tool is unavailable and ends the turn is a
+# channel mix-up (typically a model that tried the native tool call of a CLI
+# provider with native tools disabled). Nudge it back into the loop, but cap the
+# attempts so a genuinely blocked turn still terminates.
+_FALSE_UNAVAILABILITY_NUDGE_MAX = 2
+
 
 def _build_task_progress_nudge(tasks: list) -> str:
     """Build the mid-turn reminder listing the agent's still-open tasks."""
@@ -176,6 +182,8 @@ from backend.agent_runtime.output_parser import (
     has_malformed_calls,
     detect_all as detect_malformed_tool_calls,
     build_nudge_message as build_output_parser_nudge,
+    detect_unavailable_claims,
+    build_unavailability_nudge,
 )
 
 from models.db import db
@@ -1211,6 +1219,7 @@ def run_tool_loop(agent: Dict[str, Any],
     _llm_call_count = 0      # counts every LLM API call (safety net for non-tool loops)
     _max_llm_calls = max_tool_iterations * 10  # hard cap on total LLM calls
     _injection_count = 0  # total injections in this loop run (capped to prevent infinite loops)
+    _false_unavail_nudges = 0  # corrective nudges for "tool X is unavailable" claims
     # Track whether we've already done a tool-call iteration (kept for future use).
     _had_tool_call_iteration = False
     _protocol_repair_attempts = 0  # one repair retry for invalid tool protocol
@@ -2430,6 +2439,38 @@ def run_tool_loop(agent: Dict[str, Any],
                 'extracted_count': len(_extracted),
             })
             continue
+
+        # --- False "tool unavailable" guard -------------------------------
+        # A reply with no tool_calls that claims an *offered* tool is missing
+        # ("tool bash tidak tersedia di turn ini", "bash is not available, so I
+        # cannot ...") is almost always a channel mix-up: the model tried the
+        # native tool call of a CLI provider whose native tools are disabled,
+        # gave up, and answered in plain text. Accepting that as the final
+        # answer ends the turn with the task unfinished, so restate the tools
+        # and re-enter the loop (bounded, so a genuinely blocked turn ends).
+        if (not tool_calls and content and _effective_tools
+                and _false_unavail_nudges < _FALSE_UNAVAILABILITY_NUDGE_MAX):
+            _offered_names = {
+                t.get('function', {}).get('name', '') for t in _effective_tools}
+            _offered_names.discard('')
+            _claimed_tools = detect_unavailable_claims(content, sorted(_offered_names))
+            if _claimed_tools:
+                _false_unavail_nudges += 1
+                _logger.warning(
+                    "False tool-unavailability claim (agent=%s session=%s tools=%s) "
+                    "— nudging %d/%d",
+                    agent_id, session_id, _claimed_tools,
+                    _false_unavail_nudges, _FALSE_UNAVAILABILITY_NUDGE_MAX)
+                event_stream.emit('false_unavailability_nudge', {
+                    'agent_id': agent_id, 'session_id': session_id,
+                    'external_user_id': external_user_id, 'channel_id': channel_id,
+                    'claimed_tools': _claimed_tools,
+                    'attempt': _false_unavail_nudges,
+                })
+                messages.append({"role": "assistant", "content": content})
+                messages.append({"role": "user",
+                                 "content": build_unavailability_nudge(_claimed_tools)})
+                continue
 
         if content:
             is_final = not bool(tool_calls)

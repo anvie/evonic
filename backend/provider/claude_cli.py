@@ -9,6 +9,7 @@ workplaces and safety checks in Evonic stay in charge of every action.
 """
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -18,6 +19,8 @@ import threading
 import time
 import uuid
 from typing import Any, Dict, List, Optional
+
+_logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT = 300
 STATUS_TTL = 30
@@ -256,7 +259,140 @@ def _tool_instructions(tools: List[Dict[str, Any]], tool_choice: Optional[str]) 
         "calling tools) and `tool_calls` (list of {name, arguments}). Evonic executes "
         "every entry in `tool_calls` and the conversation continues with [tool_result] "
         "entries. `arguments` must follow the tool's JSON schema. You have no other "
-        f"tools. {rule}\n\n{json.dumps(specs, ensure_ascii=False)}")
+        "tools.\n\n"
+        "## Why your usual tools look missing\n"
+        "This process drives the Claude Code CLI as a plain text LLM: its own `Bash`, "
+        "`Read`, `Write`, `Edit`, `Grep`, `Glob`, `Task`, `WebFetch` and similar tools "
+        "were switched off on purpose and do not exist here. When you feel the urge to "
+        "call one of them natively, that is the wrong channel, not a missing tool: the "
+        "equivalent action is a `tool_calls` entry for the matching tool below (a shell "
+        "command is the `bash` tool). Every tool below is available in every turn. "
+        "Never claim a tool is unavailable, and never end your turn just because the "
+        "native channel failed — re-issue the action through `tool_calls` instead. "
+        "Writing a tool call as text (`<invoke ...>` markup, ```tool blocks, or "
+        "function-call JSON inside `text`) does nothing: it is not executed, and any "
+        "result you write for it would be fabricated.\n\n"
+        f"{rule}\n\n{json.dumps(specs, ensure_ascii=False)}")
+
+
+# ── Wrong-channel tool attempts ───────────────────────────────────────────────
+# Native tools are disabled (``--tools ""``). A model that reaches for them
+# anyway either gets "No such tool available" or writes Claude Code's inner XML
+# into its answer — sometimes inventing a ``<tool_result>`` for the fake call.
+# Both are detected here so the caller can retry with a corrective instruction
+# instead of returning a turn in which nothing actually ran.
+
+_NATIVE_MARKUP_RE = re.compile(
+    r"<\s*/?\s*(?:invoke|tool_use|tool_result|function_calls|function_results?)\b"
+    r"|\bantml:(?:invoke|tool_use)\b",
+    re.IGNORECASE,
+)
+
+# Whole ``<invoke ...>...</invoke>`` blocks, which also swallow the fabricated
+# tool result the model may have written underneath them.
+_NATIVE_BLOCK_RE = re.compile(
+    r"<\s*(?:invoke|tool_use|tool_result|function_calls)\b[^>]*>.*?"
+    r"<\s*/\s*(?:invoke|tool_use|tool_result|function_calls)\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_NATIVE_SELF_CLOSE_RE = re.compile(
+    r"<\s*(?:invoke|tool_use)\b[^>]*/\s*>", re.IGNORECASE)
+
+_NATIVE_TAG_RE = re.compile(
+    r"<\s*/?\s*(?:invoke|tool_use|tool_result|function_calls|function_results?)\b[^>]*>",
+    re.IGNORECASE)
+
+# "the tool is missing" claims, in the languages agents run in. The loop-level
+# detector in ``agent_runtime/output_parser.py`` is the general one; this copy is
+# provider-local so the CLI adapter stays self-contained.
+_UNAVAILABLE_CLAIM_RE = re.compile(
+    r"(?:is|are)\s+(?:not|no\s+longer)\s+(?:be\s+)?available"
+    r"|(?:not|no\s+longer)\s+(?:be\s+)?available"
+    r"|\bunavailable\b|no\s+such\s+tool"
+    r"|\b(?:cannot|can't|unable\s+to)\s+(?:be\s+)?(?:call|invoke|use|access)\b"
+    r"|\bnot\s+(?:enabled|exposed|registered)\b"
+    r"|\btidak\s+(?:tersedia|aktif|di(?:s|z)inkan)\b"
+    r"|\btidak\s+(?:bisa|dapat|boleh)\s+(?:di)?(?:pakai|gunakan|panggil|akses|jalankan)\b",
+    re.IGNORECASE,
+)
+
+_CORRECTIVE_PROMPT = (
+    "## Correction for this retry\n"
+    "Your previous reply tried to act through a channel that does not exist here "
+    "(a native tool call, `<invoke ...>` markup, or a fabricated `<tool_result>`), "
+    "or it told the user that one of the tools above was unavailable. Both are "
+    "wrong. The native tools of the CLI are disabled on purpose; the tools in the "
+    "list above are available in this turn and are called by emitting `tool_calls` "
+    "in the structured JSON reply. Re-issue the action you wanted as `tool_calls` "
+    "now. Never claim a listed tool is unavailable and never invent a tool result."
+)
+
+# Claude Code tool names -> Evonic tool names, checked only against the tools
+# actually offered in this request. Only names whose arguments line up are
+# mapped (``Bash`` takes ``command``, ``Read``/``Write`` take ``file_path``);
+# ``Edit`` is left out because it sends ``old_string``/``new_string`` while
+# Evonic's ``str_replace`` expects ``old_str``/``new_str``.
+_TOOL_ALIASES = {
+    "shell": "bash",
+    "run_command": "bash",
+    "read": "read_file",
+    "readfile": "read_file",
+    "write": "write_file",
+    "writefile": "write_file",
+}
+
+
+def _resolve_tool_name(name: str, known) -> Optional[str]:
+    """Map a model-supplied tool name onto an offered one (case/alias tolerant)."""
+    if not name or not known:
+        return None
+    if name in known:
+        return name
+    low = str(name).strip().lower()
+    for candidate in known:
+        if candidate.lower() == low:
+            return candidate
+    alias = _TOOL_ALIASES.get(low)
+    if alias and alias in known:
+        return alias
+    return None
+
+
+def _native_tool_misuse(text: str, tools: Optional[List[Dict[str, Any]]]) -> Optional[str]:
+    """Describe a wrong-channel tool attempt in *text*, or return ``None``.
+
+    Two shapes count: Claude Code's own tool-call markup in the reply text, and
+    a claim that an offered tool is unavailable. Either one means the model did
+    not use the structured ``tool_calls`` channel it was given.
+    """
+    if not text:
+        return None
+    if _NATIVE_MARKUP_RE.search(text):
+        return "pseudo-native tool markup in the reply text"
+    low = text.lower()
+    for tool in tools or []:
+        name = tool.get("function", {}).get("name", "")
+        if not name:
+            continue
+        index = low.find(name.lower())
+        if index < 0:
+            continue
+        window = text[max(0, index - 160): index + len(name) + 240]
+        if _UNAVAILABLE_CLAIM_RE.search(window):
+            return f"claim that `{name}` is unavailable"
+    return None
+
+
+def _strip_native_markup(text: str) -> str:
+    """Remove Claude Code tool-call XML (and its fake results) from visible text."""
+    if not text:
+        return text
+    cleaned = _NATIVE_BLOCK_RE.sub("", text)
+    cleaned = _NATIVE_SELF_CLOSE_RE.sub("", cleaned)
+    cleaned = _NATIVE_TAG_RE.sub("", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
 
 
 def _final_result(stdout: str) -> Dict[str, Any]:
@@ -311,51 +447,87 @@ def send_request(
     images: List[Dict[str, Any]] = []
     transcript = _format_transcript([m for m in messages if m.get("role") != "system"], images)
 
-    cmd = [
-        binary, "-p", "--model", model, "--output-format", "json",
-        "--tools", "", "--no-session-persistence", "--disable-slash-commands",
-        "--setting-sources", "", "--strict-mcp-config",
-    ]
-    cmd += ["--effort", resolve_effort(thinking, thinking_budget)]
-    if tools:
-        cmd += ["--json-schema", json.dumps(_OUTPUT_SCHEMA)]
+    def _invoke(system_text: str):
+        """Run the CLI once for *system_text*. Returns ``(data, failure)``."""
+        cmd = [
+            binary, "-p", "--model", model, "--output-format", "json",
+            "--tools", "", "--no-session-persistence", "--disable-slash-commands",
+            "--setting-sources", "", "--strict-mcp-config",
+        ]
+        cmd += ["--effort", resolve_effort(thinking, thinking_budget)]
+        if tools:
+            cmd += ["--json-schema", json.dumps(_OUTPUT_SCHEMA)]
 
-    stdin_text = transcript or "[user]\n(empty)"
-    if len(system_prompt.encode("utf-8")) <= MAX_ARGV_SYSTEM_PROMPT:
-        cmd += ["--system-prompt", system_prompt]
-    else:
-        cmd += ["--system-prompt", "Follow the instructions in the <system> block of the input."]
-        stdin_text = f"<system>\n{system_prompt}\n</system>\n\n{stdin_text}"
+        stdin_text = transcript or "[user]\n(empty)"
+        if len(system_text.encode("utf-8")) <= MAX_ARGV_SYSTEM_PROMPT:
+            cmd += ["--system-prompt", system_text]
+        else:
+            cmd += ["--system-prompt",
+                    "Follow the instructions in the <system> block of the input."]
+            stdin_text = f"<system>\n{system_text}\n</system>\n\n{stdin_text}"
 
-    if images:
-        # Plain-text stdin cannot carry images; stream-json input can.
-        cmd += ["--input-format", "stream-json", "--verbose"]
-        cmd[cmd.index("--output-format") + 1] = "stream-json"
-        stdin_text = json.dumps({"type": "user", "message": {
-            "role": "user", "content": _stream_content(stdin_text, images)}}) + "\n"
+        if images:
+            # Plain-text stdin cannot carry images; stream-json input can.
+            cmd += ["--input-format", "stream-json", "--verbose"]
+            cmd[cmd.index("--output-format") + 1] = "stream-json"
+            stdin_text = json.dumps({"type": "user", "message": {
+                "role": "user", "content": _stream_content(stdin_text, images)}}) + "\n"
 
-    try:
-        proc = subprocess.run(
-            cmd, input=stdin_text, capture_output=True, text=True,
-            timeout=timeout or DEFAULT_TIMEOUT, cwd=_neutral_cwd(),
-            env={**os.environ, **CHILD_ENV})
-    except subprocess.TimeoutExpired:
-        return _fail("timeout_error", "claude -p timed out", int((time.time() - start) * 1000))
-    except OSError as exc:
-        return _fail("connection_error", str(exc), int((time.time() - start) * 1000))
+        try:
+            proc = subprocess.run(
+                cmd, input=stdin_text, capture_output=True, text=True,
+                timeout=timeout or DEFAULT_TIMEOUT, cwd=_neutral_cwd(),
+                env={**os.environ, **CHILD_ENV})
+        except subprocess.TimeoutExpired:
+            return None, _fail("timeout_error", "claude -p timed out",
+                               int((time.time() - start) * 1000))
+        except OSError as exc:
+            return None, _fail("connection_error", str(exc),
+                               int((time.time() - start) * 1000))
+
+        try:
+            data = _final_result(proc.stdout) if images else json.loads(proc.stdout)
+        except (json.JSONDecodeError, TypeError):
+            detail = (proc.stderr or proc.stdout or "empty output").strip()[:500]
+            return None, _fail(_classify_error(detail), detail,
+                               int((time.time() - start) * 1000))
+
+        if data.get("is_error") or proc.returncode != 0:
+            detail = str(data.get("result") or proc.stderr or "claude -p failed")[:500]
+            error_type = ("rate_limit_error" if data.get("api_error_status") == 429
+                          else _classify_error(detail))
+            return None, _fail(error_type, detail, int((time.time() - start) * 1000))
+        return data, None
+
+    run_attempts = 2  # one plain attempt + one corrective retry on a wrong channel
+    data: Optional[Dict[str, Any]] = None
+    failure: Optional[Dict[str, Any]] = None
+    for attempt in range(run_attempts):
+        attempt_system = system_prompt if attempt == 0 else (
+            f"{system_prompt}\n\n{_CORRECTIVE_PROMPT}")
+        data, failure = _invoke(attempt_system)
+        if failure is not None:
+            return failure
+        misuse = _native_tool_misuse(data.get("result") or "", tools) if tools else None
+        if not misuse:
+            break
+        if attempt + 1 < run_attempts:
+            # The reply tried the disabled native channel (or claimed an offered
+            # tool is missing), so nothing actually ran. Retry once with an
+            # explicit instruction to use the structured channel.
+            _logger.warning(
+                "claude-cli wrong-channel tool attempt (%s) — retrying with a "
+                "corrective instruction", misuse)
+            continue
+        _logger.warning(
+            "claude-cli wrong-channel tool attempt (%s) survived the corrective "
+            "retry — stripping the fake markup from the visible reply", misuse)
+
+    if data is None:  # pragma: no cover - defensive, the loop above always sets it
+        return _fail("llm_error", "claude -p produced no result",
+                     int((time.time() - start) * 1000))
 
     duration_ms = int((time.time() - start) * 1000)
-    try:
-        data = _final_result(proc.stdout) if images else json.loads(proc.stdout)
-    except (json.JSONDecodeError, TypeError):
-        detail = (proc.stderr or proc.stdout or "empty output").strip()[:500]
-        return _fail(_classify_error(detail), detail, duration_ms)
-
-    if data.get("is_error") or proc.returncode != 0:
-        detail = str(data.get("result") or proc.stderr or "claude -p failed")[:500]
-        error_type = "rate_limit_error" if data.get("api_error_status") == 429 else _classify_error(detail)
-        return _fail(error_type, detail, duration_ms)
-
     text = data.get("result") or ""
     tool_calls = []
     if tools:
@@ -367,16 +539,33 @@ def send_request(
                 structured = {"text": text}
         text = structured.get("text") or ""
         known = {t.get("function", {}).get("name") for t in tools}
+        known.discard(None)
         for call in structured.get("tool_calls") or []:
-            if call.get("name") in known:
-                tool_calls.append({
-                    "id": f"call_{uuid.uuid4().hex[:24]}",
-                    "type": "function",
-                    "function": {
-                        "name": call["name"],
-                        "arguments": json.dumps(call.get("arguments") or {}, ensure_ascii=False),
-                    },
-                })
+            # The names come back from a model: accept case variants and the
+            # common Claude Code aliases instead of silently dropping the call,
+            # which would end the turn with the action never executed.
+            resolved = _resolve_tool_name(call.get("name", ""), known)
+            if not resolved:
+                _logger.warning("claude-cli dropped tool call with unknown name %r",
+                                call.get("name"))
+                continue
+            if resolved != call.get("name"):
+                _logger.info("claude-cli resolved tool name %r -> %r",
+                             call.get("name"), resolved)
+            tool_calls.append({
+                "id": f"call_{uuid.uuid4().hex[:24]}",
+                "type": "function",
+                "function": {
+                    "name": resolved,
+                    "arguments": json.dumps(call.get("arguments") or {}, ensure_ascii=False),
+                },
+            })
+
+    # Pseudo-native markup left in the text would show a tool call (and its
+    # invented result) that never ran. Keep it out of the visible answer.
+    if not tool_calls and _NATIVE_MARKUP_RE.search(text or ""):
+        _logger.warning("claude-cli stripped pseudo-native tool markup from reply text")
+        text = _strip_native_markup(text)
 
     usage = data.get("usage") or {}
     cached = usage.get("cache_read_input_tokens", 0) or 0

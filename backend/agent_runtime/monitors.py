@@ -492,8 +492,11 @@ def _notify(action_config: dict, state: str, detail: str, tail: str = "") -> Non
     body = [
         headline,
         "",
-        "There is no user message to answer; report this proactively. The "
-        "monitor has already been removed, so no cleanup is needed.",
+        "There is no user message to answer, and the monitor has already been "
+        "removed, so no cleanup is needed. If the task you were working on is "
+        "still unfinished, continue it now with your tools — do not stop at a "
+        "status report. Report to the user only when the work is done or you "
+        "are genuinely blocked.",
     ]
     if note:
         body.append(f"\nYou attached it with the note: {note}")
@@ -502,8 +505,8 @@ def _notify(action_config: dict, state: str, detail: str, tail: str = "") -> Non
     if tail:
         body.append(f"\nLast output:\n```\n{tail[-_TAIL_CHARS:]}\n```")
     body.append(
-        "\nFollow up appropriately: verify or summarize the outcome for the "
-        "user concisely. If it failed, note the likely cause and a next step."
+        "\nThen verify the outcome: state what actually happened, and if it "
+        "failed, note the likely cause and the next step."
     )
 
     try:

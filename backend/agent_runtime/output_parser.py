@@ -219,3 +219,131 @@ def build_nudge_message(extracted_calls: list[dict]) -> str:
         "Please re-issue these tool calls using the proper function calling "
         "format. Do NOT embed tool calls in text blocks, code fences, or XML tags."
     )
+
+
+# ── False "tool unavailable" claims ───────────────────────────────────────────
+# Providers that wrap a CLI (``claude -p --tools ""``) run with their native tool
+# channel disabled. When the model tries that channel anyway, it can conclude
+# that the tools do not exist and simply *say so* in its final answer. The turn
+# then ends without a tool call and the task stalls. These helpers detect that
+# claim for tools that are in fact offered in the current request.
+
+# Phrases that assert a tool cannot be used. Multilingual on purpose: agents run
+# in Indonesian, English and other languages.
+_UNAVAILABILITY_RE = re.compile(
+    r"(?:is|are|was|were|seems?|tetap|masih)\s+(?:not|no\s+longer|tidak)\s+(?:be\s+)?"
+    r"(?:available|tersedia|accessible|aktif)"
+    r"|(?:not|no\s+longer)\s+(?:be\s+)?available"
+    r"|\bunavailable\b|\bnot\s+accessible\b|\bno\s+such\s+tool\b"
+    r"|\b(?:not|never)\s+(?:enabled|exposed|registered)\b"
+    r"|\b(?:cannot|can't|can\s+not|unable\s+to)\s+(?:be\s+)?"
+    r"(?:call|calling|invoke|invoking|use|using|access|accessing|run|running)\b"
+    r"|\btidak\s+(?:tersedia|aktif|di(?:s|z)inkan)\b"
+    r"|\btidak\s+(?:bisa|dapat|boleh)\s+(?:di)?"
+    r"(?:pakai|gunakan|panggil|akses|jalankan|mengakses|memanggil)\b"
+    r"|\bbelum\s+(?:tersedia|aktif)\b",
+    re.IGNORECASE,
+)
+
+# The claim only matters when it carries a "so I cannot act" consequence, or when
+# it is about the native channel: a plain remark ("bash is not available on
+# Windows") is not a stuck turn.
+_BLOCKED_ACTION_RE = re.compile(
+    r"\b(?:cannot|can't|can\s+not|unable|impossible)\b"
+    r"|\b(?:tidak|belum|tak)\s+(?:bisa|dapat|boleh|mungkin)\b"
+    r"|\bso\s+i\b|\btherefore\s+i\b|\bmaka\s+(?:saya|aku)\b|\bjadi\s+(?:saya|aku)\b",
+    re.IGNORECASE,
+)
+
+_NATIVE_CHANNEL_RE = re.compile(
+    r"\bnative\s+(?:tool|tools|function|functions|call|calls|channel)\b",
+    re.IGNORECASE,
+)
+
+# How far around a tool-name mention a phrase still counts as being about it.
+_CLAIM_WINDOW_CHARS = 220
+# A claim this close to the tool name counts on its own: "Tool `bash` and
+# `monitor` are not available in this turn" needs no further qualifier. Wider
+# mentions additionally need a blocked-action or native-channel marker so that
+# an unrelated "not available" elsewhere in the reply does not trigger.
+_CLAIM_TIGHT_CHARS = 90
+
+
+def _is_tool_name_at(text_lower: str, index: int, name: str) -> bool:
+    """True when ``name`` at ``index`` is a whole word (not part of a longer one)."""
+    before = text_lower[index - 1] if index > 0 else ""
+    after_pos = index + len(name)
+    after = text_lower[after_pos] if after_pos < len(text_lower) else ""
+    if before and (before.isalnum() or before == "_"):
+        return False
+    if after and (after.isalnum() or after == "_"):
+        return False
+    return True
+
+
+def detect_unavailable_claims(content: str, tool_names) -> list[str]:
+    """Return offered tool names that ``content`` wrongly claims are unavailable.
+
+    Args:
+        content: Assistant reply text (no tool calls attached).
+        tool_names: Tool names actually offered in the request.
+
+    Returns:
+        The subset of ``tool_names`` mentioned next to an unavailability phrase,
+        either right beside it or accompanied by a blocked-action /
+        native-channel marker. Empty when there is no such claim.
+    """
+    if not content or not tool_names:
+        return []
+    text_lower = content.lower()
+    claims: list[str] = []
+    for name in tool_names:
+        if not name:
+            continue
+        needle = name.lower()
+        start = 0
+        while True:
+            index = text_lower.find(needle, start)
+            if index < 0:
+                break
+            start = index + len(needle)
+            if not _is_tool_name_at(text_lower, index, needle):
+                continue
+            start_pos = max(0, index - _CLAIM_WINDOW_CHARS)
+            end_pos = index + len(needle) + _CLAIM_WINDOW_CHARS
+            snippet = content[start_pos:end_pos]
+            if not _UNAVAILABILITY_RE.search(snippet):
+                continue
+            if not (_BLOCKED_ACTION_RE.search(snippet)
+                    or _NATIVE_CHANNEL_RE.search(snippet)):
+                tight = content[max(0, index - _CLAIM_TIGHT_CHARS):
+                                index + len(needle) + _CLAIM_TIGHT_CHARS]
+                if not _UNAVAILABILITY_RE.search(tight):
+                    continue
+            if name not in claims:
+                claims.append(name)
+            break
+    return claims
+
+
+def build_unavailability_nudge(claimed_tools: list[str]) -> str:
+    """Build the corrective user-turn message for a false unavailability claim."""
+    shown = [f"`{name}`" for name in claimed_tools[:4]]
+    if not shown:
+        subject = "the requested tools are"
+    elif len(shown) == 1:
+        subject = f"{shown[0]} is"
+    else:
+        subject = f"{', '.join(shown)} are"
+    return (
+        f"[SYSTEM] Your previous reply claims that {subject} not available, and "
+        "it ended the turn without any tool call. That claim is wrong: every tool "
+        "listed in this request is available right now. A native tool call that "
+        "failed with \"No such tool available\" only means the call went to the "
+        "wrong channel — this session executes tool calls written as `tool_calls` "
+        "entries in your structured reply (name + arguments), not native function "
+        "calls. Re-issue the action you wanted as a `tool_calls` entry now. Do not "
+        "report a tool as missing while your task is unfinished. If something else "
+        "truly blocks you (missing permission, approval, unclear requirement), "
+        "state that specific blocker instead."
+    )
