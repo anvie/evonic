@@ -215,13 +215,85 @@ RE_PROGRESS = re.compile(
     re.IGNORECASE,
 )
 
+# ── DONE detection ───────────────────────────────────────────────────────────
+# A bare completion keyword is not proof that the work finished: agents also
+# write "menunggu build selesai", "saya akan lanjut begitu selesai" and
+# "task belum selesai". Matching those told the agent to close a task it was
+# still waiting on and produced a 68-injection polling loop (task #1010).
+# Only a plain statement of fact matches now; is_done_statement() rejects
+# waits, future plans, negations and "mark task done" instructions.
+
+# Completion keywords, Indonesian + English. "complete" only counts as an
+# adjective on task/work ("task is complete"), never as a bare verb, so plans
+# like "next step is to complete the migration" stay silent.
 RE_DONE = re.compile(
-    r'(^|\b)(selesai|sudah selesai|beres|sudah beres|task selesai|'
-    r'pekerjaan selesai|semua selesai|all done|sudah done|'
-    r'completed|finished|task (is |has been )?(complete|done|finished)|'
-    r'work (is |has been )?(complete|done|finished))(\b|$)',
+    r'(?<!\w)(?:selesai|beres|done|completed|finished)(?!\w)'
+    r'|\b(?:task|work|pekerjaan)\s+(?:is\s+|has\s+been\s+|sudah\s+)?complete\b',
     re.IGNORECASE,
 )
+
+# Wait / future / conditional context. When one of these words appears in the
+# same clause *before* the keyword, the sentence is still waiting for a result.
+RE_DONE_WAIT_CONTEXT = re.compile(
+    r'\b(?:menunggu|tunggu|begitu|setelah|sambil|sampai|hingga|sebelum|belum|masih|'
+    r'akan|nanti|kalau|jika|waiting\s+for|until|once|after|will|not\s+yet)\b',
+    re.IGNORECASE,
+)
+
+# The text names an action that still has to be taken ("tandai selesai",
+# "mark task done", "update status ke done"), not a result that exists.
+RE_DONE_ACTION_PENDING = re.compile(
+    r'\b(?:tandai|menandai|mark|marking|update|ubah|mengubah)\b'
+    r'[^.!?;\n]{0,30}?\b(?:done|selesai|complete|completed)\b'
+    r'|\bset\b[^.!?;\n]{0,20}?\b(?:status|task)\b'
+    r'[^.!?;\n]{0,20}?\b(?:done|selesai|complete|completed)\b',
+    re.IGNORECASE,
+)
+
+# Explicit negation: "task belum selesai", "not done", "gate belum hijau".
+RE_DONE_NEGATION = re.compile(
+    r'\b(?:belum|tidak|bukan|not|never|isn\'t|aren\'t|wasn\'t)\b'
+    r'[^.!?;\n]{0,30}?\b(?:selesai|beres|done|complete|completed|finished|hijau|green)\b',
+    re.IGNORECASE,
+)
+
+_DONE_CLAUSE_BOUNDARY = re.compile(r'[.!?;\n]')
+_DONE_CONTEXT_WINDOW = 80   # chars of preceding text inspected per keyword
+
+
+def is_done_statement(text: str) -> bool:
+    """True only when *text* plainly states that the work is finished.
+
+    Guards (see the patterns above):
+      * explicit negation ("task belum selesai", "not done");
+      * descriptions of an action still to take ("mark task done");
+      * wait/future/conditional context in the same clause before the keyword
+        ("menunggu ... selesai", "akan ... selesai", "once ... done").
+
+    A keyword that fails its clause guard does not veto the whole text: a later
+    clause may still state completion plainly. This is deliberately
+    conservative — a missed reminder only costs one extra turn, while a false
+    reminder makes the agent argue with the plugin in a loop.
+    """
+    if not text:
+        return False
+    try:
+        text = str(text)
+    except Exception:
+        return False
+    if RE_DONE_NEGATION.search(text) or RE_DONE_ACTION_PENDING.search(text):
+        return False
+    for match in RE_DONE.finditer(text):
+        prefix = text[max(0, match.start() - _DONE_CONTEXT_WINDOW):match.start()]
+        clause_start = 0
+        for boundary in _DONE_CLAUSE_BOUNDARY.finditer(prefix):
+            clause_start = boundary.end()
+        if RE_DONE_WAIT_CONTEXT.search(prefix[clause_start:]):
+            continue
+        return True
+    return False
+
+
 # Patterns that indicate the agent is generating a plan or requesting approval
 RE_PLAN = re.compile(
     r'(rencana|plan|rencanakan|save_plan|set_mode|'
@@ -2432,16 +2504,22 @@ def _build_injection(agent_id: str, content: str, messages: list,
     if ku.get('args', {}).get('status') == 'done':
         return None
 
-    # ── done reminder: LLM text indicates task is complete ───────────────────
-    if content and RE_DONE.search(content):
-        return {
-            'inject': (
-                f"[SYSTEM REMINDER] You indicated the work is done. You MUST:\n"
-                f"1. Call kanban_update_status(task_id='{task_id}', status='done')\n"
-                f"2. Call state('kanban:finish', {{'task_id': '{task_id}'}})\n"
-                f"Do this NOW before sending your final response."
-            )
-        }
+    # ── done reminder: LLM text is a genuine completion statement (task #1010) ───────────────────
+    if content and is_done_statement(content):
+        done_reminder = (
+            f"[SYSTEM REMINDER] You indicated the work is done. You MUST:\n"
+            f"1. Call kanban_update_status(task_id='{task_id}', status='done')\n"
+            f"2. Call state('kanban:finish', {{'task_id': '{task_id}'}})\n"
+            f"Do this NOW before sending your final response."
+        )
+        # Dedup: inject the DONE reminder at most once per turn. Injected
+        # reminders live only in this turn's ``messages`` list (they are never
+        # persisted to chat_messages), so an exact-content hit means this turn
+        # was already nudged. Same pattern as the approval reminder above.
+        if any(m.get('role') == 'user' and m.get('content') == done_reminder
+               for m in messages):
+            return None
+        return {'inject': done_reminder}
 
     # ── autopilot=ON active: detect plan generation and nudge ──
     _autopilot_active = _is_autopilot(agent_id)
