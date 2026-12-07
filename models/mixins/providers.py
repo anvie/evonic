@@ -19,9 +19,10 @@ _ADAPTER_TO_LEGACY_FORMAT = {
 }
 _LEGACY_FORMAT_TO_ADAPTER = {value: key for key, value in _ADAPTER_TO_LEGACY_FORMAT.items()}
 
-# The Claude Code CLI has no HTTP adapter: it is selected by api_format alone and
-# keeps the default adapter key so endpoint validation and routing stay unchanged.
-_CLI_FORMAT = "claude_cli"
+# Local CLI providers (Claude Code, Antigravity) have no HTTP adapter: they are
+# selected by api_format alone and keep the default adapter key so endpoint
+# validation and routing stay unchanged.
+_CLI_FORMATS = ("claude_cli", "agy_cli")
 
 
 _SENSITIVE_PROVIDER_KEYS = frozenset({"api_key"})
@@ -78,7 +79,7 @@ class ProvidersMixin:
         if not isinstance(options, dict):
             raise ValueError("connection_options must be an object")
         result.update(endpoint=endpoint, base_url=endpoint, adapter_key=adapter_key,
-                      api_format=(_CLI_FORMAT if result.get("api_format") == _CLI_FORMAT
+                      api_format=(result["api_format"] if result.get("api_format") in _CLI_FORMATS
                                   else _ADAPTER_TO_LEGACY_FORMAT[adapter_key]),
                       connection_options=json.dumps(options, sort_keys=True))
         return result
@@ -114,7 +115,7 @@ class ProvidersMixin:
             **current,
             **data,
             "adapter_key": requested_adapter or current.get("adapter_key"),
-            "api_format": (_CLI_FORMAT if data.get("api_format") == _CLI_FORMAT
+            "api_format": (data["api_format"] if data.get("api_format") in _CLI_FORMATS
                            else _ADAPTER_TO_LEGACY_FORMAT.get(requested_adapter, data.get("api_format") or current.get("api_format"))),
             "endpoint": requested_endpoint if requested_endpoint is not None else current.get("endpoint") or current.get("base_url", ""),
         })
@@ -217,8 +218,8 @@ class ProvidersMixin:
         # routing until the compatibility window ends; otherwise the provider's
         # versioned adapter is authoritative.
         model_format = result.get("api_format")
-        if model_format == "claude_cli":
-            # Claude CLI is a direct local client, not a versioned HTTP adapter.
+        if model_format in _CLI_FORMATS:
+            # A CLI provider is a direct local client, not a versioned HTTP adapter.
             # Keep the format while retaining the provider adapter for metadata;
             # LLMClient dispatches this format before any adapter lookup.
             adapter_key = provider.get("adapter_key")
@@ -228,8 +229,8 @@ class ProvidersMixin:
             adapter_key = provider.get("adapter_key") or _LEGACY_FORMAT_TO_ADAPTER.get(
                 provider.get("api_format"), AdapterKey.OPENAI_CHAT_COMPLETIONS_V1.value)
         result["adapter_key"] = adapter_key
-        if model_format == "claude_cli":
-            result["api_format"] = "claude_cli"
+        if model_format in _CLI_FORMATS:
+            result["api_format"] = model_format
         else:
             result["api_format"] = _ADAPTER_TO_LEGACY_FORMAT.get(
                 adapter_key, model_format or provider.get("api_format", "openai"))

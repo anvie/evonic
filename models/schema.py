@@ -953,6 +953,14 @@ class SchemaMixin:
                         "",
                         "",
                     ),
+                    (
+                        "antigravity",
+                        "Antigravity (agy CLI)",
+                        "",
+                        "agy_cli",
+                        "",
+                        "",
+                    ),
                 ],
             )
             # Evonic no longer stores or uses Claude OAuth tokens. Drop any
