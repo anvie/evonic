@@ -134,6 +134,36 @@ _TASK_PROGRESS_NUDGE_EVERY = 8
 # attempts so a genuinely blocked turn still terminates.
 _FALSE_UNAVAILABILITY_NUDGE_MAX = 2
 
+# ── Pre-final interceptor correction budget ──────────────────────────────────
+# Interceptors may reject the model's candidate final answer and force the loop
+# to run again. That guardrail has to be bounded, otherwise a mis-tuned
+# interceptor can reject forever. In session airman2-3b2f3474 a reminder
+# interceptor rejected 52 consecutive answers of a single turn (358 LLM calls
+# total for roughly ten seconds of real work).
+#
+# Budget, per loop run (= per turn):
+#   * MAX_PRE_FINAL_INJECTIONS_PER_TURN   accepted interceptions, counted once
+#                                         per intercepted answer (not per
+#                                         injected message inside a batch);
+#   * MAX_PRE_FINAL_INJECTIONS_PER_INTERCEPTOR  accepted interceptions from a
+#                                         single interceptor id, so one noisy
+#                                         interceptor cannot starve the others.
+# Once either budget is exhausted the injection is dropped, one warning and one
+# timeline system note are emitted, and the candidate answer is delivered as-is.
+#
+# Note: with a single misbehaving interceptor the per-interceptor allowance is
+# what binds first (2 rejections), always inside the 3-per-turn aggregate.
+MAX_PRE_FINAL_INJECTIONS_PER_TURN = 3
+MAX_PRE_FINAL_INJECTIONS_PER_INTERCEPTOR = 2
+
+# Timeline note shown to the user when an answer is delivered while an
+# interceptor still wanted changes.
+_PRE_FINAL_INJECTION_CAP_NOTE = (
+    "[System] A validation hook still wanted changes to the answer, but its "
+    "per-turn correction budget is exhausted for this turn. The answer was "
+    "delivered as-is to keep the agent from looping."
+)
+
 
 def _build_task_progress_nudge(tasks: list) -> str:
     """Build the mid-turn reminder listing the agent's still-open tasks."""
@@ -1274,6 +1304,12 @@ def run_tool_loop(agent: Dict[str, Any],
     _llm_call_count = 0      # counts every LLM API call (safety net for non-tool loops)
     _max_llm_calls = max_tool_iterations * 10  # hard cap on total LLM calls
     _injection_count = 0  # total injections in this loop run (capped to prevent infinite loops)
+    # Pre-final interceptor corrections, bounded per turn so a mis-tuned
+    # interceptor cannot reject the model's answer indefinitely (see the
+    # MAX_PRE_FINAL_INJECTIONS_* constants). Reset for every loop run.
+    _pre_final_injection_count = 0  # intercepted answers accepted this turn
+    _pre_final_injection_by_source: Dict[str, int] = {}  # per-interceptor accepted count
+    _pre_final_cap_notified = False  # one warning + one timeline note per turn
     _false_unavail_nudges = 0  # corrective nudges for "tool X is unavailable" claims
     # Track whether we've already done a tool-call iteration (kept for future use).
     _had_tool_call_iteration = False
@@ -2644,9 +2680,39 @@ def run_tool_loop(agent: Dict[str, Any],
             # Run interceptors before committing the final answer.
             # Plugins (e.g. kanban) can inspect the content and inject a
             # follow-up instruction that forces the LLM back into the loop.
+            # Each injection is attributed to its interceptor so the per-turn
+            # correction budget below can be enforced per interceptor too.
             from backend.plugin_manager import run_message_interceptors
-            pre_final_injections = run_message_interceptors(
-                agent_id, content, messages, session_id=session_id)
+            _interceptor_injections = run_message_interceptors(
+                agent_id, content, messages, session_id=session_id,
+                with_sources=True)
+
+            # Enforce the pre-final interceptor correction budget. Anything the
+            # budget rejects is dropped (never the answer itself): after the
+            # caps the model's answer is delivered instead of being rejected
+            # again, which is what keeps the turn finite.
+            pre_final_injections: List[dict] = []
+            _budget_blocked_sources: List[str] = []
+            _budget_accepted_sources: List[str] = []
+            for _src, _inj in _interceptor_injections:
+                _src_key = str(_src or 'unknown')
+                if (_pre_final_injection_count >= MAX_PRE_FINAL_INJECTIONS_PER_TURN
+                        or _pre_final_injection_by_source.get(_src_key, 0)
+                        >= MAX_PRE_FINAL_INJECTIONS_PER_INTERCEPTOR):
+                    if _src_key not in _budget_blocked_sources:
+                        _budget_blocked_sources.append(_src_key)
+                    continue
+                if _src_key not in _budget_accepted_sources:
+                    _budget_accepted_sources.append(_src_key)
+                pre_final_injections.append(_inj)
+
+            if _budget_accepted_sources:
+                # Count one interception per intercepted answer, not per
+                # message inside the batch.
+                _pre_final_injection_count += 1
+                for _src_key in _budget_accepted_sources:
+                    _pre_final_injection_by_source[_src_key] = (
+                        _pre_final_injection_by_source.get(_src_key, 0) + 1)
 
             # Core guard: never let a final answer link local filesystem
             # paths — the user cannot open them (they render as broken
@@ -2743,6 +2809,37 @@ def run_tool_loop(agent: Dict[str, Any],
                 elif _goal_outcome.get('clear'):
                     clear_active_goal(ms=_goal_ms, session_id=session_id,
                                       agent_id=agent_id, db_agent_id=db_agent_id)
+
+            # Nothing forced another pass: this answer is being delivered. If
+            # the interceptor budget is what stopped the corrections, say so
+            # once so the user understands why an interceptor is still unhappy.
+            # Emitted here (not before the goal gate) so the note only appears
+            # when the answer it explains is actually delivered.
+            if (_budget_blocked_sources and not _pre_final_cap_notified
+                    and not pre_final_injections):
+                _pre_final_cap_notified = True
+                # Rate limited to one warning per turn: this loop is hot.
+                _logger.warning(
+                    "Pre-final interceptor cap reached (agent=%s, session=%s): "
+                    "%d/%d intercepted answers accepted, per-interceptor budget "
+                    "%d — delivering the answer; blocked interceptor(s): %s",
+                    agent_id, session_id, _pre_final_injection_count,
+                    MAX_PRE_FINAL_INJECTIONS_PER_TURN,
+                    MAX_PRE_FINAL_INJECTIONS_PER_INTERCEPTOR,
+                    ", ".join(_budget_blocked_sources),
+                )
+                _cap_meta = {
+                    "pre_final_injection_cap": True,
+                    "accepted": _pre_final_injection_count,
+                    "max_per_turn": MAX_PRE_FINAL_INJECTIONS_PER_TURN,
+                    "max_per_interceptor": MAX_PRE_FINAL_INJECTIONS_PER_INTERCEPTOR,
+                    "blocked_interceptors": list(_budget_blocked_sources),
+                }
+                db.add_chat_message(session_id, 'system', _PRE_FINAL_INJECTION_CAP_NOTE,
+                                    agent_id=db_agent_id, metadata=_cap_meta)
+                chatlog.append({'type': 'system', 'session_id': session_id,
+                                'content': _PRE_FINAL_INJECTION_CAP_NOTE,
+                                'metadata': _cap_meta})
 
             # Final response — save with timeline metadata
             ms = agent_context.get('agent_state')

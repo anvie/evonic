@@ -185,14 +185,35 @@ def _accepts_session_id(fn: Callable) -> bool:
     return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+def _interceptor_id(fn: Callable) -> str:
+    """Human-readable id for a registered interceptor (``module.function``)."""
+    name = getattr(fn, '__name__', None) or repr(fn)
+    module = getattr(fn, '__module__', '') or ''
+    return f'{module}.{name}' if module else name
+
+
 def run_message_interceptors(agent_id: str, content: str, messages: list,
-                             session_id: Optional[str] = None) -> list:
+                             session_id: Optional[str] = None,
+                             with_sources: bool = False) -> list:
     """Run all registered interceptors. Returns a flat list of message dicts to inject.
 
     ``session_id`` is forwarded (as a keyword) to interceptors that accept it so
     they can scope their state to the session that is running the turn.
+
+    ``with_sources`` switches the result to a list of ``(source_id, msg_dict)``
+    pairs so the caller can attribute each injection to the interceptor that
+    produced it (used to budget interceptor rejections per turn). ``source_id``
+    is the interceptor's ``module.function`` name. It defaults to False, which
+    keeps the historical return shape for every existing caller.
     """
     injections = []
+
+    def _append(source_id, msg):
+        if with_sources:
+            injections.append((source_id, msg))
+        else:
+            injections.append(msg)
+
     for interceptor in list(_message_interceptors):
         try:
             if _accepts_session_id(interceptor):
@@ -205,10 +226,12 @@ def run_message_interceptors(agent_id: str, content: str, messages: list,
             if not inject:
                 continue
             _logger.debug("Interceptor injecting: %s", inject)
+            source_id = _interceptor_id(interceptor)
             if isinstance(inject, str):
-                injections.append({"role": "user", "content": inject})
+                _append(source_id, {"role": "user", "content": inject})
             elif isinstance(inject, list):
-                injections.extend(inject)
+                for msg in inject:
+                    _append(source_id, msg)
         except Exception:
             pass
     return injections
