@@ -287,7 +287,7 @@ def _burst_entries():
          'content': '[Image]\n[Attached: nota.jpg (image/jpeg, 66.9 KB) id=1005 '
                     'path=data/attachments/a/nota.jpg]'},
         {'type': 'user', 'ts': 2126,
-         'content': 'ada pembelian aset company PT. TNT seharga ini'},
+         'content': 'ada pembelian aset company PT. CONTOH seharga ini'},
     ]
 
 
@@ -300,7 +300,7 @@ def test_branch_boundary_starts_at_first_message_of_burst():
     chatlog = FakeChatlog(user_ts=2126, entries=_burst_entries())
     with _detect('indep_branch'):
         on_turn_boundary(AGENT, ms, chatlog,
-                         'ada pembelian aset company PT. TNT seharga ini')
+                         'ada pembelian aset company PT. CONTOH seharga ini')
 
     new = ms.cmp['paths'][ms.cmp['active_id']]
     assert new['segments'] == [[2099, None]]
@@ -314,7 +314,7 @@ def test_switch_boundary_starts_at_first_message_of_burst():
     chatlog = FakeChatlog(user_ts=2126, entries=_burst_entries())
     with _detect('return', target='A1'):
         on_turn_boundary(AGENT, ms, chatlog,
-                         'ada pembelian aset company PT. TNT seharga ini')
+                         'ada pembelian aset company PT. CONTOH seharga ini')
 
     target = ms.cmp['paths']['A1']
     assert target['segments'][-1] == [2099, None]

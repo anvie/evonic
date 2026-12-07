@@ -186,13 +186,13 @@ def _suppress(monkeypatch, handler, agent_id, tool_name='ask_user', autopilot=Tr
 
 
 def test_kanban_allows_ask_user_when_autopilot_is_off(kanban, monkeypatch):
-    result = _suppress(monkeypatch, kanban, 'siwa', autopilot=False, active='12')
+    result = _suppress(monkeypatch, kanban, 'agent-a', autopilot=False, active='12')
 
     assert result is None
 
 
 def test_kanban_suppresses_ask_user_while_a_task_is_active(kanban, monkeypatch):
-    reason = _suppress(monkeypatch, kanban, 'siwa', active='12')
+    reason = _suppress(monkeypatch, kanban, 'agent-a', active='12')
 
     assert reason is not None
     assert '#12' in reason
@@ -200,21 +200,21 @@ def test_kanban_suppresses_ask_user_while_a_task_is_active(kanban, monkeypatch):
 
 
 def test_kanban_suppresses_ask_user_while_a_task_is_pending(kanban, monkeypatch):
-    reason = _suppress(monkeypatch, kanban, 'siwa', pending='7')
+    reason = _suppress(monkeypatch, kanban, 'agent-a', pending='7')
 
     assert reason is not None and '#7' in reason
 
 
 def test_kanban_suppresses_ask_user_after_a_restart_via_session_state(kanban, monkeypatch):
     """The in-memory maps are empty after a restart; the persisted session slot still counts."""
-    reason = _suppress(monkeypatch, kanban, 'siwa', durable='31')
+    reason = _suppress(monkeypatch, kanban, 'agent-a', durable='31')
 
     assert reason is not None and '#31' in reason
 
 
 def test_kanban_allows_ask_user_when_no_task_is_being_worked(kanban, monkeypatch):
-    assert _suppress(monkeypatch, kanban, 'siwa') is None
+    assert _suppress(monkeypatch, kanban, 'agent-a') is None
 
 
 def test_kanban_ignores_other_tools(kanban, monkeypatch):
-    assert _suppress(monkeypatch, kanban, 'siwa', tool_name='bash', active='12') is None
+    assert _suppress(monkeypatch, kanban, 'agent-a', tool_name='bash', active='12') is None

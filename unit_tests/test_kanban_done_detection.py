@@ -3,8 +3,8 @@
 The old ``RE_DONE`` matched bare completion keywords, so it fired on sentences
 that were still waiting for a build, planning the next step, or explicitly
 saying the task was NOT done. Every false trigger injected a reminder telling
-the agent to close the task, which produced the ``airman2`` polling loop
-(session ``airman2-3b2f3474``, archive_id 1415). These tests pin the narrowed
+the agent to close the task, which produced the ``agent-a`` polling loop
+(session ``4f2a9c11``). These tests pin the narrowed
 trigger behaviour and the once-per-turn dedup.
 """
 
@@ -46,7 +46,7 @@ def active_task():
 WAIT_SENTENCES = [
     'Build/test sedang berjalan di tmux (session `vlt1004`) dengan monitor '
     'terpasang — saya akan lanjut begitu selesai.',
-    'Menunggu build/test selesai (monitor `mon-850e1580` akan memberi tahu).',
+    'Menunggu build/test selesai (monitor `job-2d8f4a73` akan memberi tahu).',
     'Monitor akan memberi tahu saat selesai; lalu saya perbaiki warning '
     'clippy dan jalankan ulang gate.',
     'Masih berjalan — menunggu monitor. Task belum selesai (gate belum hijau, '

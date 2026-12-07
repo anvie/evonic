@@ -164,52 +164,52 @@ class TestKanbanToolGuard:
     # ── No pending task ──────────────────────────────────────────────────────
 
     def test_allows_any_tool_when_no_pending_task(self):
-        result = self._guard('siwa', 'bash', {'cmd': 'ls'})
+        result = self._guard('agent-a', 'bash', {'cmd': 'ls'})
         assert result is None
 
     # ── Pending task, allowed tools ──────────────────────────────────────────
 
     def test_allows_use_skill_when_pending(self):
-        self._handler._pending_tasks[('siwa', '')] = 'task-1'
-        assert self._guard('siwa', 'use_skill') is None
+        self._handler._pending_tasks[('agent-a', '')] = 'task-1'
+        assert self._guard('agent-a', 'use_skill') is None
 
     def test_allows_kanban_update_status_when_pending(self):
         # kanban_update_status is allowed only when autopilot=ON
-        self._handler._pending_tasks[('siwa', '')] = 'task-1'
-        assert self._guard('siwa', 'kanban_update_status', autopilot=True) is None
+        self._handler._pending_tasks[('agent-a', '')] = 'task-1'
+        assert self._guard('agent-a', 'kanban_update_status', autopilot=True) is None
 
     def test_allows_kanban_update_task_when_pending(self):
         # kanban_update_task is allowed only when autopilot=ON
-        self._handler._pending_tasks[('siwa', '')] = 'task-1'
-        assert self._guard('siwa', 'kanban_update_task', autopilot=True) is None
+        self._handler._pending_tasks[('agent-a', '')] = 'task-1'
+        assert self._guard('agent-a', 'kanban_update_task', autopilot=True) is None
 
     def test_allows_kanban_search_tasks_when_pending(self):
-        self._handler._pending_tasks[('siwa', '')] = 'task-1'
-        assert self._guard('siwa', 'kanban_search_tasks') is None
+        self._handler._pending_tasks[('agent-a', '')] = 'task-1'
+        assert self._guard('agent-a', 'kanban_search_tasks') is None
 
     def test_allows_set_mode_when_pending(self):
-        self._handler._pending_tasks[('siwa', '')] = 'task-1'
-        assert self._guard('siwa', 'set_mode') is None
+        self._handler._pending_tasks[('agent-a', '')] = 'task-1'
+        assert self._guard('agent-a', 'set_mode') is None
 
     # ── Pending task, blocked tools ──────────────────────────────────────────
 
     def test_blocks_bash_when_pending(self):
-        self._handler._pending_tasks[('siwa', '')] = 'task-99'
-        result = self._guard('siwa', 'bash', {'cmd': 'git status'})
+        self._handler._pending_tasks[('agent-a', '')] = 'task-99'
+        result = self._guard('agent-a', 'bash', {'cmd': 'git status'})
         assert result is not None
         assert result['block'] is True
         assert 'task-99' in result['error']
         assert 'kanban:activate' in result['error']
 
     def test_blocks_write_file_when_pending(self):
-        self._handler._pending_tasks[('siwa', '')] = 'task-2'
-        result = self._guard('siwa', 'write_file')
+        self._handler._pending_tasks[('agent-a', '')] = 'task-2'
+        result = self._guard('agent-a', 'write_file')
         assert result is not None
         assert result['block'] is True
 
     def test_blocks_runpy_when_pending(self):
-        self._handler._pending_tasks[('siwa', '')] = 'task-3'
-        result = self._guard('siwa', 'runpy')
+        self._handler._pending_tasks[('agent-a', '')] = 'task-3'
+        result = self._guard('agent-a', 'runpy')
         assert result is not None
         assert result['block'] is True
 
@@ -227,131 +227,131 @@ class TestKanbanToolGuard:
     # ── on_tool_executed: direct kanban_update_status calls ─────────────────
 
     def test_kanban_in_progress_clears_pending_and_sets_active(self):
-        self._handler._pending_tasks[('siwa', '')] = 'task-1'
+        self._handler._pending_tasks[('agent-a', '')] = 'task-1'
         event = {
-            'agent_id': 'siwa',
+            'agent_id': 'agent-a',
             'tool_name': 'kanban_update_status',
             'tool_result': {'task': {'id': 'task-1', 'status': 'in-progress'}},
         }
         self._handler.on_tool_executed(event, sdk=None)
-        assert ('siwa', '') not in self._handler._pending_tasks
-        assert self._handler._active_tasks.get(('siwa', '')) == 'task-1'
+        assert ('agent-a', '') not in self._handler._pending_tasks
+        assert self._handler._active_tasks.get(('agent-a', '')) == 'task-1'
 
     def test_kanban_done_clears_active(self):
-        self._handler._active_tasks[('siwa', '')] = 'task-1'
+        self._handler._active_tasks[('agent-a', '')] = 'task-1'
         event = {
-            'agent_id': 'siwa',
+            'agent_id': 'agent-a',
             'tool_name': 'kanban_update_status',
             'tool_result': {'task': {'id': 'task-1', 'status': 'done'}},
         }
         self._handler.on_tool_executed(event, sdk=None)
-        assert ('siwa', '') not in self._handler._active_tasks
+        assert ('agent-a', '') not in self._handler._active_tasks
 
     def test_kanban_done_also_clears_pending(self):
         """Agent skipped in-progress step — done should still release the guard."""
-        self._handler._pending_tasks[('siwa', '')] = 'task-1'
+        self._handler._pending_tasks[('agent-a', '')] = 'task-1'
         event = {
-            'agent_id': 'siwa',
+            'agent_id': 'agent-a',
             'tool_name': 'kanban_update_status',
             'tool_result': {'task': {'id': 'task-1', 'status': 'done'}},
         }
         self._handler.on_tool_executed(event, sdk=None)
-        assert ('siwa', '') not in self._handler._pending_tasks
+        assert ('agent-a', '') not in self._handler._pending_tasks
 
     def test_on_tool_executed_ignores_non_kanban_tools(self):
-        self._handler._pending_tasks[('siwa', '')] = 'task-1'
+        self._handler._pending_tasks[('agent-a', '')] = 'task-1'
         event = {
-            'agent_id': 'siwa',
+            'agent_id': 'agent-a',
             'tool_name': 'bash',
             'tool_result': {'output': 'ok'},
         }
         self._handler.on_tool_executed(event, sdk=None)
-        assert ('siwa', '') in self._handler._pending_tasks
+        assert ('agent-a', '') in self._handler._pending_tasks
 
 
     def test_on_tool_executed_handles_json_string_result(self):
-        self._handler._pending_tasks[('siwa', '')] = 'task-1'
+        self._handler._pending_tasks[('agent-a', '')] = 'task-1'
         event = {
-            'agent_id': 'siwa',
+            'agent_id': 'agent-a',
             'tool_name': 'kanban_update_status',
             'tool_result': json.dumps({'task': {'id': 'task-1', 'status': 'in-progress'}}),
         }
         self._handler.on_tool_executed(event, sdk=None)
-        assert ('siwa', '') not in self._handler._pending_tasks
+        assert ('agent-a', '') not in self._handler._pending_tasks
 
     def test_on_tool_executed_handles_missing_agent_id(self):
-        self._handler._pending_tasks[('siwa', '')] = 'task-1'
+        self._handler._pending_tasks[('agent-a', '')] = 'task-1'
         event = {
             'tool_name': 'kanban_update_status',
             'tool_result': {'task': {'id': 'task-1', 'status': 'in-progress'}},
         }
         # Should not raise
         self._handler.on_tool_executed(event, sdk=None)
-        # siwa's task should remain (no agent_id in event)
-        assert ('siwa', '') in self._handler._pending_tasks
+        # agent-a's task should remain (no agent_id in event)
+        assert ('agent-a', '') in self._handler._pending_tasks
 
     # \u2500\u2500 on_tool_executed: kanban_update_task (successor tool) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
     def test_kanban_update_task_in_progress_clears_pending(self):
-        self._handler._pending_tasks[('siwa', '')] = 'task-1'
+        self._handler._pending_tasks[('agent-a', '')] = 'task-1'
         event = {
-            'agent_id': 'siwa',
+            'agent_id': 'agent-a',
             'tool_name': 'kanban_update_task',
             'tool_result': {'task': {'id': 'task-1', 'status': 'in-progress'}},
         }
         self._handler.on_tool_executed(event, sdk=None)
-        assert ('siwa', '') not in self._handler._pending_tasks
-        assert self._handler._active_tasks.get(('siwa', '')) == 'task-1'
+        assert ('agent-a', '') not in self._handler._pending_tasks
+        assert self._handler._active_tasks.get(('agent-a', '')) == 'task-1'
 
     def test_kanban_update_task_done_clears_active(self):
-        self._handler._active_tasks[('siwa', '')] = 'task-1'
+        self._handler._active_tasks[('agent-a', '')] = 'task-1'
         event = {
-            'agent_id': 'siwa',
+            'agent_id': 'agent-a',
             'tool_name': 'kanban_update_task',
             'tool_result': {'task': {'id': 'task-1', 'status': 'done'}},
         }
         self._handler.on_tool_executed(event, sdk=None)
-        assert ('siwa', '') not in self._handler._active_tasks
+        assert ('agent-a', '') not in self._handler._active_tasks
 
     # ── Self-healing guard ───────────────────────────────────────────────────
 
     def test_guard_self_heals_when_task_is_done_on_disk(self):
         import unittest.mock as mock
-        self._handler._pending_tasks[('siwa', '')] = 'task-stale'
+        self._handler._pending_tasks[('agent-a', '')] = 'task-stale'
         with mock.patch('plugins.kanban.db.kanban_db') as mock_db:
             mock_db.get.return_value = {'id': 'task-stale', 'status': 'done'}
-            result = self._handler._tool_guard('siwa', 'bash', {})
+            result = self._handler._tool_guard('agent-a', 'bash', {})
         assert result is None
-        assert ('siwa', '') not in self._handler._pending_tasks
+        assert ('agent-a', '') not in self._handler._pending_tasks
 
     def test_guard_self_heals_when_task_is_in_progress_on_disk(self):
         import unittest.mock as mock
-        self._handler._pending_tasks[('siwa', '')] = 'task-stale'
+        self._handler._pending_tasks[('agent-a', '')] = 'task-stale'
         with mock.patch('plugins.kanban.db.kanban_db') as mock_db:
             mock_db.get.return_value = {'id': 'task-stale', 'status': 'in-progress'}
-            result = self._handler._tool_guard('siwa', 'bash', {})
+            result = self._handler._tool_guard('agent-a', 'bash', {})
         assert result is None
-        assert ('siwa', '') not in self._handler._pending_tasks
+        assert ('agent-a', '') not in self._handler._pending_tasks
 
     def test_guard_self_heals_when_task_not_found_on_disk(self):
         import unittest.mock as mock
-        self._handler._pending_tasks[('siwa', '')] = 'task-gone'
+        self._handler._pending_tasks[('agent-a', '')] = 'task-gone'
         with mock.patch('plugins.kanban.db.kanban_db') as mock_db:
             mock_db.get.return_value = None
-            result = self._handler._tool_guard('siwa', 'bash', {})
+            result = self._handler._tool_guard('agent-a', 'bash', {})
         assert result is None
-        assert ('siwa', '') not in self._handler._pending_tasks
+        assert ('agent-a', '') not in self._handler._pending_tasks
 
     def test_guard_still_blocks_when_task_is_todo_on_disk(self):
         """Reuses _guard() helper which already mocks _load_tasks with todo status."""
-        self._handler._pending_tasks[('siwa', '')] = 'task-real'
-        result = self._guard('siwa', 'bash', task_status='todo')
+        self._handler._pending_tasks[('agent-a', '')] = 'task-real'
+        result = self._guard('agent-a', 'bash', task_status='todo')
         assert result is not None
         assert result['block'] is True
 
     def test_guard_self_heals_when_task_reassigned(self):
         """If task was reassigned to another agent, clear pending and allow."""
-        self._handler._pending_tasks[('siwa', '')] = 'task-reassigned'
-        result = self._guard('siwa', 'bash', task_status='todo', assignee='other-agent')
+        self._handler._pending_tasks[('agent-a', '')] = 'task-reassigned'
+        result = self._guard('agent-a', 'bash', task_status='todo', assignee='other-agent')
         assert result is None
-        assert ('siwa', '') not in self._handler._pending_tasks
+        assert ('agent-a', '') not in self._handler._pending_tasks
 

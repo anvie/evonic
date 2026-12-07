@@ -2,7 +2,7 @@
 Unit tests for ``resolve_kb_agent_id`` and the ``kb_agent_id`` session field.
 
 Ephemeral sub-agent / explorer / organizer rooms store a *logical* agent id
-(e.g. ``siwa_organizer_2``) that has no row in the ``agents`` table.  Every
+(e.g. ``agent-a_organizer_2``) that has no row in the ``agents`` table.  Every
 KB-backed lookup (``/kb-graph``, ``/kb/<slug>.md``, ``/avatar``) therefore
 404s for those rooms, which is why ``[[wiki links]]`` never rendered a preview
 in the ``/sessions`` chat panel.  ``resolve_kb_agent_id`` maps such an id back
@@ -31,19 +31,19 @@ class TestResolveKbAgentIdSyntactic:
     """Without an ``agent_exists`` probe the helper is purely syntactic."""
 
     @pytest.mark.parametrize("logical,parent", [
-        ("siwa_organizer_2", "siwa"),
-        ("siwa_organizer_10", "siwa"),
-        ("airman2_sub_2", "airman2"),
-        ("airman2_sub_1", "airman2"),
-        ("linus_explorer_1", "linus"),
-        ("linus_explorer_42", "linus"),
+        ("agent-a_organizer_2", "agent-a"),
+        ("agent-a_organizer_10", "agent-a"),
+        ("agent-c_sub_2", "agent-c"),
+        ("agent-c_sub_1", "agent-c"),
+        ("agent-b_explorer_1", "agent-b"),
+        ("agent-b_explorer_42", "agent-b"),
     ])
     def test_reserved_suffix_is_stripped(self, logical, parent):
         assert resolve_kb_agent_id(logical) == parent
 
     def test_real_agent_id_returned_unchanged(self):
-        assert resolve_kb_agent_id("siwa") == "siwa"
-        assert resolve_kb_agent_id("linus") == "linus"
+        assert resolve_kb_agent_id("agent-a") == "agent-a"
+        assert resolve_kb_agent_id("agent-b") == "agent-b"
 
     @pytest.mark.parametrize("odd_id", [
         "foo_organizer_x",   # suffix is not numeric
@@ -66,18 +66,18 @@ class TestResolveKbAgentIdWithProbe:
     """With an ``agent_exists`` probe the parent must itself be a real agent."""
 
     def test_ephemeral_id_maps_to_existing_parent(self):
-        real = {"siwa", "linus"}
-        assert resolve_kb_agent_id("siwa_organizer_2",
-                                   agent_exists=lambda a: a in real) == "siwa"
+        real = {"agent-a", "agent-b"}
+        assert resolve_kb_agent_id("agent-a_organizer_2",
+                                   agent_exists=lambda a: a in real) == "agent-a"
 
     def test_ephemeral_id_with_missing_parent_kept_unchanged(self):
-        real = {"linus"}
-        assert resolve_kb_agent_id("siwa_organizer_2",
-                                   agent_exists=lambda a: a in real) == "siwa_organizer_2"
+        real = {"agent-b"}
+        assert resolve_kb_agent_id("agent-a_organizer_2",
+                                   agent_exists=lambda a: a in real) == "agent-a_organizer_2"
 
     def test_real_agent_id_short_circuits(self):
-        real = {"siwa"}
-        assert resolve_kb_agent_id("siwa", agent_exists=lambda a: a in real) == "siwa"
+        real = {"agent-a"}
+        assert resolve_kb_agent_id("agent-a", agent_exists=lambda a: a in real) == "agent-a"
 
     def test_non_ephemeral_id_never_probed(self):
         calls = []
@@ -108,14 +108,14 @@ def _make_chat_db(agent_id, tmp_path):
 
 @pytest.fixture
 def db_env(tmp_path):
-    """Point the singleton DB at a temp file and register a real ``siwa`` agent."""
+    """Point the singleton DB at a temp file and register a real ``agent-a`` agent."""
     original_path = db.db_path
     db.db_path = str(tmp_path / "main.sqlite")
     db._tls.conn = None
     db._init_tables()
 
-    aid = f"siwa_{uuid.uuid4().hex[:8]}"
-    db.create_agent({"id": aid, "name": "Siwa", "system_prompt": "You are a test bot."})
+    aid = f"agent-a_{uuid.uuid4().hex[:8]}"
+    db.create_agent({"id": aid, "name": "Agent A", "system_prompt": "You are a test bot."})
     _make_chat_db(aid, tmp_path)
 
     yield aid

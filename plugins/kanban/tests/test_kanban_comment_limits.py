@@ -45,7 +45,7 @@ class _Base(unittest.TestCase):
             'description': 'test task',
             'status': 'todo',
             'priority': 'low',
-            'assignee': 'opung',
+            'assignee': 'agent-b',
             'created_at': '2026-12-05T00:00:00+00:00',
             'updated_at': '2026-12-05T00:00:00+00:00',
         })
@@ -60,7 +60,7 @@ class _Base(unittest.TestCase):
 
     # ── helpers ──────────────────────────────────────────────────────────────
 
-    def _insert_comments(self, count, created_at=None, author='opung'):
+    def _insert_comments(self, count, created_at=None, author='agent-b'):
         stamp = created_at or datetime.now(timezone.utc).isoformat()
         rows = [(self.task_id, f'note {i}', author, stamp) for i in range(count)]
         conn = sqlite3.connect(self.db.db_path)
@@ -79,7 +79,7 @@ class _Base(unittest.TestCase):
         tool.kanban_db = self.db
         try:
             return tool.execute(
-                {'id': 'opung', 'parent_id': '', 'is_super': True},
+                {'id': 'agent-b', 'parent_id': '', 'is_super': True},
                 {'task_id': self.task_id, 'content': content},
             )
         finally:

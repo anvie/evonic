@@ -870,7 +870,7 @@ class TestIdempotentApply:
         assert target.read_bytes() == applied_bytes
 
     def test_already_applied_patch_when_change_pre_exists(self, tmp_path):
-        """The opung case: the file already contains the inserted function."""
+        """The duplicate-apply case: the file already contains the inserted function."""
         target = tmp_path / 'evaluation.py'
         target.write_text(EXPECTED_FILE, encoding='utf-8')
 

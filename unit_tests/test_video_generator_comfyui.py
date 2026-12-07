@@ -533,7 +533,7 @@ def _reference_workflow():
             "class_type": "MiniMaxH3ReferenceToVideo",
             "inputs": {"prompt": ["2", 0], "ref_images.ref_image_0": ["11", 0]},
         },
-        "11": {"class_type": "LoadImage", "inputs": {"image": "Aksa Nuwaira.png"}},
+        "11": {"class_type": "LoadImage", "inputs": {"image": "reference.png"}},
     }
 
 
@@ -575,7 +575,7 @@ def test_comfyui_uploads_reference_image_and_appends_a_new_picture_slot(
     node = submitted["10"]["inputs"]
     # The administrator-wired character reference keeps slot 0 ...
     assert node["ref_images.ref_image_0"] == ["11", 0]
-    assert submitted["11"]["inputs"]["image"] == "Aksa Nuwaira.png"
+    assert submitted["11"]["inputs"]["image"] == "reference.png"
     # ... and the uploaded scene is appended as the next picture.
     appended_id = node["ref_images.ref_image_1"][0]
     assert submitted[appended_id]["class_type"] == "LoadImage"

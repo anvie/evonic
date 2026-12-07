@@ -37,7 +37,7 @@ OFFERED = ["bash", "monitor", "read_file"]
 # ── Detector: false claims ───────────────────────────────────────────────────
 
 @pytest.mark.parametrize("content,expected", [
-    # The exact wording AirMan2 produced, in Indonesian.
+    # The exact wording a reasoning model produced, in Indonesian.
     ("Tool `bash` tidak tersedia di turn ini, jadi saya belum bisa mengedit file.",
      ["bash"]),
     ("Tool `bash` dan `monitor` tidak tersedia di turn ini.",

@@ -3,7 +3,7 @@ Unit tests for the per-turn cap on pre-final interceptor injections (task #1011)
 
 Background: interceptors may reject the model's candidate final answer and force
 another loop iteration. Before the cap, a mis-tuned interceptor could reject the
-answer indefinitely (session airman2-3b2f3474: 52 consecutive rejections in one
+answer indefinitely (session 4f2a9c11: 52 consecutive rejections in one
 turn, 358 LLM calls for ~10 seconds of work).
 
 Covered here:

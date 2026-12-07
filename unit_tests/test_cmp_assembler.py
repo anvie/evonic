@@ -160,7 +160,7 @@ _IMAGE_ENTRY = {
 }
 _CAPTION_ENTRY = {
     'type': 'user', 'ts': 2126, 'session_id': 's',
-    'content': 'ada pembelian aset company PT. TNT seharga ini',
+    'content': 'ada pembelian aset company PT. CONTOH seharga ini',
 }
 
 

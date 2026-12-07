@@ -1,6 +1,6 @@
 """Primary/fallback flapping on deterministic request-shape errors (Kanban #933).
 
-Incident: agent `airman2` on a Gemini thinking model. Request #1 succeeded with
+Incident: agent `agent-a` on a Gemini thinking model. Request #1 succeeded with
 three tool calls; request #2 was rejected with HTTP 400 "Function call is
 missing a thought_signature in functionCall parts". The loop treated that as a
 transient primary failure, fell back to DeepSeek and persisted

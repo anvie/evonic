@@ -5,7 +5,7 @@ instruction enforceable.  It judges obedience once per tool *batch* and
 terminates the turn when the offending call persists across consecutive
 batches.
 
-These tests replay the recorded pattern from session ``airman2-3b2f3474``:
+These tests replay the recorded pattern from session ``4f2a9c11``:
 the agent alternated marker polls with ``kanban_add_comment`` bookkeeping.
 Under the old rule the comment batch counted as compliance, reset the
 counter, and the loop ran to ``max_tool_iterations`` (54 polls after the

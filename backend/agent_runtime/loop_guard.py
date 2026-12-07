@@ -21,7 +21,7 @@ comment, updating task state, loading a skill, remembering a fact, or
 attaching/detaching a monitor.  An agent that interleaves such calls with a
 polling loop is still looping, but the old rule counted each bookkeeping
 batch as compliance and reset the counter, so the loop was never terminated
-(observed in session ``airman2-3b2f3474``: poll, comment, poll, comment ...).
+(observed in session ``4f2a9c11``: poll, comment, poll, comment ...).
 A batch made up *entirely* of neutral tools is therefore skipped: it neither
 counts as offending nor resets ``offending_batches``, and it does not count
 as a judged batch.  Any batch that contains real work (build/test/edit, file

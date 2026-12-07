@@ -28,7 +28,7 @@ def _setup(db):
                      "provider": "sm-prov", "model_name": "deepseek-v4-flash",
                      "enabled": True, "is_default": True,
                      "context_window": 1000000})
-    db.create_agent({"id": "airman2", "name": "AirMan2",
+    db.create_agent({"id": "agent-c", "name": "Agent C",
                      "model_id": "claude-code/claude-sonnet-5-5",
                      "fallback_model_id": "custom/deepseek-v4-flash"})
 
@@ -40,7 +40,7 @@ def test_subagent_state_reports_inherited_model():
     _setup(db)
     # spawn() copies the parent row into the in-memory config, exactly like the
     # real sub-agent lifecycle.
-    sub_id = subagent_manager.spawn(db.get_agent("airman2"))
+    sub_id = subagent_manager.spawn(db.get_agent("agent-c"))
     try:
         c = _client()
 

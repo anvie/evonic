@@ -4,7 +4,7 @@ The old ``on_tool_executed`` branch for ``kanban_add_comment`` re-armed
 ``_progress_reminder_armed`` after every successful comment. Because the
 reminder asks the agent to *post a comment*, doing what the reminder asked
 immediately armed another reminder, and only a successful non-kanban tool could
-discharge it. In the ``airman2`` session (``airman2-3b2f3474``, archive_id 1415)
+discharge it. In the ``agent-a`` session (``session-4f2a9c11``)
 that produced 102 comments and 209 progress reminders in one turn.
 
 These tests pin the contract:

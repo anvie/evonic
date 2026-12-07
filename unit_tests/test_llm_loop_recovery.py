@@ -1184,7 +1184,7 @@ class TestProviderCalibratedBudget(unittest.TestCase):
 
 def _reasoning_only(reasoning, finish_reason='stop'):
     """A successful response carrying only reasoning_content — no answer text,
-    no tool calls (the shape that triggered the opung-d6b92821 incident)."""
+    no tool calls (the shape that triggered the session-7e3d5b02 incident)."""
     return {
         'success': True,
         'response': {'choices': [{
@@ -1292,7 +1292,7 @@ class TestReasoningFallbackGuard(unittest.TestCase):
 
     def test_reasoning_only_huge_stop_refused_and_recovered(self):
         """Incident regression: finish_reason=stop but a ~55k-char deliberation
-        (session opung-d6b92821) must be refused and recovered, not published."""
+        (session 7e3d5b02) must be refused and recovered, not published."""
         reasoning = 'deliberation ' * 5000  # ~60k chars, same shape as the incident
         llm = MagicMock()
         llm.chat_completion.side_effect = [

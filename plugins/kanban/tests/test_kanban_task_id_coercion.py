@@ -3,7 +3,7 @@ Regression tests: kanban skill tools must accept a numeric task_id.
 
 LLMs regularly emit ``task_id`` as a JSON number even though the schema says
 string.  The tools used to call ``.strip()`` on the raw argument, which raised
-``AttributeError: 'int' object has no attribute 'strip'``.  See the opung
+``AttributeError: 'int' object has no attribute 'strip'``.  See the agent-b
 session failure on task 947.
 """
 
@@ -60,13 +60,13 @@ class TestKanbanToolsAcceptNumericTaskId(unittest.TestCase):
             if hasattr(mod, "kanban_db"):
                 mod.kanban_db = self.db
 
-        self.agent = {"id": "opung", "parent_id": "", "is_super": True}
+        self.agent = {"id": "agent-b", "parent_id": "", "is_super": True}
         self.task = self.db.create({
             "title": "Numeric task id regression",
             "description": "created by test",
             "status": "pending",
             "priority": "low",
-            "assignee": "opung",
+            "assignee": "agent-b",
             "created_at": "2026-12-05T00:00:00+00:00",
             "updated_at": "2026-12-05T00:00:00+00:00",
         })
@@ -106,7 +106,7 @@ class TestKanbanToolsAcceptNumericTaskId(unittest.TestCase):
         self.assertEqual(result["task"]["id"], self.task_id)
 
     def test_get_comments_with_int_task_id(self):
-        self.db.add_comment(self.task_id, "existing", "opung")
+        self.db.add_comment(self.task_id, "existing", "agent-b")
         result = self._execute("kanban_get_comments", {"task_id": self.task_id})
         self.assertNotEqual(result["status"], "error", result)
 

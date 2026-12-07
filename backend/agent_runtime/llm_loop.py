@@ -137,7 +137,7 @@ _FALSE_UNAVAILABILITY_NUDGE_MAX = 2
 # ── Pre-final interceptor correction budget ──────────────────────────────────
 # Interceptors may reject the model's candidate final answer and force the loop
 # to run again. That guardrail has to be bounded, otherwise a mis-tuned
-# interceptor can reject forever. In session airman2-3b2f3474 a reminder
+# interceptor can reject forever. In session 4f2a9c11 a reminder
 # interceptor rejected 52 consecutive answers of a single turn (358 LLM calls
 # total for roughly ten seconds of real work).
 #
@@ -244,7 +244,7 @@ def _count_tokens(text: str) -> int:
 # like Qwen via llama.cpp that put the whole answer in reasoning_content.
 # Such answers are short chat replies. A deliberation that runs to tens of
 # thousands of characters is chain-of-thought, not an answer: in session
-# opung-d6b92821 a 55,503-char thinking block (finish_reason=stop, 15,972 of
+# 7e3d5b02 a 55,503-char thinking block (finish_reason=stop, 15,972 of
 # 16,384 completion tokens spent deliberating) was published verbatim as the
 # final response. Refuse promotion when the generation was truncated or the
 # reasoning is far above a sane answer size; the turn is then recovered

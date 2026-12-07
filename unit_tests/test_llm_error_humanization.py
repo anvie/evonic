@@ -1,6 +1,6 @@
 """Error taxonomy: output-budget exhaustion must never read as "conversation too long".
 
-Incident (`siwa_organizer_3-97f91d72`): a reasoning model burned its whole output
+Incident (`session-9c4e1f60`): a reasoning model burned its whole output
 budget on chain-of-thought.  The client reported `error_type=generation_timeout`
 with a detail containing the literal substring ``max_tokens`` and the old
 substring heuristic turned that into "Conversation is too long for this model",
