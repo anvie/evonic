@@ -519,7 +519,8 @@ def _notify_agent(agent_id: str, task: dict, channel_type: str, sdk=None, force:
         {'success': True} on success, or {'success': False, 'reason': <str>} on failure.
         Reasons: 'busy' (agent working on another task), 'no_skill' (missing kanban skill),
                  'no_session' (no active channel session), 'deduplicated' (duplicate notification),
-                  'delayed' (task created within delay window).
+                  'delayed' (task created within delay window), 'paused' (board-wide pause),
+                  or the notifier's own reason ('no_route', 'error', ...) when delivery fails.
 
     Args:
         force: If True, bypass the busy guard and override any pending task state.
@@ -698,8 +699,12 @@ def _notify_agent(agent_id: str, task: dict, channel_type: str, sdk=None, force:
         return {'success': False, 'reason': 'deduplicated'}
     else:
         _release_pending(resolved, task_id)
-        _log(f'Failed to notify agent {agent_id}: {result.get("reason")}', 'error', sdk)
-        return {'success': False, 'reason': 'no_session'}
+        # Report the reason the notifier gave (e.g. 'no_route' while shutting down)
+        # instead of flattening every failure to 'no_session': callers such as the
+        # batch-assign route need to tell a deferred delivery from a dead one.
+        failure_reason = result.get('reason') or 'no_session'
+        _log(f'Failed to notify agent {agent_id}: {failure_reason}', 'error', sdk)
+        return {'success': False, 'reason': failure_reason}
 
 def _pre_set_execute_mode(agent_id: str, task: dict, sdk=None,
                           session_id: Optional[str] = None) -> bool:
@@ -1254,6 +1259,11 @@ def _scan_and_notify(sdk=None) -> dict:
     priority_order = {'high': 0, 'medium': 1, 'low': 2}
     tasks.sort(key=lambda t: (priority_order.get(t.get('priority', 'low'), 3), t.get('id', 0)))
 
+    # One delivery attempt per agent per pass. A successful notification makes the
+    # agent busy, but a *failed* one releases its pending state, so without this
+    # set a single pass could push several [System/Task] messages at the same agent.
+    attempted_agents: set = set()
+
     for task in tasks:
         if task.get('status') != 'todo':
             continue
@@ -1319,6 +1329,23 @@ def _scan_and_notify(sdk=None) -> dict:
             })
             continue
 
+        if assignee in attempted_agents:
+            # Already tried this agent in this pass; the next scan retries it.
+            _log(
+                f'Task {task_id}: agent {assignee} was already notified/attempted in '
+                f'this scan, deferring until the next one',
+                'info', sdk,
+            )
+            results['details'].append({
+                'task_id': task_id,
+                'title': title,
+                'agent_id': assignee,
+                'success': False,
+                'reason': 'agent_already_notified',
+            })
+            continue
+
+        attempted_agents.add(assignee)
         notify_result = _notify_agent(assignee, task, channel_type, sdk)
         if notify_result.get('success'):
             results['notified'] += 1
@@ -1365,6 +1392,10 @@ def _scan_comments_for_followup(sdk=None):
     except Exception:
         return
 
+    # Agents whose follow-up delivery already failed in this pass; a later task of
+    # the same agent would fail the same way, so leave it to the next scan.
+    failed_agents: set = set()
+
     for task in tasks:
         if task.get('status') != 'done':
             continue
@@ -1399,6 +1430,14 @@ def _scan_comments_for_followup(sdk=None):
             _log(
                 f'Agent {assignee} is busy with task {busy_task_id}, '
                 f'deferring comment follow-up on task {task_id} until it is free',
+                'info', sdk,
+            )
+            continue
+
+        if assignee in failed_agents:
+            _log(
+                f'Agent {assignee} could not be notified earlier in this scan, '
+                f'deferring comment follow-up on task {task_id} to the next one',
                 'info', sdk,
             )
             continue
@@ -1488,6 +1527,7 @@ def _scan_comments_for_followup(sdk=None):
             # Un-consume the comments so a later scan can retry.  The task stays
             # reopened on purpose: an in-progress task whose agent was never
             # notified is what the stale-task scan exists to pick up.
+            failed_agents.add(assignee)
             for comment_id in comment_ids:
                 _classified_comments.discard(comment_id)
 
