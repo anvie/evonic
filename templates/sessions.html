@@ -1662,6 +1662,8 @@ function connectSessionStream(sessionId, afterSeq = 0) {
             }
             // If alreadyRendered is true: POST handler already rendered + set _pendingSlashResponse.
             // Leave _pendingSlashResponse set for a later history refresh.
+            // Clear any lingering "Queued" badge from the slash-command echo.
+            chatUI.markQueuedAsDelivered();
             return;
         }
 
@@ -2158,7 +2160,8 @@ async function doSendReply() {
     // a message injected into an existing turn remains queued instead.
     const wasActiveTurn = _sessionTurn.phase === 'active';
     const optimisticThinkingId = wasActiveTurn ? null : _beginSessionTurn(null, $msgEl);
-    if (wasActiveTurn) chatUI.markLastUserBubbleQueued($msgEl);
+    // Slash commands are executed inline by the backend — never mark them queued.
+    if (wasActiveTurn && !text.trim().startsWith('/')) chatUI.markLastUserBubbleQueued($msgEl);
     // Clear input and file preview immediately so the UI feels responsive
     $input.val('');
     // Reset textarea height — jQuery val('') doesn't fire the oninput handler

@@ -8553,6 +8553,8 @@ async function sendChat() {
                     _seenRealtimeMessages.add(responseKey);
                 }
             }
+            // Clear any lingering "Queued" badge from the slash-command echo.
+            chatUI.markQueuedAsDelivered();
             chatUI.scrollToBottom();
         } else {
             // Non-buffered success: agent responded immediately.

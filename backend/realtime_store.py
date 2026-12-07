@@ -820,6 +820,24 @@ def should_notify_sidebar(data: dict) -> bool:
         return True
 
 
+# Internal runtime events that are genuinely part of a turn and therefore
+# inherit the session's current turn id when the caller supplies none. Every
+# other event (message echoes, state snapshots, approvals, busy flags, ...)
+# must NOT be stamped with a turn id: the chat UI paints every role=user event
+# carrying a turn id as "Queued", which would wrongly flag slash commands,
+# injections, and nudges that are consumed immediately instead of queued.
+_TURN_SCOPED_EVENTS = frozenset({
+    'turn_begin',
+    'llm_thinking',
+    'tool_call_started',
+    'tool_executed',
+    'llm_response_chunk',
+    'turn_complete',
+    'llm_retry',
+    'llm_fallback',
+})
+
+
 def record_internal_event(event_name: str, data: dict) -> list[int]:
     """Normalize one raw runtime event into durable public SSE events."""
     session_id = data.get('session_id') or None
@@ -960,10 +978,20 @@ def record_internal_event(event_name: str, data: dict) -> list[int]:
 
     if not specs:
         return []
-    turn_id = (
-        data.get('turn_id') if 'turn_id' in data
-        else (realtime_store.current_turn_id(session_id) if session_id else None)
-    )
+    # A slash-command turn_complete is executed inline, not as part of the
+    # session's running turn, so it must not inherit that turn's id either.
+    _turn_scoped = event_name in _TURN_SCOPED_EVENTS
+    if event_name == 'turn_complete' and data.get('slash_command'):
+        _turn_scoped = False
+    if 'turn_id' in data:
+        # Callers that want a specific turn id — or explicitly suppress it with
+        # None (goal_runtime nudges, slash-command echoes) — win over the
+        # auto-attach below.
+        turn_id = data.get('turn_id')
+    elif _turn_scoped and session_id:
+        turn_id = realtime_store.current_turn_id(session_id)
+    else:
+        turn_id = None
     ids = []
     for channel, public_name, payload in specs:
         ids.append(realtime_store.publish(

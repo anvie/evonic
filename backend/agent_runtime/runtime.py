@@ -1588,12 +1588,16 @@ class AgentRuntime:
                 _cl.append({'type': 'user', 'session_id': session_id, 'content': message,
                              'sender_id': external_user_id,
                              'metadata': command_meta, 'message_id': message_id})
+                # Explicit ``None``: the UI paints every ``role=user`` event that
+                # carries a turn id as "Queued", but a suppressed slash command is
+                # consumed inline — it is not waiting in a queue.
                 event_stream.emit('message_received', {
                     'agent_id': agent_id, 'session_id': session_id,
                     'external_user_id': external_user_id, 'channel_id': channel_id,
                     'message': message, 'message_id': message_id,
                     'client_message_id': command_meta.get('client_message_id'),
                     'metadata': command_meta, 'role': 'user',
+                    'turn_id': None,
                 })
                 self._prefetcher.invalidate(session_id)
                 return {
@@ -1623,12 +1627,14 @@ class AgentRuntime:
                             'content': original_message,
                             'sender_id': external_user_id,
                             'metadata': command_meta, 'message_id': audit_id})
+                # Audit-only echo: consumed inline by the running turn, never queued.
                 event_stream.emit('message_received', {
                     'agent_id': agent_id, 'session_id': session_id,
                     'external_user_id': external_user_id, 'channel_id': channel_id,
                     'message': original_message, 'message_id': audit_id,
                     'client_message_id': command_meta.get('client_message_id'),
                     'metadata': command_meta, 'role': 'user',
+                    'turn_id': None,
                 })
                 self._prefetcher.invalidate(session_id)
                 # Falls through to normal processing with the translated event.
@@ -1654,18 +1660,22 @@ class AgentRuntime:
                              'metadata': command_meta, 'message_id': message_id})
                 _cl.append({'type': 'system', 'session_id': session_id, 'content': response,
                              'metadata': {'slash_command': True}, 'message_id': response_id})
+                # Echo + response are consumed inline by the slash-command path —
+                # explicit ``None`` keeps the UI from painting them as "Queued".
                 event_stream.emit('message_received', {
                     'agent_id': agent_id, 'session_id': session_id,
                     'external_user_id': external_user_id, 'channel_id': channel_id,
                     'message': message, 'message_id': message_id,
                     'client_message_id': command_meta.get('client_message_id'),
                     'metadata': command_meta, 'role': 'user',
+                    'turn_id': None,
                 })
                 event_stream.emit('message_received', {
                     'agent_id': agent_id, 'session_id': session_id,
                     'external_user_id': external_user_id, 'channel_id': channel_id,
                     'message': response, 'message_id': response_id,
                     'metadata': {'slash_command': True}, 'role': 'assistant',
+                    'turn_id': None,
                 })
                 # Signal the client to clear the chat UI when the clear command was used
                 extra = {"clear_ui": True} if cmd_name == "clear" else {}
@@ -3539,12 +3549,14 @@ class AgentRuntime:
                 chatlog_manager.get(agent_id, session_id).append(
                     {'type': 'user', 'session_id': session_id, 'content': text,
                      'metadata': command_meta, 'message_id': message_id})
+                # Suppressed command: echo + done are inline, never queued.
                 event_stream.emit('message_received', {
                     'agent_id': agent_id, 'session_id': session_id,
                     'external_user_id': external_user_id, 'channel_id': channel_id,
                     'message': text, 'message_id': message_id,
                     'client_message_id': command_meta.get('client_message_id'),
                     'metadata': command_meta, 'role': 'user',
+                    'turn_id': None,
                 })
                 agent = db.get_agent(agent_id)
                 event_stream.emit('turn_complete', {
@@ -3559,6 +3571,7 @@ class AgentRuntime:
                     'thinking_duration': 0.0,
                     'slash_command': True,
                     'message_id': message_id,
+                    'turn_id': None,
                 })
                 self._prefetcher.invalidate(session_id)
                 return True
@@ -3575,12 +3588,14 @@ class AgentRuntime:
                 chatlog_manager.get(agent_id, session_id).append(
                     {"type": "user", "session_id": session_id, "content": text,
                      "metadata": command_meta, "message_id": audit_id})
+                # Audit-only echo: consumed inline by the running turn, never queued.
                 event_stream.emit("message_received", {
                     "agent_id": agent_id, "session_id": session_id,
                     "external_user_id": external_user_id, "channel_id": channel_id,
                     "message": text, "message_id": audit_id,
                     "client_message_id": command_meta.get("client_message_id"),
                     "metadata": command_meta, "role": "user",
+                    "turn_id": None,
                 })
                 self._prefetcher.invalidate(session_id)
                 text = str(response)
@@ -3603,12 +3618,15 @@ class AgentRuntime:
                             'metadata': command_meta, 'message_id': message_id})
                 _cl.append({'type': 'system', 'session_id': session_id, 'content': response,
                             'metadata': {'slash_command': True}, 'message_id': response_id})
+                # Echo + done are consumed inline by the slash-command path —
+                # explicit ``None`` keeps the UI from painting them as "Queued".
                 event_stream.emit('message_received', {
                     'agent_id': agent_id, 'session_id': session_id,
                     'external_user_id': external_user_id, 'channel_id': channel_id,
                     'message': text, 'message_id': message_id,
                     'client_message_id': command_meta.get('client_message_id'),
                     'metadata': command_meta, 'role': 'user',
+                    'turn_id': None,
                 })
                 agent = db.get_agent(agent_id)
                 # Check for any attachments created by the handler (e.g. /dump)
@@ -3643,6 +3661,7 @@ class AgentRuntime:
                     'slash_command': True,
                     'attachment_info': attachment_info,
                     'message_id': response_id,
+                    'turn_id': None,
                 })
                 self._prefetcher.invalidate(session_id)
                 return response  # return response text so caller can include it in API response
