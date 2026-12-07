@@ -964,6 +964,12 @@ class LLMClient:
             if status["logged_in"]:
                 return {"success": True, "message": f"Claude Code CLI {status['version']} ready"}
             return {"success": False, "error": status["error"]}
+        if self.api_format == "agy_cli":
+            from backend.provider.agy_cli import get_status
+            status = get_status(force=True)
+            if status["logged_in"]:
+                return {"success": True, "message": f"Antigravity CLI {status['version']} ready"}
+            return {"success": False, "error": status["error"]}
         try:
             if self.api_format == "ollama":
                 models_url = f"{self.base_url}/tags"
@@ -1096,15 +1102,18 @@ class LLMClient:
             "success": True,
         }
 
-    def _claude_cli_chat_completion(
+    def _cli_chat_completion(
         self,
         messages: List[Dict[str, Any]],
         tools: Optional[List[Dict[str, Any]]] = None,
         log_file: Optional[str] = None,
         tool_choice: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Run the completion through the official ``claude -p`` CLI."""
-        from backend.provider.claude_cli import send_request
+        """Run the completion through an official local CLI (``claude`` or ``agy``)."""
+        if self.api_format == "agy_cli":
+            from backend.provider.agy_cli import send_request
+        else:
+            from backend.provider.claude_cli import send_request
 
         result = send_request(
             model=self.model,
@@ -1136,7 +1145,7 @@ class LLMClient:
         from backend.llm_usage_events import record_llm_usage
         record_llm_usage(
             model=self.model,
-            provider=self.provider or "claude-code",
+            provider=self.provider or ("antigravity" if self.api_format == "agy_cli" else "claude-code"),
             prompt_tokens=usage["prompt_tokens"],
             completion_tokens=usage["completion_tokens"],
             total_tokens=usage["total_tokens"],
@@ -1350,8 +1359,8 @@ class LLMClient:
         # so keep only the fields this target owns (Kanban #932).
         provider_messages = strip_foreign_tool_call_extensions(
             provider_messages, self.tool_call_extension_family())
-        if self.api_format == "claude_cli":
-            return self._claude_cli_chat_completion(
+        if self.api_format in ("claude_cli", "agy_cli"):
+            return self._cli_chat_completion(
                 provider_messages, tools, log_file, tool_choice)
 
         # The persisted versioned adapter is authoritative. Legacy api_format is

@@ -16,6 +16,9 @@ def _sanitize(provider: Dict[str, Any]) -> Dict[str, Any]:
     if provider.get("api_format") == "claude_cli":
         from backend.provider.claude_cli import get_status
         provider["credential_configured"] = get_status()["logged_in"]
+    elif provider.get("api_format") == "agy_cli":
+        from backend.provider.agy_cli import get_status
+        provider["credential_configured"] = get_status()["logged_in"]
     else:
         provider["credential_configured"] = bool(provider.get("api_key"))
     for key in _SENSITIVE_KEYS:
@@ -142,6 +145,14 @@ def api_fetch_provider_models(provider_id):
         models = [dict(m, already_added=m["id"] in existing) for m in KNOWN_MODELS]
         return jsonify({"success": True, "models": models, "total": len(models)})
 
+    if provider.get("api_format") == "agy_cli":
+        from backend.provider.agy_cli import get_status, list_models
+        if not get_status()["logged_in"]:
+            return jsonify({"success": False, "error": "Not connected. Run `agy` and sign in first."}), 401
+        existing = {m["model_name"] for m in db.get_models_by_provider(provider_id)}
+        models = [dict(m, already_added=m["id"] in existing) for m in list_models()]
+        return jsonify({"success": True, "models": models, "total": len(models)})
+
     adapter, base_url = _provider_adapter(provider)
     if adapter is None or not base_url:
         return jsonify({"success": False, "error": "Provider has an invalid endpoint or adapter configuration"}), 400
@@ -229,6 +240,12 @@ def api_test_provider(provider_id):
         status = get_status(force=True)
         if status["logged_in"]:
             return jsonify({"success": True, "message": f"Claude Code CLI {status['version']} ready"})
+        return jsonify({"success": False, "error": status["error"]})
+    if provider.get("api_format") == "agy_cli":
+        from backend.provider.agy_cli import get_status
+        status = get_status(force=True)
+        if status["logged_in"]:
+            return jsonify({"success": True, "message": f"Antigravity CLI {status['version']} ready"})
         return jsonify({"success": False, "error": status["error"]})
 
     adapter, base_url = _provider_adapter(provider)
