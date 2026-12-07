@@ -253,10 +253,14 @@ def test_executed_without_agent_id_is_ignored():
     _executed('bash', agent='')
 
 
-def test_executed_comment_arms_the_progress_reminder():
+def test_executed_comment_discharges_the_progress_reminder():
+    # A successful comment is the acknowledgement the reminder asks for, so it
+    # must clear the flag rather than arm another reminder (task #1013).
+    key = handler._k(AGENT, SESS)
+    handler._progress_reminder_armed[key] = True
     _executed('kanban_add_comment', {'status': 'success'})
 
-    assert handler._progress_reminder_armed[handler._k(AGENT, SESS)] is True
+    assert handler._progress_reminder_armed[key] is False
 
 
 def test_executed_status_changes_drive_the_state_machine():

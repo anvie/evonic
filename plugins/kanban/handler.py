@@ -2651,7 +2651,11 @@ def on_tool_executed(event, sdk):
     # Flash the title of the task this session is working on (throttled inside).
     _emit_task_activity(agent_id, tool_name, session_id=session_id)
 
-    # ── kanban_add_comment: re-arm progress reminder ──────────────────────────
+    # ── kanban_add_comment: discharge progress reminder ───────────────────────
+    # A successful comment IS the acknowledgement the reminder asks for, so it
+    # must clear the flag, never re-arm it. Re-arming here made every comment
+    # the fuel for another reminder and kept the agent looping (task #1013).
+    # The early return also keeps comments out of the generic arming path below.
     if tool_name == 'kanban_add_comment':
         result = event.get('tool_result', {})
         if isinstance(result, str):
@@ -2661,7 +2665,7 @@ def on_tool_executed(event, sdk):
                 pass
         if isinstance(result, dict) and result.get('status') == 'success':
             with _state_lock:
-                _progress_reminder_armed[key] = True
+                _progress_reminder_armed[key] = False
         return
 
     # ── kanban_update_status: update workflow state ───────────────────────────
