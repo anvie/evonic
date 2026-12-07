@@ -201,6 +201,7 @@ from backend.agent_runtime.context_epoch import apply_epoch_aware_injections
 from backend.agent_runtime.loop_guard import (
     PostForceStopSupervisor,
     POST_FORCE_STOP_MAX_BATCHES,
+    POST_FORCE_STOP_REARM_BATCHES,
 )
 from backend.agent_runtime.quality_monitor import (
     QualityMonitor,
@@ -817,14 +818,20 @@ def run_tool_loop(agent: Dict[str, Any],
     _force_stop_injected = False     # True after first force-stop injection
     # Sliding-window tool+args loop detector (window=10, threshold=5)
     _tool_call_window: collections.deque = collections.deque(maxlen=10)
-    _tool_args_force_stop_injected: bool = False
+    _tool_args_force_stop_injected: bool = False   # a force-stop is in effect
     _any_force_stop_injected: bool = False
     # Post-force-stop supervision, judged once per tool BATCH. Individual calls
     # are not counted: a parallel batch issues 2-4 calls per round, and an agent
     # that obeys the stop and starts doing real work must not be killed for it.
-    _post_force_stop_supervisor = PostForceStopSupervisor(POST_FORCE_STOP_MAX_BATCHES)
+    # Neutral (bookkeeping-only) batches are skipped by the supervisor, and a
+    # second force-stop becomes injectable once the loop judges
+    # POST_FORCE_STOP_REARM_BATCHES batches, so a resumed loop is warned again.
+    _post_force_stop_supervisor = PostForceStopSupervisor(
+        POST_FORCE_STOP_MAX_BATCHES, POST_FORCE_STOP_REARM_BATCHES)
     # Keys of the tool calls in the batch currently being processed.
     _batch_tool_keys: list = []
+    # Tool names of the same batch (neutral-batch classification).
+    _batch_tool_names: list = []
     # Continuation-nudge tracker
     _continuation_nudge_count: int = 0
     _last_nudged_content: Optional[str] = None  # content of the message that triggered a nudge
@@ -3052,6 +3059,7 @@ def run_tool_loop(agent: Dict[str, Any],
         _tool_records = []       # [(tc, fn_name, args, pt)]
         _parallel_indices = set()
         _batch_tool_keys = []    # keys of THIS batch, for post-force-stop judging
+        _batch_tool_names = []   # tool names of THIS batch (neutral detection)
 
         for tc_idx, tc in enumerate(tool_calls):
             fn_name = tc['function']['name']
@@ -3201,6 +3209,7 @@ def run_tool_loop(agent: Dict[str, Any],
                 _tool_call_key = f"{fn_name}|"
                 _tool_call_window.append(_tool_call_key)
                 _batch_tool_keys.append(_tool_call_key)
+                _batch_tool_names.append(fn_name)
                 continue
 
             # --- Obtain tool_result ---
@@ -3726,8 +3735,13 @@ def run_tool_loop(agent: Dict[str, Any],
             _tool_call_key = f"{fn_name}|{json.dumps(args, sort_keys=True, default=str)}"
             _tool_call_window.append(_tool_call_key)
             _batch_tool_keys.append(_tool_call_key)
+            _batch_tool_names.append(fn_name)
 
-            if _tool_call_window.count(_tool_call_key) >= 5 and not _tool_args_force_stop_injected:
+            # Re-injectable rather than once-per-turn: after a force-stop the
+            # supervisor requires POST_FORCE_STOP_REARM_BATCHES judged batches
+            # before permitting another instruction (see loop_guard).
+            if (_tool_call_window.count(_tool_call_key) >= 5
+                    and _post_force_stop_supervisor.should_inject_force_stop()):
                 _logger.warning("Loop detected (%d/10 calls in window: %s) — injecting force-stop",
                                _tool_call_window.count(_tool_call_key), fn_name)
                 _qm_loop_msg = _qm_check_loop(
@@ -3775,11 +3789,14 @@ def run_tool_loop(agent: Dict[str, Any],
         # agent that starts doing real work is never terminated for it.
         # `repeated_keys` keeps the old protection for a loop that simply moved
         # to a different tool+args after the stop.
+        # `_batch_tool_names` lets the supervisor skip all-bookkeeping batches,
+        # which would otherwise launder the loop by resetting the counter.
         _repeated_keys = {
             _k for _k in set(_batch_tool_keys)
             if _tool_call_window.count(_k) >= 5
         }
-        if _post_force_stop_supervisor.evaluate_batch(_batch_tool_keys, _repeated_keys):
+        if _post_force_stop_supervisor.evaluate_batch(
+                _batch_tool_keys, _repeated_keys, _batch_tool_names):
             _logger.error("LLM still calling tools after force-stop — hard terminating (%s)",
                           _post_force_stop_supervisor.describe())
             error_msg = "LLM Error: Agent continued calling tools after loop-detection force-stop. Terminated."
