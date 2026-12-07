@@ -177,6 +177,24 @@ def _emit(event_name, task):
         pass
 
 
+# Outcomes of a notification attempt, as reported by POST /api/kanban/agent/assign.
+# ``deferred`` means the task stays queued and the periodic scan will retry it;
+# ``skipped`` means retrying would be pointless (no kanban skill, duplicate);
+# ``failed`` means the attempt died (no session, schedule error) and the scan is
+# the only thing that will retry it.
+_DEFERRED_NOTIFY_REASONS = {'busy', 'delayed', 'paused'}
+_SKIPPED_NOTIFY_REASONS = {'deduplicated', 'no_skill'}
+
+
+def _notify_failure_status(reason: str) -> str:
+    """Map a ``_notify_agent`` failure reason to a batch-assign result status."""
+    if reason in _DEFERRED_NOTIFY_REASONS:
+        return 'deferred'
+    if reason in _SKIPPED_NOTIFY_REASONS:
+        return 'skipped'
+    return 'failed'
+
+
 def _enhance_completion(messages):
     """Run Kanban enhancement with the global default model and its fallback."""
     from backend.llm_client import LLMClient, get_llm_client
@@ -1146,11 +1164,23 @@ def create_blueprint():
 
     @bp.route('/api/kanban/agent/assign', methods=['POST'])
     def kanban_agent_assign():
-        """Confirm batch assignment of tasks to agents, then notify each agent."""
+        """Confirm batch assignment of tasks to agents, then notify each agent.
+
+        One agent receives at most ONE task notification per request. A batch that
+        hands several tasks to the same agent would otherwise interrupt that agent
+        with several [System/Task] messages at once. Every further task for the
+        same agent, and every task whose notification could not be delivered, is
+        reported as ``deferred``: it keeps its new assignee and stays in ``todo``,
+        so the periodic scan delivers it on its own once the agent is free.
+
+        Each item's outcome is returned in ``results`` (``notified``, ``deferred``,
+        ``skipped``, ``failed``, ``rejected``) with the reason, so a partially
+        delivered batch is never reported as a plain success.
+        """
         try:
             from .handler import _load_config, _notify_agent
 
-            data = request.get_json()
+            data = request.get_json(silent=True)
             if not data or 'assignments' not in data:
                 return jsonify({'error': 'assignments field required'}), 400
 
@@ -1161,35 +1191,86 @@ def create_blueprint():
             config = _load_config()
             channel_type = config.get('CHANNEL_TYPE', 'telegram')
             now = _now()
-            assigned_count = 0
 
             from models.db import db as main_db
 
+            # Collapse duplicate task ids first (the last assignment wins), so a
+            # task is never written or notified twice within one request.
+            ordered_keys = []
+            chosen = {}
             for item in assignments:
+                if not isinstance(item, dict):
+                    continue
                 task_id = item.get('task_id')
-                agent_id = item.get('agent_id', '').strip()
+                agent_id = (item.get('agent_id') or '').strip()
                 if not task_id or not agent_id:
                     continue
+                key = str(task_id)
+                if key not in chosen:
+                    ordered_keys.append(key)
+                chosen[key] = (task_id, agent_id)
+
+            results = []
+            notified_agents = set()
+            assigned_count = 0
+            notified_count = 0
+
+            for key in ordered_keys:
+                task_id, agent_id = chosen[key]
 
                 # Validate agent exists
                 if not main_db.get_agent(agent_id):
+                    results.append({'task_id': task_id, 'agent_id': agent_id,
+                                    'status': 'rejected', 'reason': 'unknown_agent'})
                     continue
 
                 task = kanban_db.get(task_id)
                 if not task:
+                    results.append({'task_id': task_id, 'agent_id': agent_id,
+                                    'status': 'rejected', 'reason': 'not_found'})
                     continue
 
                 updated = kanban_db.update(task_id, {'assignee': agent_id, 'updated_at': now})
-                if updated:
-                    kanban_db.log_task_updated(task_id, f'assignee: {task.get("assignee")} → {agent_id}')
-                    _emit('kanban_task_updated', updated)
-                    try:
-                        _notify_agent(agent_id, updated, channel_type)
-                    except Exception:
-                        pass
-                    assigned_count += 1
+                if not updated:
+                    results.append({'task_id': task_id, 'agent_id': agent_id,
+                                    'status': 'rejected', 'reason': 'update_failed'})
+                    continue
 
-            return jsonify({'success': True, 'assigned': assigned_count})
+                kanban_db.log_task_updated(task_id, f'assignee: {task.get("assignee")} → {agent_id}')
+                _emit('kanban_task_updated', updated)
+                assigned_count += 1
+
+                # At most one delivery attempt per agent per request. The attempt
+                # is recorded even when it fails, so a second task can never slip
+                # through to the same agent in the same batch.
+                if agent_id in notified_agents:
+                    results.append({'task_id': task_id, 'agent_id': agent_id,
+                                    'status': 'deferred', 'reason': 'agent_already_notified'})
+                    continue
+                notified_agents.add(agent_id)
+
+                try:
+                    notify_result = _notify_agent(agent_id, updated, channel_type) or {}
+                except Exception as exc:  # one agent must never break the batch
+                    notify_result = {'success': False, 'reason': f'error: {exc}'}
+
+                if notify_result.get('success'):
+                    notified_count += 1
+                    results.append({'task_id': task_id, 'agent_id': agent_id,
+                                    'status': 'notified'})
+                    continue
+
+                reason = notify_result.get('reason') or 'unknown'
+                results.append({'task_id': task_id, 'agent_id': agent_id,
+                                'status': _notify_failure_status(reason),
+                                'reason': reason})
+
+            return jsonify({
+                'success': True,
+                'assigned': assigned_count,
+                'notified': notified_count,
+                'results': results,
+            })
         except Exception as e:
             return jsonify({'error': str(e)}), 500
 

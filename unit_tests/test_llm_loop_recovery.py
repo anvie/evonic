@@ -1176,3 +1176,193 @@ class TestProviderCalibratedBudget(unittest.TestCase):
         budget, sent, _ = self._run('other-model')
         self.assertEqual(budget['stage'], 'initial')
         self.assertEqual(budget['estimated_tokens'], budget['local_tokens'])
+
+
+# ---------------------------------------------------------------------------
+# Tests: reasoning-fallback guard (Kanban #995)
+# ---------------------------------------------------------------------------
+
+def _reasoning_only(reasoning, finish_reason='stop'):
+    """A successful response carrying only reasoning_content — no answer text,
+    no tool calls (the shape that triggered the opung-d6b92821 incident)."""
+    return {
+        'success': True,
+        'response': {'choices': [{
+            'message': {'content': '', 'tool_calls': None,
+                        'reasoning_content': reasoning},
+            'finish_reason': finish_reason,
+        }]},
+        'duration_ms': 10,
+    }
+
+
+class TestReasoningFallbackGuard(unittest.TestCase):
+    """Kanban #995: a reasoning-only turn must never be published as the final
+    response when the text is raw chain-of-thought (truncated or huge). The
+    legitimate case — a normal stop whose answer sits in reasoning_content —
+    must still be promoted."""
+
+    def _make_agent_context(self):
+        return {'user_id': 'u1', 'channel_id': 'ch1', 'is_super': False, 'agent_state': None}
+
+    def _make_agent(self, agent_id='test_agent'):
+        return {
+            'id': agent_id,
+            'name': 'Test',
+            'model': None,
+            'send_intermediate_responses': False,
+            'summarize_threshold': 0,
+        }
+
+    def _run_tool_loop(self, llm, messages, session_id, tools=None, tool_registry=None):
+        """Run run_tool_loop with patched db/tool_registry/LLMClient/event_stream."""
+        run_tool_loop = _llm_loop_mod.run_tool_loop
+        mock_db = MagicMock()
+        mock_db.get_setting.side_effect = lambda key, default=None: default or '0'
+        mock_db.add_chat_message.return_value = None
+        mock_db.upsert_agent_state.return_value = None
+        mock_db.get_agent_default_model.return_value = None
+        # No model row -> agent_model_config stays None -> _thinking_budget=0.
+        # This mirrors the incident (no per-model thinking cap configured) so
+        # the thinking-budget-abort path does not preempt the recovery we test.
+        mock_db.get_agent_model.return_value = None
+        mock_tr = tool_registry or MagicMock()
+        if tool_registry is None:
+            mock_tr.get_builtin_executor.return_value = lambda n, a: None
+            mock_tr.get_real_executor.return_value = lambda n, a: None
+        import backend.event_stream as _es_mod
+        with patch.object(_llm_loop_mod, 'db', mock_db), \
+             patch.object(_llm_loop_mod, 'tool_registry', mock_tr), \
+             patch.object(_es_mod, 'event_stream', MagicMock()), \
+             patch.object(_llm_loop_mod, 'LLMClient', return_value=llm), \
+             patch.object(_llm_loop_mod, 'llm_client', llm):
+            return run_tool_loop(
+                agent=self._make_agent(),
+                agent_context=self._make_agent_context(),
+                messages=messages,
+                tools=tools or [],
+                session_id=session_id,
+                llm_lock=threading.Lock(),
+                stop_event=threading.Event(),
+                session_skill_mds={},
+                session_skill_tools={},
+                llm_log_path=None,
+            )
+
+    # -- direct unit tests of the guard helper --
+
+    def test_helper_refuses_length_truncated(self):
+        self.assertFalse(_llm_loop_mod._reasoning_fallback_safe('some reasoning', 'length'))
+
+    def test_helper_allows_normal_stop_short_answer(self):
+        self.assertTrue(_llm_loop_mod._reasoning_fallback_safe('The answer is 42.', 'stop'))
+
+    def test_helper_refuses_huge_reasoning(self):
+        huge = 'x' * (_llm_loop_mod._MAX_PROMOTABLE_REASONING_CHARS + 1)
+        self.assertFalse(_llm_loop_mod._reasoning_fallback_safe(huge, 'stop'))
+
+    def test_helper_refuses_empty(self):
+        self.assertFalse(_llm_loop_mod._reasoning_fallback_safe('', 'stop'))
+        self.assertFalse(_llm_loop_mod._reasoning_fallback_safe('   ', 'stop'))
+
+    # -- end-to-end through run_tool_loop --
+
+    def test_reasoning_only_length_truncated_not_final(self):
+        """(a) finish_reason=length reasoning-only must NOT become final; the
+        turn recovers via the stop-deliberating nudge and the next real answer
+        is published."""
+        reasoning = 'Let me think about this for a while...'
+        llm = MagicMock()
+        llm.chat_completion.side_effect = [
+            _reasoning_only(reasoning, finish_reason='length'),
+            _ok('Here is my answer.'),
+        ]
+        messages = [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'go'}]
+        result, _, _ = self._run_tool_loop(llm, messages, 'sess_rf_len')
+        self.assertEqual(llm.chat_completion.call_count, 2)
+        self.assertEqual(result, 'Here is my answer.')
+        self.assertNotIn(reasoning, result)
+        # The retry used the specific stop-deliberating nudge (not the generic
+        # empty-response sentinel). run_tool_loop rebinds `messages` internally,
+        # so inspect the request the second call actually received.
+        second_call_messages = llm.chat_completion.call_args_list[1].kwargs.get('messages', [])
+        self.assertTrue(any(
+            m.get('role') == 'user' and m.get('content') == _llm_loop_mod._REASONING_ONLY_NUDGE
+            for m in second_call_messages))
+
+    def test_reasoning_only_huge_stop_refused_and_recovered(self):
+        """Incident regression: finish_reason=stop but a ~55k-char deliberation
+        (session opung-d6b92821) must be refused and recovered, not published."""
+        reasoning = 'deliberation ' * 5000  # ~60k chars, same shape as the incident
+        llm = MagicMock()
+        llm.chat_completion.side_effect = [
+            _reasoning_only(reasoning, finish_reason='stop'),
+            _ok('Recovered answer.'),
+        ]
+        messages = [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'go'}]
+        result, _, _ = self._run_tool_loop(llm, messages, 'sess_rf_huge')
+        self.assertEqual(llm.chat_completion.call_count, 2)
+        self.assertEqual(result, 'Recovered answer.')
+        self.assertNotIn('deliberation', result)
+
+    def test_reasoning_only_exhausted_shows_error_not_raw_thinking(self):
+        """Recovery budget exhausted -> short, clear error message; the raw
+        reasoning is never dumped and the loop is bounded (1 + 2 nudges)."""
+        reasoning = 'endless deliberation ' * 500
+        llm = MagicMock()
+        llm.chat_completion.side_effect = [
+            _reasoning_only(reasoning, finish_reason='length'),
+            _reasoning_only(reasoning, finish_reason='length'),
+            _reasoning_only(reasoning, finish_reason='length'),
+        ]
+        messages = [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'go'}]
+        result, _, _ = self._run_tool_loop(llm, messages, 'sess_rf_exh')
+        self.assertEqual(llm.chat_completion.call_count, 3)  # bounded
+        self.assertEqual(result, _llm_loop_mod._REASONING_EXHAUSTED_MSG)
+        self.assertNotIn('deliberation', result)
+
+    def test_normal_stop_answer_in_reasoning_still_promoted(self):
+        """(b) legitimate case: a normal stop whose answer sits only in
+        reasoning_content still becomes the final response."""
+        answer = 'The capital of France is Paris.'
+        llm = MagicMock()
+        llm.chat_completion.side_effect = [
+            _reasoning_only(answer, finish_reason='stop'),
+        ]
+        messages = [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'go'}]
+        result, _, _ = self._run_tool_loop(llm, messages, 'sess_rf_ok')
+        self.assertEqual(llm.chat_completion.call_count, 1)
+        self.assertEqual(result, answer)
+
+    def test_tool_call_in_reasoning_unchanged(self):
+        """(c) reasoning-only with tool-call XML inside: the fallback must not
+        steal it — the CoT parser recovers and executes the tool and the loop
+        continues (behaviour unchanged by the guard)."""
+        reasoning = (
+            "Let me read the file.\n"
+            "<tool_call>\n"
+            "<function=read_file>\n"
+            "<parameter=file_path>/tmp/x.py</parameter>\n"
+            "</function>\n"
+            "</tool_call>\n"
+        )
+        ran = []
+        mock_tr = MagicMock()
+        mock_tr.get_builtin_executor.return_value = \
+            lambda n, a: (ran.append(n), {'result': 'ok'})[1]
+        mock_tr.get_real_executor.return_value = \
+            lambda n, a: (ran.append(n), {'result': 'ok'})[1]
+        tools = [{'type': 'function', 'function': {
+            'name': 'read_file', 'description': 'read a file',
+            'parameters': {'type': 'object',
+                           'properties': {'file_path': {'type': 'string'}}}}}]
+        llm = MagicMock()
+        llm.chat_completion.side_effect = [
+            _reasoning_only(reasoning, finish_reason='stop'),
+            _ok('done after tool'),
+        ]
+        messages = [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'go'}]
+        result, _, _ = self._run_tool_loop(llm, messages, 'sess_rf_tc',
+                                           tools=tools, tool_registry=mock_tr)
+        self.assertIn('read_file', ran)
+        self.assertEqual(result, 'done after tool')
