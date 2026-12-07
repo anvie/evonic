@@ -270,6 +270,28 @@
                 <span class="save-status" aria-live="polite"></span>
             </div>
         </div>
+        <div class="setting-row" data-search="polling wait guard sleep loop block turn monitor stall">
+            <div class="setting-row-text">
+                <div class="setting-row-title">Polling Wait Guard</div>
+                <div class="setting-row-desc">
+                    Auto-reject bash scripts that block the turn to wait
+                    (<code>sleep</code> over 10s, <code>sleep</code> inside
+                    for/while/until loops, cumulative sleeps) &mdash; the agent is told to
+                    use the <code>monitor</code> tool instead. Applies to every agent, including super agents and
+                    agents with the Safety Checker off. When disabled, waiting scripts run
+                    directly. The <code>POLL_GUARD_DISABLED=1</code> env var overrides this
+                    setting and force-disables the guard.
+                </div>
+            </div>
+            <div class="setting-row-control">
+                <label class="relative inline-flex items-center cursor-pointer">
+                    <input type="checkbox" id="polling-guard-toggle" class="sr-only peer"
+                           data-setting-key="polling_guard_enabled" data-setting-type="bool">
+                    <span class="dyn-toggle"></span>
+                </label>
+                <span class="save-status" aria-live="polite"></span>
+            </div>
+        </div>
         <div class="setting-row" data-search="agent sidebar limit maximum agents shown list">
             <div class="setting-row-text">
                 <div class="setting-row-title">Agent Sidebar Limit</div>

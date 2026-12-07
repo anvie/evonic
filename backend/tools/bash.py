@@ -31,6 +31,12 @@ try:
 except ImportError:
     check_root_filesystem_scan = lambda script: None
 
+try:
+    from backend.tools.lib.polling_guard import check_poll_budget, check_polling_wait
+except ImportError:
+    check_polling_wait = lambda script: None
+    check_poll_budget = lambda script, agent_id, session_id: None
+
 
 def _get_long_running_setting() -> bool:
     """Check whether the long-running command guard is enabled.
@@ -67,6 +73,28 @@ def _root_fs_scan_guard_enabled() -> bool:
     try:
         from models.db import db
         val = db.get_setting('root_fs_scan_guard_enabled', '1')
+        return val == '1'
+    except Exception:
+        return True
+
+
+def _polling_guard_enabled() -> bool:
+    """Check whether the polling/wait guard is enabled.
+
+    Priority: env var POLL_GUARD_DISABLED=1 force-disables it (config.py).
+    Otherwise, falls back to the 'polling_guard_enabled' DB setting
+    (defaults to '1' = enabled; toggled in System > Settings UI).
+    Fails safe to True when config or the database cannot be read.
+    """
+    try:
+        import config as _cfg
+        if not _cfg.POLLING_GUARD_ENABLED:
+            return False
+    except Exception:
+        return True
+    try:
+        from models.db import db
+        val = db.get_setting('polling_guard_enabled', '1')
         return val == '1'
     except Exception:
         return True
@@ -153,6 +181,119 @@ def execute(agent: dict, args: dict) -> dict:
                 + f"To peek at output: {lr['monitor_script']}"
             ),
         }
+
+    # ------------------------------------------------------------------
+    # Polling/wait guard (performance concern: inline waits stall the turn).
+    # Rejects scripts whose worst-case blocking wait exceeds 10 seconds: a
+    # long `sleep`, a `sleep` inside a for/while/until loop, cumulative
+    # sleeps, and unevaluable `sleep $VAR` durations. Same independence as
+    # the root-fs scan guard: it fires for ALL agents — including super
+    # agents and agents with safety_checker_enabled=0 — because a stalled
+    # turn is a hazard regardless of trust. Its own switch: POLL_GUARD_DISABLED=1
+    # env var force-disables it; otherwise the polling_guard_enabled DB
+    # setting (System > Settings) applies. Auto-rejected (no approval prompt)
+    # with a recommendation to use the `monitor` tool instead. We still
+    # honour `_skip_safety` (post-approval re-execution).
+    # ------------------------------------------------------------------
+    if _polling_guard_enabled() and not should_skip_safety(agent):
+        _pw = check_polling_wait(script)
+        if _pw:
+            if monitor_available:
+                _pw_hint = (
+                    "Do not block the turn to wait for an operation. Use the "
+                    "`monitor` tool instead — it checks in the background and "
+                    "notifies you exactly once when the condition is met:\n"
+                    "- Background job from a previous bash call: monitor(action=\"attach\", "
+                    "target={\"job_id\": \"<job_id>\"}, when={\"on_exit\": true})\n"
+                    "- Log file completion: monitor(action=\"attach\", "
+                    "target={\"log_file\": \"/path/to/file.log\"}, "
+                    "when={\"log_match\": \"DONE\"})\n"
+                    "- Health/condition check: monitor(action=\"attach\", "
+                    "when={\"shell\": \"<command that exits 0 when ready>\"})\n\n"
+                    "A single short wait (sleep 9 or less) followed by one "
+                    "capture call is still allowed for a quick peek — never "
+                    "in a loop, and never summing above 10 seconds."
+                )
+            else:
+                _pw_hint = (
+                    "The `monitor` tool is not available to you: check progress "
+                    "with a single short wait (sleep 9 or less) plus one capture "
+                    "call. Never a polling loop, and never a total wait above "
+                    "10 seconds."
+                )
+            return {
+                'error': (
+                    f"REJECTED: Polling wait detected — {_pw['reason']}. "
+                    f"Do NOT retry it, it will be rejected again.\n\n"
+                    + _pw_hint
+                ),
+                'level': 'dangerous',
+                'score': _pw['score'],
+                'reasons': [_pw['reason']],
+                'blocked_patterns': ['polling_wait'],
+                '_safety': {
+                    'source': 'guard', 'mode': 'polling_wait', 'level': 'dangerous',
+                    'decision': 'block', 'model_decision': None, 'confidence': None,
+                    'event_id': None,
+                    'blocked_patterns': ['polling_wait'],
+                    'reasons': [_pw['reason']][:4],
+                },
+            }
+
+        # Session-scoped budget: the per-script check above is stateless, so a
+        # session could chain legal single calls (`sleep 9; cat marker.log`,
+        # then `cat marker.log`, ...) into a polling loop. The guard remembers
+        # poll-mode calls by (agent, session) and rejects the fourth one inside
+        # the window; a non-poll bash call from the same session resets it
+        # (this module has no turn-end hook — see polling_guard's docstring).
+        _poll_agent_id = (agent or {}).get('agent_id') or (agent or {}).get('id') or ''
+        _pb = check_poll_budget(script, _poll_agent_id, session_id)
+        if _pb:
+            _pb_calls = _pb.get('poll_calls') or 0
+            _pb_window = int(_pb.get('window_seconds') or 0)
+            if monitor_available:
+                _pb_hint = (
+                    "The `monitor` tool already covers this wait: repeated "
+                    "polling cannot advance the work, it only burns turns. "
+                    "Stop polling and return control now — attach a monitor "
+                    "and answer the user:\n"
+                    "- Background job from an earlier bash call: "
+                    "monitor(action=\"attach\", target={\"job_id\": \"<job_id>\"}, "
+                    "when={\"on_exit\": true})\n"
+                    "- Log file completion: monitor(action=\"attach\", "
+                    "target={\"log_file\": \"/path/to/file.log\"}, "
+                    "when={\"log_match\": \"DONE\"})\n"
+                    "- Custom condition: monitor(action=\"attach\", "
+                    "when={\"shell\": \"<command that exits 0 when ready>\"})\n"
+                    "If the job already finished, read its output once, write "
+                    "the result down, and finish your answer."
+                )
+            else:
+                _pb_hint = (
+                    "The `monitor` tool is not available to you: stop polling "
+                    "and return control. Answer with what you know — the "
+                    "background work keeps running and can be checked in a "
+                    "later turn. Do not retry this poll."
+                )
+            return {
+                'error': (
+                    f"REJECTED: Polling loop detected — {_pb_calls} poll-type "
+                    f"bash calls in the last {_pb_window}s. Do NOT retry this "
+                    f"call; it will be rejected again.\n\n" + _pb_hint
+                ),
+                'level': 'dangerous',
+                'score': _pb['score'],
+                'reasons': [_pb['reason']],
+                'blocked_patterns': ['polling_wait'],
+                '_safety': {
+                    'source': 'guard', 'mode': 'polling_wait',
+                    'level': 'dangerous', 'decision': 'block',
+                    'model_decision': None, 'confidence': None,
+                    'event_id': None,
+                    'blocked_patterns': ['polling_wait'],
+                    'reasons': [_pb['reason']][:4],
+                },
+            }
 
     # ------------------------------------------------------------------
     # Root filesystem scan guard (performance concern, e.g. `find /`, `tree /`).

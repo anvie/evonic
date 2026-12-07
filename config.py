@@ -398,6 +398,19 @@ LONG_RUNNING_GUARD_ENABLED = _get_env_bool("LR_GUARD_DISABLED", False, invert=Tr
 # System > Settings UI (like the long-running guard).
 ROOT_FS_SCAN_GUARD_ENABLED = _get_env_bool("RFS_GUARD_DISABLED", False, invert=True)
 
+# Polling/wait guard -- True unless POLL_GUARD_DISABLED=1 (env var force-disables).
+# When enabled, bash scripts that block the turn to wait are auto-rejected (no
+# approval prompt): a single `sleep` over 10 seconds, a `sleep` inside a
+# for/while/until loop, cumulative sleeps over 10 seconds, and unevaluable
+# `sleep $VAR` durations. The agent is told to use the `monitor` tool instead,
+# because a stalled turn is a performance/UX hazard regardless of trust. Like
+# the root-fs scan guard, this lives OUTSIDE the safety pipeline (see
+# backend/tools/bash.py) -- it fires for ALL agents, including super agents and
+# agents with safety_checker_enabled=0. In addition to the env var, the DB
+# setting polling_guard_enabled can override this at runtime via the
+# System > Settings UI (like the long-running guard).
+POLLING_GUARD_ENABLED = _get_env_bool("POLL_GUARD_DISABLED", False, invert=True)
+
 # ---- WhatsApp safe outbound delivery (global, system-wide) ----
 # These settings apply to ALL agents using WhatsApp channels.
 # They can be overridden at runtime via the System Settings UI (app_settings table).

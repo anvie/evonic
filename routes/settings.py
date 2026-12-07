@@ -724,6 +724,22 @@ def api_root_fs_scan_guard():
     return jsonify({'enabled': val == '1'})
 
 
+@settings_bp.route('/api/settings/polling-guard', methods=['GET', 'PUT'])
+def api_polling_guard():
+    """Toggle the polling/wait guard (inline sleep/polling auto-rejection)."""
+    from models.db import db
+    default = '1' if config.POLLING_GUARD_ENABLED else '0'
+    if request.method == 'PUT':
+        data = request.get_json() or {}
+        enabled = '1' if data.get('enabled', True) else '0'
+        old_val = db.get_setting('polling_guard_enabled', default)
+        db.set_setting('polling_guard_enabled', enabled)
+        _audit_setting_change('polling_guard_enabled', old_val, enabled)
+        return jsonify({'success': True, 'enabled': enabled == '1'})
+    val = db.get_setting('polling_guard_enabled', default)
+    return jsonify({'enabled': val == '1'})
+
+
 @settings_bp.route('/api/settings/decim-safety', methods=['GET', 'PUT'])
 def api_decim_safety_settings():
     """Read or update Decim Safety settings.
@@ -1049,6 +1065,8 @@ def api_get_general_settings():
                                                      '1' if config.LONG_RUNNING_GUARD_ENABLED else '0') == '1',
         'root_fs_scan_guard_enabled': db.get_setting('root_fs_scan_guard_enabled',
                                                      '1' if config.ROOT_FS_SCAN_GUARD_ENABLED else '0') == '1',
+        'polling_guard_enabled': db.get_setting('polling_guard_enabled',
+                                                '1' if config.POLLING_GUARD_ENABLED else '0') == '1',
         'message_wrapper_enabled': db.get_setting('message_wrapper_enabled', '1') == '1',
         'agent_timeout_retries': int(db.get_setting('agent_timeout_retries', str(config.AGENT_TIMEOUT_RETRIES))),
         'llm_max_retries': int(db.get_setting('llm_max_retries', '5')),
@@ -1243,6 +1261,18 @@ def api_batch_save():
             results['root_fs_scan_guard_enabled'] = enabled == '1'
         except (ValueError, TypeError) as e:
             errors.append(f'root_fs_scan_guard_enabled: {e}')
+
+    # Polling Wait Guard
+    if 'polling_guard_enabled' in settings:
+        try:
+            enabled = '1' if settings['polling_guard_enabled'] else '0'
+            old_val = db.get_setting('polling_guard_enabled',
+                                     '1' if config.POLLING_GUARD_ENABLED else '0')
+            db.set_setting('polling_guard_enabled', enabled)
+            _audit_setting_change('polling_guard_enabled', old_val, enabled)
+            results['polling_guard_enabled'] = enabled == '1'
+        except (ValueError, TypeError) as e:
+            errors.append(f'polling_guard_enabled: {e}')
 
     # Message Wrapper
     if 'message_wrapper_enabled' in settings:
