@@ -355,7 +355,7 @@ def api_add_model_from_provider(provider_id):
         "enabled": 1,
         "api_format": provider.get("api_format", "openai"),
     }
-    if provider.get("api_format") in ("claude_cli", "anthropic"):
+    if provider.get("api_format") in ("claude_cli", "agy_cli", "anthropic"):
         model_data["vision_supported"] = 1
 
     try:

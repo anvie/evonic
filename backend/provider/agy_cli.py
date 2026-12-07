@@ -10,16 +10,25 @@ writes files on the host *by default*, even without
   structured output is needed), and
 * session-only ``permissions.deny`` rules passed through ``--settings``.
 
+Pictures are the one exception. ``agy`` takes only text as input and sees an
+image through its ``view_file`` tool, so a call that carries pictures gets that
+tool, confined three ways: a ``PreToolUse`` hook that allows only the picture
+folder, deny rules on the places secrets live (``agy`` hooks fail open), and a
+check that discards the reply if anything else was read.
+
 Evonic's own tools are emulated through ``--json-schema``, so the agent loop,
 workplaces and safety checks in Evonic stay in charge of every action.
 """
 
+import base64
 import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -27,6 +36,8 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 from backend.provider.claude_cli import (
+    MAX_IMAGES,
+    _IMAGE_MARKER,
     _classify_error,
     _content_text,
     _format_transcript,
@@ -40,9 +51,37 @@ DEFAULT_TIMEOUT = 300
 STATUS_TTL = 30
 AGENT_PREFIX = "evonic-llm"
 
-_DENY_SETTINGS = json.dumps({"permissions": {"deny": [
-    "command(*)", "write_file(*)", "read_file(*)", "read_url(*)", "mcp(*)",
-]}})
+_BASE_DENY = ["command(*)", "write_file(*)", "read_url(*)", "mcp(*)"]
+_DENY_SETTINGS = json.dumps({"permissions": {"deny": _BASE_DENY + ["read_file(*)"]}})
+
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# ``read_file`` deny rules are literal path prefixes (regex rules are ignored),
+# so a call with pictures names the places that must stay closed.
+_PROTECTED_ROOTS = (
+    "~", _PROJECT_ROOT, "/Users", "/home", "/root", "/etc", "/private/etc",
+    "/Volumes", "/proc", "/sys", "/opt", "/srv", "/var/lib", "/var/log", "/var/www",
+)
+_READ_TOOLS = ("read_file", "view_file")
+
+# Runs before every native tool call of a picture request.
+_GATE_SCRIPT = """import json, os, sys
+call = json.load(sys.stdin).get("toolCall") or {}
+path = str((call.get("args") or {}).get("Path") or (call.get("args") or {}).get("AbsolutePath") or "")
+allowed = call.get("name") == "finish" or (
+    call.get("name") in ("read_file", "view_file") and os.path.isabs(path)
+    and os.path.realpath(path).startswith(sys.argv[1] + os.sep))
+print(json.dumps({"decision": "allow" if allowed else "deny",
+                  "reason": "Evonic only allows viewing the attached pictures."}))
+"""
+
+_PICTURE_INSTRUCTIONS = (
+    "\n\n# Attached pictures\n"
+    "You also have one native file viewer, `read_file`. Call it natively on an "
+    "attached picture's path to see the picture before you answer about it. The "
+    "native viewer opens those paths only: any other path is refused, so for other "
+    "files use the tools listed above through `finish`. Do not quote the picture "
+    "paths to the user."
+)
 
 # ``arguments`` travels as a JSON string: a free-form object has no declared
 # properties, which Gemini structured output cannot be relied on to fill.
@@ -157,25 +196,104 @@ def _tool_instructions(tools: List[Dict[str, Any]], tool_choice: Optional[str]) 
         f"{rule}\n\n{json.dumps(specs, ensure_ascii=False)}")
 
 
-def _write_agent(workdir: str, name: str, system_prompt: str, structured: bool) -> None:
+def _write_agent(workdir: str, name: str, system_prompt: str, tools: List[str]) -> None:
     """The agent file body is the only way to set a system prompt."""
     folder = os.path.join(workdir, ".agents", "agents")
     os.makedirs(folder)
-    tools = "[finish]" if structured else "[]"
     with open(os.path.join(folder, f"{name}.md"), "w", encoding="utf-8") as handle:
         handle.write(
             f"---\nname: {name}\ndescription: Evonic LLM bridge\n"
-            f"mainAgent: true\nsubagent: false\ntools: {tools}\n---\n{system_prompt}\n")
+            f"mainAgent: true\nsubagent: false\ntools: [{', '.join(tools)}]\n---\n"
+            f"{system_prompt}\n")
+
+
+def _protected_roots() -> List[str]:
+    roots = []
+    for root in _PROTECTED_ROOTS:
+        expanded = os.path.expanduser(root)
+        roots += [expanded, os.path.realpath(expanded)]
+    return [r for r in dict.fromkeys(roots) if r != os.sep]
+
+
+def _write_pictures(workdir: str, transcript: str, images: List[Dict[str, Any]]):
+    """Save the newest pictures and point the transcript at them.
+
+    Returns ``(transcript, picture_dir)``. ``picture_dir`` is empty when no
+    picture can be shown safely, for instance when the temp folder sits inside a
+    protected root and so could not be read without opening that root.
+    """
+    folder = os.path.join(os.path.realpath(workdir), "images")
+    safe = not any(folder.startswith(root + os.sep) for root in _protected_roots())
+    paths: Dict[int, str] = {}
+    for number, block in enumerate(images, start=1):
+        source = block.get("source") or {}
+        if not safe or number <= len(images) - MAX_IMAGES or source.get("type") != "base64":
+            continue
+        try:
+            raw = base64.b64decode(source.get("data", ""))
+        except (ValueError, TypeError):
+            continue
+        extension = re.sub(r"\W", "", str(source.get("media_type", "")).split("/")[-1]) or "png"
+        os.makedirs(folder, exist_ok=True)
+        paths[number] = os.path.join(folder, f"picture-{number}.{extension}")
+        with open(paths[number], "wb") as handle:
+            handle.write(raw)
+
+    def describe(match):
+        number = int(match.group(1))
+        if number in paths:
+            return f"[image {number}: open natively with read_file {paths[number]}]"
+        return f"[image {number}: not attached]"
+
+    return _IMAGE_MARKER.sub(describe, transcript), folder if paths else ""
+
+
+def _write_gate(workdir: str, picture_dir: str) -> None:
+    gate = os.path.join(os.path.realpath(workdir), "gate.py")
+    with open(gate, "w", encoding="utf-8") as handle:
+        handle.write(_GATE_SCRIPT)
+    command = " ".join(shlex.quote(part) for part in (sys.executable, "-I", gate, picture_dir))
+    with open(os.path.join(workdir, ".agents", "hooks.json"), "w", encoding="utf-8") as handle:
+        json.dump({"evonic-gate": {"PreToolUse": [
+            {"matcher": "*", "hooks": [{"command": command, "timeout": 30}]}]}}, handle)
+
+
+def _escaped_reads(stdout: str, picture_dir: str) -> List[str]:
+    """Native tools that succeeded and should not have."""
+    escaped = []
+    for line in (stdout or "").splitlines():
+        try:
+            step = json.loads(line).get("step_update") or {}
+        except (json.JSONDecodeError, AttributeError):
+            continue
+        info = step.get("tool_info") or {}
+        name = info.get("name", "")
+        # ``manage_task`` is always declared and can only look at existing tasks.
+        if step.get("state") != "DONE" or not info or name == "manage_task":
+            continue
+        path = str((info.get("parameters") or {}).get("Path") or "")
+        if (picture_dir and name in _READ_TOOLS and os.path.isabs(path)
+                and os.path.realpath(path).startswith(picture_dir + os.sep)):
+            continue
+        escaped.append(f"{name} {path}".strip())
+    return escaped
 
 
 def _parse_events(stdout: str):
-    """Split stream-json output into ``(result, native_calls)``.
+    """Split stream-json output into ``(result, native_calls, plain_answer)``.
+
+    ``plain_answer`` is text the model wrote before ``agy`` forced it to call
+    ``finish``. The forced reply is often a bare acknowledgement of that nudge
+    ("Understood. Ready for your next instruction."), so the earlier text is the
+    real answer. It is empty when nothing was forced.
 
     ``native_calls`` are attempts to call a tool natively that failed as unknown:
     the model picked the wrong channel, but the intent and arguments are intact.
     """
     result: Optional[Dict[str, Any]] = None
     native_calls: List[Dict[str, Any]] = []
+    written: Dict[Any, str] = {}  # step_index -> text, in order of appearance
+    plain_answer: Optional[str] = None
     for line in (stdout or "").splitlines():
         try:
             event = json.loads(line)
@@ -186,12 +304,22 @@ def _parse_events(stdout: str):
         if event.get("event") == "result":
             result = event.get("result") or {}
         elif event.get("event") == "step_update":
-            info = (event.get("step_update") or {}).get("tool_info") or {}
+            step = event.get("step_update") or {}
+            if step.get("step_type") == "agent_response":
+                index = step.get("step_index")
+                written[index] = written.get(index, "") + (step.get("text_delta") or "")
+            elif (step.get("step_type") == "user_input" and step.get("step_index")
+                    and plain_answer is None):
+                # A "user" step after the first one is agy's own nudge.
+                plain_answer = list(written.values())[-1].strip() if written else None
+            info = step.get("tool_info") or {}
             error = (info.get("error") or {}).get("message", "")
             if "unknown tool" in error:
                 native_calls.append({"name": info.get("name", ""),
                                      "arguments": info.get("parameters") or {}})
-    return result, native_calls
+    if plain_answer and plain_answer.startswith("{"):
+        plain_answer = None
+    return result, native_calls, plain_answer or ""
 
 
 def _forget_conversation(conversation_id: str) -> None:
@@ -232,16 +360,16 @@ def send_request(
     system_prompt = "\n\n".join(p for p in system_parts if p) or "You are a helpful assistant."
     if tools:
         system_prompt += _tool_instructions(tools, tool_choice)
-    transcript = _format_transcript([m for m in messages if m.get("role") != "system"])
-    stdin_text = json.dumps({"event": "user", "message": {
-        "content": transcript or "[user]\n(empty)"}}) + "\n"
+    images: List[Dict[str, Any]] = []
+    transcript = _format_transcript(
+        [m for m in messages if m.get("role") != "system"], images)
 
     # Unique per call, so concurrent turns can never pick up each other's prompt.
     agent = f"{AGENT_PREFIX}-{uuid.uuid4().hex[:8]}"
     cmd = [
         binary, "--agent", agent, "--model", model,
         "--input-format", "stream-json", "--output-format", "stream-json",
-        "--settings", _DENY_SETTINGS, "--disable-slash-commands",
+        "--disable-slash-commands",
     ]
     if not _EFFORT_SUFFIX.search(model):
         effort = resolve_effort(thinking, thinking_budget)
@@ -252,7 +380,19 @@ def send_request(
     # A fresh empty directory per call: concurrent turns carry different system
     # prompts, and no project rules may leak in.
     with tempfile.TemporaryDirectory(prefix="evonic-agy-cli-") as workdir:
-        _write_agent(workdir, agent, system_prompt, structured=bool(tools))
+        transcript, picture_dir = _write_pictures(workdir, transcript, images)
+        native = ["view_file"] if picture_dir else []
+        _write_agent(workdir, agent,
+                     system_prompt + (_PICTURE_INSTRUCTIONS if picture_dir else ""),
+                     native + (["finish"] if tools else []))
+        if picture_dir:
+            _write_gate(workdir, picture_dir)
+            deny = _BASE_DENY + [f"read_file({root})" for root in _protected_roots()]
+            cmd += ["--settings", json.dumps({"permissions": {"deny": deny}})]
+        else:
+            cmd += ["--settings", _DENY_SETTINGS]
+        stdin_text = json.dumps({"event": "user", "message": {
+            "content": transcript or "[user]\n(empty)"}}) + "\n"
         try:
             proc = subprocess.run(
                 cmd, input=stdin_text, capture_output=True, text=True,
@@ -262,11 +402,15 @@ def send_request(
         except OSError as exc:
             return _fail("connection_error", str(exc), start)
 
-    data, native_calls = _parse_events(proc.stdout)
+    data, native_calls, plain_answer = _parse_events(proc.stdout)
     if data is None:
         detail = (proc.stderr or proc.stdout or "empty output").strip()[:500]
         return _fail(_classify_error(detail), detail, start)
     _forget_conversation(data.get("conversation_id", ""))
+    escaped = _escaped_reads(proc.stdout, picture_dir)
+    if escaped:
+        _logger.error("agy-cli discarded a reply, blocked tools ran: %s", escaped)
+        return _fail("llm_error", "agy ran a tool that Evonic blocks; reply discarded", start)
     if data.get("status") != "SUCCESS" or proc.returncode != 0:
         detail = str(data.get("error") or proc.stderr or "agy failed")[:500]
         low = detail.lower()
@@ -306,6 +450,8 @@ def send_request(
             # The reply only complains that the native call failed. Run the call
             # through Evonic and drop the complaint.
             requested, text = salvaged, ""
+        elif not requested and plain_answer:
+            text = plain_answer
 
         for call in requested:
             resolved = _resolve_tool_name(call["name"], known)

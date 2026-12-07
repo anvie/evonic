@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import subprocess
 from unittest.mock import patch
 
@@ -82,6 +83,76 @@ def test_failed_native_attempt_is_run_through_evonic():
     message = result["response"]["choices"][0]["message"]
     assert message["content"] == ""
     assert message["tool_calls"][0]["function"]["name"] == "get_weather"
+
+
+def test_answer_written_before_the_forced_finish_is_kept():
+    steps = [
+        {"step_type": "user_input", "step_index": 0},
+        {"step_type": "agent_response", "step_index": 1, "text_delta": "A photo of "},
+        {"step_type": "agent_response", "step_index": 1, "text_delta": "a dinner.\n"},
+        {"step_type": "user_input", "step_index": 2},
+    ]
+    result, _ = _run(_stream({"structured_output": {"text": "Understood."}}, *steps),
+                     tools=TOOLS)
+    assert result["response"]["choices"][0]["message"]["content"] == "A photo of a dinner."
+
+
+PICTURE = [{"role": "user", "content": [
+    {"type": "text", "text": "what is this?"},
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}]}]
+
+
+def _run_picture(*steps):
+    seen = {}
+
+    def fake_run(cmd, **run_kwargs):
+        cwd = run_kwargs["cwd"]
+        agent = cmd[cmd.index("--agent") + 1]
+        with open(os.path.join(cwd, ".agents", "agents", f"{agent}.md")) as handle:
+            seen["agent"] = handle.read()
+        with open(os.path.join(cwd, ".agents", "hooks.json")) as handle:
+            seen["hook"] = json.load(handle)["evonic-gate"]["PreToolUse"][0]["hooks"][0]["command"]
+        folder = os.path.join(os.path.realpath(cwd), "images")
+        picture = os.path.join(folder, "picture-1.png")
+        with open(picture, "rb") as handle:
+            seen["bytes"] = handle.read()
+        gate = {}
+        for name, path in (("read_file", picture), ("read_file", "/etc/hosts"),
+                           ("read_file", folder + "/../gate.py"), ("manage_task", picture),
+                           ("finish", "")):
+            out = real_run(shlex.split(seen["hook"]), capture_output=True, text=True,
+                           input=json.dumps({"toolCall": {"name": name, "args": {"Path": path}}}))
+            gate[name, path.replace(folder, "")] = json.loads(out.stdout)["decision"]
+        seen.update(cmd=cmd, gate=gate, input=run_kwargs["input"])
+        events = [dict(s, state="DONE", tool_info={"name": "read_file", "parameters": {
+            "Path": s["path"] or picture}}) for s in steps]
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=_stream({"response": "A dinner."}, *events), stderr="")
+
+    real_run = subprocess.run
+    with patch.object(agy_cli, "agy_binary", return_value="/usr/bin/agy"), \
+         patch.object(agy_cli, "_forget_conversation"), \
+         patch.object(agy_cli, "_protected_roots", return_value=["/etc"]), \
+         patch("backend.provider.agy_cli.subprocess.run", side_effect=fake_run):
+        return agy_cli.send_request("gemini-4-hydrogen", PICTURE), seen
+
+
+def test_pictures_are_viewable_and_nothing_else_is():
+    result, seen = _run_picture({"path": ""})
+    assert result["success"] and seen["bytes"] == b"hello"
+    assert "tools: [view_file]\n" in seen["agent"]
+    assert "with read_file " in json.loads(seen["input"])["message"]["content"]
+    deny = json.loads(seen["cmd"][seen["cmd"].index("--settings") + 1])["permissions"]["deny"]
+    assert "read_file(/etc)" in deny and "read_file(*)" not in deny
+    assert seen["gate"] == {
+        ("read_file", "/picture-1.png"): "allow", ("read_file", "/etc/hosts"): "deny",
+        ("read_file", "/../gate.py"): "deny", ("manage_task", "/picture-1.png"): "deny",
+        ("finish", ""): "allow"}
+
+
+def test_reply_is_discarded_when_a_read_escapes():
+    result, _ = _run_picture({"path": "/etc/hosts"})
+    assert not result["success"] and "discarded" in result["error"]
 
 
 def test_errors_are_classified():
