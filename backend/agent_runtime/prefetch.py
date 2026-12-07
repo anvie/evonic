@@ -35,6 +35,10 @@ class _PrefetchEntry:
     # lightweight staleness check (if a new user message arrived, the last
     # content will differ).
     last_user_content: str = ""
+    # Context epoch under which this entry was built. ``try_get`` rejects an
+    # entry whose epoch no longer matches the session's current epoch (a clear
+    # happened in between), so a pre-clear history is never served.
+    context_epoch: int = 0
 
 
 class TurnPrefetcher:
@@ -61,7 +65,8 @@ class TurnPrefetcher:
             max_workers=1, thread_name_prefix='turn-prefetch')
 
     def submit(self, agent: dict, ctx, messages: list, tools: list,
-               system_prompt: str, agent_context: dict) -> None:
+               system_prompt: str, agent_context: dict,
+               context_epoch: int = 0) -> None:
         """Submit a background prefetch for the given session.
 
         Called from _do_process_inner() right after a turn finishes.
@@ -74,11 +79,13 @@ class TurnPrefetcher:
 
         self._executor.submit(
             self._do_prefetch, session_id, agent_id, db_agent_id,
-            agent, ctx, messages, tools, system_prompt, agent_context)
+            agent, ctx, messages, tools, system_prompt, agent_context,
+            context_epoch)
 
     def _do_prefetch(self, session_id: str, agent_id: str, db_agent_id: str,
                      agent: dict, ctx, messages: list, tools: list,
-                     system_prompt: str, agent_context: dict) -> None:
+                     system_prompt: str, agent_context: dict,
+                     context_epoch: int = 0) -> None:
         """Background: re-load messages from JSONL and build fresh context."""
         try:
             from models.db import db
@@ -356,6 +363,7 @@ class TurnPrefetcher:
                 summary_watermark=(summary_record.get('last_message_ts')
                                    if summary_record else None),
                 last_user_content=last_user,
+                context_epoch=context_epoch,
             )
 
             with self._lock:
@@ -367,14 +375,24 @@ class TurnPrefetcher:
             _logger.debug("Prefetch failed for session %s", session_id, exc_info=True)
 
     def try_get(self, session_id: str, *,
-                summary_watermark: Any = None) -> Optional[_PrefetchEntry]:
-        """Return context only when its age and summary watermark are current."""
+                summary_watermark: Any = None,
+                context_epoch: Optional[int] = None) -> Optional[_PrefetchEntry]:
+        """Return context only when its age, summary watermark and context
+        epoch are current.
+
+        ``context_epoch`` is the session's epoch at the point the caller wants
+        to reuse the entry. If an entry was built under a different epoch a
+        clear/reset happened in between, so the cached messages may contain
+        pre-clear history and must not be served.
+        """
         with self._lock:
             entry = self._cache.get(session_id)
             if entry is None:
                 return None
             if (time.time() - entry.timestamp > _PREFETCH_TTL_SECONDS
-                    or entry.summary_watermark != summary_watermark):
+                    or entry.summary_watermark != summary_watermark
+                    or (context_epoch is not None
+                        and entry.context_epoch != context_epoch)):
                 del self._cache[session_id]
                 return None
             return entry

@@ -167,6 +167,7 @@ from backend.agent_runtime.llm_response_parser import (
     should_nudge_continuation,
 )
 from backend.agent_runtime.llm_tool_executor import MAX_INJECTIONS_PER_LOOP
+from backend.agent_runtime.context_epoch import apply_epoch_aware_injections
 from backend.agent_runtime.loop_guard import (
     PostForceStopSupervisor,
     POST_FORCE_STOP_MAX_BATCHES,
@@ -609,7 +610,8 @@ def run_tool_loop(agent: Dict[str, Any],
                   session_skill_tools: dict,
                   llm_log_path: str,
                   inject_queue=None,
-                  session_db_agent_id: str = None) -> tuple:
+                  session_db_agent_id: str = None,
+                  context_epoch: int = 0) -> tuple:
     """Call LLM in a loop, executing tool calls until a final text response.
 
     Returns (response_text, tool_trace, timeline) where:
@@ -1326,6 +1328,12 @@ def run_tool_loop(agent: Dict[str, Any],
     # to avoid redundant DB reads in the loop iterations and tool result scans.
     _agent_ig_config = _get_agent_config_ig(agent_id)
 
+    # Context epoch this loop's ``messages`` were built under. An injected
+    # message tagged with a newer epoch means the session was cleared while
+    # this loop was still running; its in-memory history then predates the
+    # clear and must be discarded before the new task is processed.
+    _effective_epoch = context_epoch
+
     while _iteration < max_tool_iterations:
         _llm_call_count += 1
         # Hard cap on total LLM API calls (safety net for non-tool loops like
@@ -1336,12 +1344,18 @@ def run_tool_loop(agent: Dict[str, Any],
         # Drain injected user messages from mid-loop injection queue.
         # Multiple queued messages are merged into one to avoid consecutive user turns.
         if inject_queue is not None:
-            injected_parts = []
+            injected_items = []
             while True:
                 try:
-                    injected_parts.append(inject_queue.get_nowait()['content'])
+                    _item = inject_queue.get_nowait()
+                    injected_items.append((
+                        _item.get('epoch', _effective_epoch),
+                        _item.get('content', ''),
+                    ))
                 except queue.Empty:
                     break
+            injected_parts, _effective_epoch = apply_epoch_aware_injections(
+                messages, injected_items, _effective_epoch, session_id)
             if injected_parts:
                 merged = "\n\n".join(injected_parts)
                 if _native_image_mode:

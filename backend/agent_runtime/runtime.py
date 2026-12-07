@@ -617,6 +617,18 @@ class _SessionStore:
         self._busy: Dict[str, bool] = {}
         self._busy_guard = threading.Lock()
 
+        # ── Per-session context epochs ─────────────────────────────
+        # Purpose: Monotonic generation counter bumped whenever a session's
+        #          context is cleared/reset while a turn may still be running.
+        #          A live LLM loop records the epoch its ``messages`` were built
+        #          under; an injection tagged with a newer epoch tells the loop
+        #          its in-memory history predates the clear and must be rebuilt.
+        # Protects: self._context_epochs dict (session_id -> int).
+        # Acquired by: get_context_epoch(), bump_context_epoch(), cleanup.
+        # Deadlock risk: NONE — held only for single get/increment operations.
+        self._context_epochs: Dict[str, int] = {}
+        self._context_epochs_guard = threading.Lock()
+
 
 class _CleanupTracker:
     """TTL-based idle-session cleanup: session timestamps + periodic timer.
@@ -911,6 +923,8 @@ class AgentRuntime:
                     cls._session_store._inject_queues.pop(sid, None)
                 with cls._session_store._busy_guard:
                     cls._session_store._busy.pop(sid, None)
+                with cls._session_store._context_epochs_guard:
+                    cls._session_store._context_epochs.pop(sid, None)
 
         # Schedule next cleanup
         cls._cleanup_tracker._timer = threading.Timer(cls._cleanup_tracker._interval, cls._cleanup_idle_sessions)
@@ -1114,6 +1128,24 @@ class AgentRuntime:
     def _is_busy(self, session_id: str) -> bool:
         with self._session_store._busy_guard:
             return self._session_store._busy.get(session_id, False)
+
+    def get_context_epoch(self, session_id: str) -> int:
+        """Return the current context epoch for a session (0 when unknown).
+
+        The epoch is bumped whenever the session's context is cleared/reset.
+        A live LLM loop captures this value when it builds its ``messages`` and
+        compares it against the epoch carried by injected messages, so it can
+        discard in-memory history that predates a clear.
+        """
+        with self._session_store._context_epochs_guard:
+            return self._session_store._context_epochs.get(session_id, 0)
+
+    def bump_context_epoch(self, session_id: str) -> int:
+        """Advance the context epoch for a session and return the new value."""
+        with self._session_store._context_epochs_guard:
+            epoch = self._session_store._context_epochs.get(session_id, 0) + 1
+            self._session_store._context_epochs[session_id] = epoch
+            return epoch
 
     def add_session_note(self, agent_id: str, session_id: str, content: str,
                          metadata: Dict[str, Any], external_user_id: str = '') -> None:
@@ -1869,6 +1901,10 @@ class AgentRuntime:
                     'role': 'user',
                     'content': _injected_user_content(
                         message or '[Image]', meta, agent, db_agent_id),
+                    # Current context epoch: if a clear happened after the
+                    # active loop captured its epoch, the loop uses this to
+                    # discard its stale in-memory history before processing.
+                    'epoch': self.get_context_epoch(session_id),
                 })
                 event_stream.emit('message_injected', {
                     'agent_id': agent_id,
@@ -2260,10 +2296,15 @@ class AgentRuntime:
         summary_record = db.get_summary(ctx.session_id, agent_id=db_agent_id)
         summary_watermark = (summary_record.get('last_message_ts')
                              if summary_record else None)
+        # Capture the context epoch under which this turn's messages are built.
+        # A clear during the turn bumps it; the running loop and the prefetcher
+        # both compare against this value to reject pre-clear context.
+        _turn_context_epoch = self.get_context_epoch(ctx.session_id)
         _prefetch = None
         if not agent.get('disable_turn_prefetch', 0) and not _cmp_switched_this_turn:
             _prefetch = self._prefetcher.try_get(
-                ctx.session_id, summary_watermark=summary_watermark)
+                ctx.session_id, summary_watermark=summary_watermark,
+                context_epoch=_turn_context_epoch)
         if _prefetch and _prefetch.agent_id == agent_id:
             system_prompt = _prefetch.system_prompt
             tools = _prefetch.tools
@@ -2989,6 +3030,7 @@ class AgentRuntime:
                     llm_log_path=_llm_log_path(db_agent_id),
                     inject_queue=self._get_inject_queue(ctx.session_id),
                     session_db_agent_id=db_agent_id,
+                    context_epoch=_turn_context_epoch,
                 )
         finally:
             if _sa_heartbeat:
@@ -3019,7 +3061,8 @@ class AgentRuntime:
         # Skip when disable_turn_prefetch is set on the agent.
         if not agent.get('disable_turn_prefetch', 0):
             self._prefetcher.submit(agent, ctx, messages, tools,
-                                    system_prompt, agent_context)
+                                    system_prompt, agent_context,
+                                    context_epoch=_turn_context_epoch)
 
         result = {"response": response_text, "tool_trace": tool_trace, "timeline": timeline}
         if is_error:
@@ -3073,6 +3116,7 @@ class AgentRuntime:
             session_skill_tools=self._session_skill_tools,
             llm_log_path=_llm_log_path(agent['id']),
             inject_queue=self._get_inject_queue(session_id),
+            context_epoch=self.get_context_epoch(session_id),
         )
 
     def process_in_session(self, processing_agent_id: str, session_id: str,
@@ -3200,8 +3244,30 @@ class AgentRuntime:
             'session_id': session_id,
             'turn_id': None,
         })
+        # Invalidate any live-loop/prefetch state for this session. A running
+        # LLM loop keeps its own in-memory ``messages``; bumping the epoch lets
+        # it detect the clear and rebuild instead of continuing with the old
+        # conversation. The prefetcher may also still hold a pre-clear prompt
+        # whose watermark matches the now-deleted summary, so evict it too.
+        self._prefetcher.invalidate(session_id)
         self._session_skill_mds.pop(session_id, None)
         self._session_skill_tools.pop(session_id, None)
+        self.bump_context_epoch(session_id)
+
+    def reset_session_context(self, session_id: str) -> None:
+        """Reset runtime-held context for a session whose DB history was cleared.
+
+        Plugins (e.g. kanban's ``CLEAR_CONTEXT_ON_NEW_TASK``) clear the persisted
+        stores directly via ``db.clear_session``. They must then call this so
+        the runtime drops its live context too: invalidate the turn prefetcher,
+        drop cached session skills, and bump the context epoch so any LLM loop
+        still running for the session discards its in-memory message history on
+        the next injection.
+        """
+        self._prefetcher.invalidate(session_id)
+        self._session_skill_mds.pop(session_id, None)
+        self._session_skill_tools.pop(session_id, None)
+        self.bump_context_epoch(session_id)
 
     def remove_session_skill(self, session_id: str, skill_id: str) -> bool:
         """Remove a skill from a session (both tools and MD context). Thread-safe."""
@@ -3625,6 +3691,7 @@ class AgentRuntime:
             self._get_inject_queue(session_id).put({
                 'role': 'user',
                 'content': _injected_user_content(text, meta, agent, agent_id),
+                'epoch': self.get_context_epoch(session_id),
             })
             event_stream.emit('message_injected', {
                 'agent_id': agent_id,

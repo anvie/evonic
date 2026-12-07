@@ -662,8 +662,11 @@ def _notify_agent(agent_id: str, task: dict, channel_type: str, sdk=None, force:
             _db_clr.clear_session(_clr_session_id, agent_id=agent_id)
             try:
                 from backend.agent_runtime import agent_runtime
-                agent_runtime._session_skill_mds.pop(_clr_session_id, None)
-                agent_runtime._session_skill_tools.pop(_clr_session_id, None)
+                # Reset the runtime's live context too: invalidate the turn
+                # prefetcher, drop cached session skills, and bump the context
+                # epoch so a still-running LLM loop discards its pre-clear
+                # in-memory message history instead of continuing with it.
+                agent_runtime.reset_session_context(_clr_session_id)
             except Exception:
                 pass
             _log(f'Cleared session context for agent {agent_id} before task notification', 'info', sdk)
