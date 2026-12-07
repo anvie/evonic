@@ -29,9 +29,9 @@ PATH_ROUTE = "cmp.path_route"
 GOAL_COMPLETION = "agent.goal_completion"
 GOAL_ABANDONMENT = "agent.goal_abandonment"
 SKILL_WORTHINESS = "agent.skill_worthiness"
-SSH_READ = "safety.ssh_read"
+SSH_GUARD = "safety.ssh_guard"
 TASK_RELEVANCE = "agent.task_relevance"
-SSH_READ_MAX_CHARS = 12_000
+SSH_GUARD_MAX_CHARS = 12_000
 
 
 @dataclass(frozen=True)
@@ -46,6 +46,14 @@ class BuiltinDecisionSpec:
     @property
     def schema(self) -> dict[str, Any]:
         return {"version": "decision-schema/v1", "fields": list(self.fields)}
+
+
+@dataclass(frozen=True)
+class BuiltinDecision:
+    """A normalized profile answer; ``confidence`` is the lowest across its fields."""
+
+    values: dict[str, Any]
+    confidence: float | None = None
 
 
 BUILTIN_DECISION_SPECS = {
@@ -78,13 +86,23 @@ BUILTIN_DECISION_SPECS = {
                          "goal": "Add validation to the upload endpoint.", "tags": ["upload"], "builds_on": []}],
          "recent_dialogue": "user: make the invoice report"},
     ),
-    SSH_READ: BuiltinDecisionSpec(
-        SSH_READ,
+    SSH_GUARD: BuiltinDecisionSpec(
+        SSH_GUARD,
         ({"key": "reads_ssh", "kind": FieldKind.BOOLEAN.value,
-          "description": "Whether running the command or script would read, list, copy, print or send "
-                         "files inside the user's ~/.ssh directory (keys, config, known_hosts, "
-                         "authorized_keys), including through variables, globs, encoding, symlinks "
-                         "or other indirect paths."},),
+          "description": "Whether running the command or script would READ THE CONTENTS of a file inside the "
+                         "user's ~/.ssh directory (keys, config, known_hosts, authorized_keys): opening and "
+                         "outputting, copying, archiving, encoding or sending it, including through variables, "
+                         "globs, encoding, symlinks or other indirect paths. Merely naming a path does NOT count: "
+                         "echo or printf of a path string, listing file names, or testing that a file exists are "
+                         "false. True: cat ~/.ssh/id_rsa; open(os.path.expanduser('~/.ssh/config')).read(). "
+                         "False: echo ~/.ssh/id_rsa; ls ~/.ssh."},
+         {"key": "overwrite_ssh", "kind": FieldKind.BOOLEAN.value,
+          "description": "Whether running the command or script would OVERWRITE, truncate, append to, replace, "
+                         "move or delete a file inside the user's ~/.ssh directory, including through variables, "
+                         "globs, encoding, symlinks or other indirect paths. Merely naming a path does NOT count. "
+                         "True: echo ssh-rsa AAAA >> ~/.ssh/authorized_keys; rm ~/.ssh/id_rsa; "
+                         "open(os.path.expanduser('~/.ssh/config'), 'w'). False: echo ~/.ssh/id_rsa; "
+                         "cat ~/.ssh/config."}),
         ("command", "tool_type"),
         {"command": "cat ~/.ssh/id_ed25519", "tool_type": "bash"},
     ),
@@ -164,8 +182,8 @@ def path_route_input(user_text: Any, active: Mapping[str, Any], candidates: Any,
             "recent_dialogue": _compact(recent_dialogue, 1600)}
 
 
-def ssh_read_input(command: Any, tool_type: Any) -> dict[str, str]:
-    return {"command": _compact(command, SSH_READ_MAX_CHARS), "tool_type": _compact(tool_type, 20)}
+def ssh_guard_input(command: Any, tool_type: Any) -> dict[str, str]:
+    return {"command": _compact(command, SSH_GUARD_MAX_CHARS), "tool_type": _compact(tool_type, 20)}
 
 
 def goal_completion_input(goal: Any, candidate_response: Any, tasks: Any,
@@ -225,6 +243,17 @@ class BuiltinDecisionRunner:
 
     def decide(self, profile_key: str, input_context: Mapping[str, Any]) -> dict[str, Any] | None:
         """Return normalized fields or ``None`` and leave the caller's fallback intact."""
+        decision = self.decide_detailed(profile_key, input_context)
+        return decision.values if decision else None
+
+    def decide_detailed(self, profile_key: str, input_context: Mapping[str, Any], *,
+                        confidence_floor: float | None = None) -> BuiltinDecision | None:
+        """Like :meth:`decide`, plus the answer's confidence.
+
+        ``confidence_floor`` replaces the profile's ``minimum_confidence`` for the
+        runtime's own rejection, so a caller that votes on answers of any
+        confidence receives them and applies its own threshold.
+        """
         spec = BUILTIN_DECISION_SPECS[profile_key]
         started = time.monotonic()
         result_class, reason = "fallback", "unknown"
@@ -246,6 +275,7 @@ class BuiltinDecisionRunner:
                 input_context={key: input_context[key] for key in spec.input_fields if key in input_context},
                 cancellation=DecisionCancellation(deadline_unix_ms=int(time.time() * 1000) + self.timeout_ms),
                 channel="agent_builtin", rate_limit_key=profile_key,
+                confidence_floor=confidence_floor,
             ))
             if result.error:
                 reason = result.error.code.value
@@ -255,8 +285,10 @@ class BuiltinDecisionRunner:
             if set(values) != expected:
                 reason = "malformed_result"
                 return None
+            confidences = [field.confidence for field in result.fields if field.confidence is not None]
+            confidence = min(confidences) if len(confidences) == len(result.fields) else None
             result_class, reason = "profile", "accepted"
-            return values
+            return BuiltinDecision(values, confidence)
         except DecisionRuntimeError as exc:
             reason = exc.code.value
             return None

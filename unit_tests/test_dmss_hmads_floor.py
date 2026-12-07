@@ -53,7 +53,7 @@ class _Recorder:
 
 def _settings(**overrides):
     values = dict(enabled=True, mode="enforce", record_enforce_events=True,
-                  hmads_floor=False, provider="systemone")
+                  hmads_floor=False, provider="systemone", minimum_confidence=0.90)
     values.update(overrides)
     return SimpleNamespace(**values)
 
@@ -80,7 +80,8 @@ def test_floor_off_keeps_hmads_out_of_an_allowed_enforce_decision():
     result = pipeline.check(GIT_ADD_ALL, tool_type="bash",
                             agent_context=None, decim_settings=_settings(hmads_floor=False))
 
-    assert calls == [], "HMADS must not run when the floor is off"
+    # HMADS runs alongside DMSS, but a confident model decision outvotes it.
+    assert len(calls) == 1
     assert result["level"] == "safe"
     assert result["decision_source"] == "decim"
     assert recorder.calls[0]["final_level"] == "safe"
@@ -144,7 +145,8 @@ def test_telemetry_still_records_the_model_only_verdict_when_floor_is_off():
 
     call = recorder.calls[0]
     assert call["decision_source"] == "decim"
-    assert call["deterministic"] == {}
+    # HMADS ran in parallel, so its verdict is recorded next to the model's.
+    assert call["deterministic"]["level"] == "requires_approval"
 
 
 def test_verdict_provenance_attributes_a_floored_verdict_to_the_rules():

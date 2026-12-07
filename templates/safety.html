@@ -135,8 +135,8 @@
                                 <span class="sf-policy-active-pill" id="sg-pill-dmss" hidden>Current</span>
                             </span>
                             <span class="sg-choice-desc">
-                                A provider-hosted decision model also evaluates each command, with the
-                                deterministic HMADS decision as the exact fallback.
+                                A provider-hosted decision model also evaluates each command, in parallel
+                                with HMADS. A confident model decision wins; otherwise the stricter of the two does.
                             </span>
                         </span>
                     </label>
@@ -158,7 +158,7 @@
                         <label class="sg-mode-opt">
                             <input type="radio" name="sg-mode" value="enforce" id="sg-radio-enforce">
                             <span class="sg-mode-name"><i data-lucide="gavel"></i>Enforce</span>
-                            <span class="sg-mode-desc">The model decides first; HMADS runs only as the exact fallback.</span>
+                            <span class="sg-mode-desc">HMADS and the model run in parallel; a confident model decision wins, otherwise the stricter verdict does.</span>
                         </label>
                     </div>
                     <span class="sg-mode-off">Not used while the policy is &ldquo;HMADS only&rdquo; (effective mode: <code>off</code>).</span>
@@ -180,7 +180,7 @@
                         <span class="sg-step-name">HMADS scores it</span>
                         <span class="sg-step-note">
                             <span class="sg-when-off sg-when-shadow">Deterministic rules, always run</span>
-                            <span class="sg-when-enforce">Only when the DMSS decision is unusable</span>
+                            <span class="sg-when-enforce">Runs in parallel; decides alone when the model is unsure or unusable</span>
                         </span>
                     </li>
                     <li class="sg-step sg-step-dmss">
@@ -189,27 +189,28 @@
                         <span class="sg-step-note">
                             <span class="sg-when-off">Skipped — the provider is never called</span>
                             <span class="sg-when-shadow">Recorded and compared only</span>
-                            <span class="sg-when-enforce">Its decision is used when usable</span>
+                            <span class="sg-when-enforce">Wins when its confidence reaches the minimum</span>
                         </span>
                     </li>
                     <li class="sg-step sg-step-final">
                         <span class="sg-step-dot" aria-hidden="true"><i data-lucide="circle-check"></i></span>
                         <span class="sg-step-name">
                             <span class="sg-when-off sg-when-shadow">HMADS decision applied</span>
-                            <span class="sg-when-enforce">DMSS decision applied</span>
+                            <span class="sg-when-enforce">DMSS or HMADS verdict applied</span>
                         </span>
                         <span class="sg-step-note">A command is never left undecided</span>
                     </li>
                 </ol>
 
                 <div class="sg-fallback">
-                    <div class="sg-fallback-title"><i data-lucide="undo-2"></i>Deterministic HMADS fallback</div>
-                    <p>When DMSS is enabled, the HMADS decision is applied instead if:</p>
+                    <div class="sg-fallback-title"><i data-lucide="undo-2"></i>HMADS and DMSS vote</div>
+                    <p>When DMSS is enabled, HMADS decides alone if:</p>
                     <ul>
                         <li>the call times out (<code>request_timeout_ms</code>)</li>
                         <li>the circuit breaker is open</li>
-                        <li>the decision is malformed, or confidence is below <code>minimum_confidence</code></li>
+                        <li>the decision is malformed</li>
                     </ul>
+                    <p>If the model's confidence is below <code>minimum_confidence</code>, HMADS and the model vote and the stricter verdict wins.</p>
                     <p>Identical inputs always produce identical outcomes.</p>
                 </div>
             </aside>
@@ -333,7 +334,7 @@
                             <label class="dc-label" for="dc-confidence">Minimum confidence</label>
                             <span class="save-status" id="dc-status-confidence" aria-live="polite"></span>
                         </div>
-                        <span class="dc-desc">Model decisions below this confidence fall back to HMADS.</span>
+                        <span class="dc-desc">A model decision at or above this confidence is final. Below it, HMADS and the model vote and the stricter verdict wins.</span>
                     </div>
                     <div class="dc-row-control">
                         <div class="dc-conf">

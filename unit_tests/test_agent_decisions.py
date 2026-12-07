@@ -8,14 +8,14 @@ from backend.agent_decisions import (
     GOAL_ABANDONMENT,
     GOAL_COMPLETION,
     PATH_ROUTE,
-    SSH_READ,
+    SSH_GUARD,
     TASK_RELEVANCE,
     TASK_COMPLEXITY,
     BuiltinDecisionRunner,
     goal_abandonment_input,
     goal_completion_input,
     path_route_input,
-    ssh_read_input,
+    ssh_guard_input,
     task_relevance_input,
     task_complexity_input,
 )
@@ -56,7 +56,7 @@ class Runtime:
     (TASK_COMPLEXITY, task_complexity_input("Small documentation change"), {"complexity": "trivial"}),
     (PATH_ROUTE, path_route_input("Add one more test", {"title": "Tests"}, [], ""),
      {"route": "continue", "target": "none", "reference": "none"}),
-    (SSH_READ, ssh_read_input("cat ~/.ssh/id_rsa", "bash"), {"reads_ssh": True}),
+    (SSH_GUARD, ssh_guard_input("cat ~/.ssh/id_rsa", "bash"), {"reads_ssh": True, "overwrite_ssh": False}),
     (TASK_RELEVANCE, task_relevance_input("Write a poem", [{"text": "Add tests", "status": "pending"}], "Path", "Goal"),
      {"action": "clear"}),
     (GOAL_COMPLETION, goal_completion_input("Ship feature", "Done", [], 0, 5), {"decision": "complete"}),
@@ -144,3 +144,15 @@ def test_path_route_input_is_bounded_and_allowlisted():
     assert len(context["candidates"][0]["tags"]) == 6
     assert len(context["recent_dialogue"]) == 1600
     assert set(context["active_path"]) == {"title", "goal", "outcome"}
+
+
+def test_decide_detailed_returns_the_confidence_and_passes_the_floor():
+    runtime = Runtime({"reads_ssh": True, "overwrite_ssh": False})
+    runner = BuiltinDecisionRunner(db_provider=lambda: FakeDB(_profile(SSH_GUARD)), runtime_factory=lambda: runtime)
+
+    decision = runner.decide_detailed(SSH_GUARD, ssh_guard_input("cat ~/.ssh/id_rsa", "bash"), confidence_floor=0.0)
+
+    assert decision.values == {"reads_ssh": True, "overwrite_ssh": False}
+    assert decision.confidence == 0.95  # the Runtime fake answers every field at 0.95
+    assert runtime.requests[0].confidence_floor == 0.0
+    assert runner.decide(SSH_GUARD, ssh_guard_input("cat ~/.ssh/id_rsa", "bash")) == decision.values

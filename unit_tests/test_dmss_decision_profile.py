@@ -60,14 +60,25 @@ class CountingChecker(Checker):
         return super().check(*args)
 
 
-def test_enforce_profile_decides_without_running_hmads():
+def test_enforce_profile_outvotes_hmads_when_confident():
     pipeline = ProfilePipeline(SafetyCommandOutcome(True, mode="enforce", decision="allow", confidence=.99))
     checker = CountingChecker(15)
     pipeline._checkers = [checker]
     result = pipeline.check("synthetic", "bash", {})
     assert result["level"] == "safe"
     assert result["decision_source"] == "decision_profile"
-    assert checker.calls == 0
+    assert checker.calls == 1  # HMADS runs in parallel, but the confident decision wins
+
+
+def test_enforce_profile_below_confidence_is_a_vote_and_the_stricter_wins():
+    pipeline = ProfilePipeline(SafetyCommandOutcome(
+        True, mode="enforce", decision="allow", confidence=.5, confident=False))
+    checker = CountingChecker(15)
+    pipeline._checkers = [checker]
+    result = pipeline.check("synthetic", "bash", {})
+    assert result["level"] == "dangerous"
+    assert result["decision_source"] == "vote"
+    assert result["decim_safety"]["model_level"] == "safe"
 
 
 def test_enforce_profile_falls_back_to_hmads_when_unusable():

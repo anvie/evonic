@@ -85,6 +85,10 @@ class RuntimeRequest:
     rate_limit_key: str = "default"
     # Explicit operational origin for privacy-safe activity diagnostics.
     activity_source: str = "production"
+    # Replaces the profile's ``minimum_confidence`` for the runtime's own
+    # low-confidence rejection, for callers that weigh low-confidence answers
+    # themselves.  ``None`` keeps the profile's value.
+    confidence_floor: float | None = None
 
 
 class FixedWindowRateLimiter:
@@ -309,7 +313,7 @@ class DecisionRuntime:
                         result = validate_result(invocation.schema, result)
                         confidences = [field.confidence for field in result.fields if field.confidence is not None]
                         confidence_required = bool(profile.get("require_confidence", False))
-                        if (confidence_required and len(confidences) != len(result.fields)) or (confidences and min(confidences) < float(profile["minimum_confidence"])):
+                        if (confidence_required and len(confidences) != len(result.fields)) or (confidences and min(confidences) < float(profile["minimum_confidence"] if request.confidence_floor is None else request.confidence_floor)):
                             self._metric("decision_runtime.low_confidence", profile=request.profile_key)
                             # Runtime-detected providers that answer below the
                             # confidence policy are retryable so the configured

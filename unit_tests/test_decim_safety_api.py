@@ -271,8 +271,8 @@ def test_resolver_dmss_enabled_calls_provider():
     assert calls == [1, 1]
 
 
-def test_resolver_low_confidence_falls_back_to_hmads():
-    """A low-confidence provider decision is rejected => deterministic fallback."""
+def test_resolver_low_confidence_is_returned_as_a_vote():
+    """A low-confidence provider decision is handed back flagged, for the pipeline to weigh against HMADS."""
     from backend.tools.lib.decim_safety import DecimSafetyResolver, DecimSettings
 
     calls = []
@@ -280,8 +280,8 @@ def test_resolver_low_confidence_falls_back_to_hmads():
     settings = DecimSettings(enabled=True, mode="enforce", minimum_confidence=0.90, model_id=DMSS_MODEL)
     result = resolver.resolve("echo hello", "bash", settings=settings)
     assert result.attempted is True
-    assert result.decision is None
-    assert result.fallback_reason == "low_confidence"
+    assert result.decision is not None and result.confident is False
+    assert result.fallback_reason is None
     assert calls == [1]
 
 # ---------------------------------------------------------------------------

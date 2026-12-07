@@ -176,6 +176,21 @@ def test_low_confidence_falls_back():
     assert result.error is None and result.attempts == 2
 
 
+def test_confidence_floor_hands_back_a_low_confidence_answer_without_fallback():
+    class Low:
+        key = "low"
+        def decide(self, invocation): return _result(invocation, confidence=0.1)
+    class Success:
+        key = "success"
+        def decide(self, invocation): return _result(invocation)
+    result = _runtime(FakeDB(), [Low(), Success()]).invoke(_request(confidence_floor=0.0))
+    assert result.error is None and result.attempts == 1
+    assert result.fields[0].confidence == 0.1
+    # The floor replaces the profile threshold in both directions.
+    strict = _runtime(FakeDB(), [Low(), Success()]).invoke(_request(confidence_floor=0.5))
+    assert strict.attempts == 2
+
+
 def test_rate_limit_is_enforced_before_invocation():
     runtime = _runtime(FakeDB(), [], rate_limiter=FixedWindowRateLimiter(limit=0))
     with pytest.raises(DecisionRuntimeError) as exc:

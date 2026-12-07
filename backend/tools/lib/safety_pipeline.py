@@ -35,6 +35,8 @@ from __future__ import annotations
 
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Any
 
 from backend.tools.lib.safety_base import SafetyCheckerBase, CheckResult
@@ -188,7 +190,8 @@ class SafetyPipeline:
             total_score += result.get("score", 0)
             all_reasons.extend(result.get("reasons", []))
             all_blocked.extend(result.get("blocked_patterns", []))
-            all_matched.extend(result.get("matched_patterns", []))
+            all_matched.extend({**m, "user_defined": bool(getattr(checker, "user_defined", False))}
+                               for m in result.get("matched_patterns", []))
             if getattr(checker, "user_defined", False):
                 user_parts[0] += result.get("score", 0)
                 user_parts[1].extend(result.get("reasons", []))
@@ -202,6 +205,8 @@ class SafetyPipeline:
         # additive and lets tool boundaries and telemetry distinguish the
         # deterministic path from a model decision.
         result_dict["decision_source"] = "deterministic"
+        # Additive: lets the SSH guard take its category out of the HMADS vote.
+        result_dict["matched_patterns"] = all_matched
         # The same verdict from user-defined rules alone: only these may floor
         # an accepted DMSS decision (see _apply_hmads_floor).
         result_dict["user_rules"] = _threshold_verdict(code, *user_parts)
@@ -224,138 +229,169 @@ class SafetyPipeline:
     def check(self, code: str, tool_type: str = "python",
               agent_context: dict[str, Any] | None = None,
               decim_settings: Any = None) -> dict:
-        """Run the HMADS/DMSS verdict, then the decision-model SSH read guard."""
-        result = self._check_primary(code, tool_type, agent_context, decim_settings)
-        return self._apply_ssh_read_guard(result, code, tool_type)
+        """HMADS, DMSS and the SSH guard run in parallel and vote on one verdict.
 
-    def _apply_ssh_read_guard(self, result: dict, code: str, tool_type: str) -> dict:
-        """Raise a verdict to approval when the decision model sees a ~/.ssh read.
-
-        Complements DMSS: HMADS patterns catch a literal ``.ssh`` path, the
-        ``safety.ssh_read`` profile also catches ones assembled indirectly
-        (variables, globs, encoding).  It only ever makes a verdict stricter and
-        is a no-op without an available decision model (profile off, no model,
-        timeout, low confidence, malformed answer), so it never blocks work on
-        its own failure.  A verdict that already needs approval is left alone.
+        Enforce mode: a DMSS answer at or above ``minimum_confidence`` wins
+        outright (HMADS then only counts through the opt-in ``hmads_floor``); a
+        less confident answer is a vote and the stricter of it and HMADS wins;
+        an unusable DMSS leaves HMADS in charge.  The ``safety.ssh_guard`` profile can
+        raise any verdict to approval, and when it is confident that nothing in
+        ``~/.ssh`` is touched, it removes HMADS's SSH matches from the vote.
+        Shadow mode: HMADS governs and the model is only recorded.
         """
-        if tool_type not in SCOPED_TOOL_TYPES or \
-                _LEVEL_RANK.get(result.get("level"), 0) >= _LEVEL_RANK["requires_approval"]:
-            return result
-        try:
-            from backend.agent_decisions import get_builtin_decision_runner, ssh_read_input
-            verdict = get_builtin_decision_runner().decide(
-                "safety.ssh_read", ssh_read_input(code, tool_type))
-        except Exception:
-            logger.debug("SSH read guard unavailable; verdict unchanged", exc_info=True)
-            return result
-        if not verdict or verdict.get("reads_ssh") is not True:
-            return result
+        voters = self._gather(code, tool_type, agent_context, decim_settings)
+        result, record = self._decide(code, tool_type, agent_context, voters)
+        result = _raise_for_ssh_guard(result, voters.guard)
+        if record is not None:
+            record(result)
+        return result
 
-        info = _generate_approval_info(["ssh_access"], 1)
-        info.update({"risk_level": "high",
-                     "description": "This action reads SSH keys or configuration, which may expose private credentials."})
-        guarded = dict(result)
-        guarded.update({
-            "level": "requires_approval",
-            "score": max(result.get("score", 0), 14),
-            "reasons": list(result.get("reasons") or []) + ["Decision model detected a read of the ~/.ssh directory."],
-            "blocked_patterns": list(result.get("blocked_patterns") or []) + ["ssh_access"],
-            "requires_approval": True,
-            "approval_info": info,
-            "decision_source": "ssh_read_guard",
-            "decim_safety": {**(result.get("decim_safety") or {}), "decision_source": "ssh_read_guard",
-                             "ssh_read_guard": True, "model_level": result.get("level")},
-        })
-        logger.warning("[safety_pipeline] SSH read guard raised %s -> requires_approval tool=%s",
-                       result.get("level"), tool_type)
-        return guarded
-
-    def _check_primary(self, code: str, tool_type: str = "python",
-                       agent_context: dict[str, Any] | None = None,
-                       decim_settings: Any = None) -> dict:
-        """Apply Decim Safety when operational, otherwise preserve HMADS exactly.
-
-        In ``enforce`` mode DMSS is consulted first and a confident decision is
-        final; HMADS runs only when DMSS is unusable (timeout, error, low
-        confidence, ...).  In ``shadow`` mode HMADS governs and always runs.
-        """
-        # `safety.command` is the preferred configuration source for DMSS. The
-        # bridge only classifies text; this pipeline retains final policy control.
+    # ------------------------------------------------------------------
+    # Parallel gather
+    # ------------------------------------------------------------------
+    def _gather(self, code, tool_type, agent_context, decim_settings) -> "_Voters":
+        """Start HMADS, the command-DMSS call and the SSH guard together."""
         profile = self._safety_command_profile()
+        settings = None
+        if profile is None:
+            settings = decim_settings if decim_settings is not None else self._load_settings()
+        legacy = (profile is None and settings is not None and settings.enabled
+                  and settings.mode != "off" and tool_type in SCOPED_TOOL_TYPES)
         if profile is not None:
+            threshold = float(profile.get("minimum_confidence", _DEFAULT_CONFIDENCE))
+        elif settings is not None:
+            threshold = float(settings.minimum_confidence)
+        else:
+            threshold = _DEFAULT_CONFIDENCE
+
+        jobs: dict[str, Any] = {"det": lambda: self._timed_deterministic(code, tool_type, agent_context)}
+        if profile is not None:
+            jobs["cmd"] = lambda: self._run_safety_command_profile(code, tool_type, agent_context)
+        elif legacy:
+            def _legacy():
+                resolver = self._decim_resolver or self._get_resolver()
+                return resolver.resolve(code, tool_type, agent_context, settings)
+            jobs["cmd"] = _legacy
+        if tool_type in SCOPED_TOOL_TYPES:
+            jobs["guard"] = lambda: self._run_ssh_guard(code, tool_type)
+
+        def _run(job):
             started = time.perf_counter()
-            outcome = self._run_safety_command_profile(code, tool_type, agent_context)
-            dmss_ms = _elapsed_ms(started)
-            metadata = {
-                "attempted": outcome.attempted,
-                "accepted": outcome.decision is not None,
-                "profile_key": "safety.command",
-                "profile_mode": outcome.mode,
-                "migration_source": "decision_profile",
-                "fallback_reason": outcome.fallback_reason,
-                "correlation_id": outcome.correlation_id,
-            }
-            if outcome.decision is not None:
-                metadata.update({"model_decision": outcome.decision,
-                                 "model_confidence": outcome.confidence,
-                                 "model_id": outcome.model_id,
-                                 "provider_key": outcome.provider_key,
-                                 "model_latency_ms": outcome.latency_ms})
-            if outcome.decision is not None and outcome.mode == "enforce":
-                deterministic = {}
-                result = _model_verdict(outcome.decision, "decision_profile", metadata,
-                                        "Command Safety", "safety_command")
+            try:
+                return job(), None, _elapsed_ms(started)
+            except Exception as exc:  # a voter that fails abstains
+                return None, exc, _elapsed_ms(started)
+
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            futures = {name: pool.submit(_run, job) for name, job in jobs.items()}
+            done = {name: future.result() for name, future in futures.items()}
+
+        det, det_error, _ = done["det"]
+        if det_error is not None:
+            raise det_error
+        cmd, cmd_error, cmd_ms = done.get("cmd", (None, None, 0))
+        guard, guard_error, _ = done.get("guard", (None, None, 0))
+        if guard_error is not None:
+            logger.debug("SSH guard unavailable; abstaining", exc_info=guard_error)
+        if cmd_error is not None and profile is not None:
+            logger.warning("safety.command profile failed; abstaining", exc_info=cmd_error)
+        return _Voters(det=det, profile=profile, settings=settings, legacy=legacy,
+                       cmd=cmd, cmd_error=cmd_error, cmd_ms=cmd_ms, guard=guard,
+                       threshold=threshold)
+
+    def _run_ssh_guard(self, code: str, tool_type: str) -> "_GuardVote | None":
+        from backend.agent_decisions import get_builtin_decision_runner, ssh_guard_input
+        decision = get_builtin_decision_runner().decide_detailed(
+            "safety.ssh_guard", ssh_guard_input(code, tool_type), confidence_floor=0.0)
+        if decision is None:
+            return None
+        flagged = [key for key in ("reads_ssh", "overwrite_ssh") if decision.values.get(key) is True]
+        return _GuardVote(flagged=flagged, confidence=decision.confidence)
+
+    # ------------------------------------------------------------------
+    # Decide
+    # ------------------------------------------------------------------
+    def _decide(self, code, tool_type, agent_context, voters: "_Voters"):
+        """Combine the voters. Returns ``(result, record)``; ``record(final)``
+        writes telemetry for the final verdict (after the SSH guard has acted)."""
+        det = voters.det
+        guard = voters.guard
+        # A confident "nothing in ~/.ssh is touched" outvotes HMADS's SSH matches.
+        hmads = (_without_ssh_matches(det, code)
+                 if guard is not None and not guard.flagged and guard.confident(voters.threshold)
+                 else det)
+
+        if voters.profile is not None:
+            return self._decide_profile(code, tool_type, agent_context, voters, hmads)
+        if not voters.legacy:
+            return hmads, None
+        return self._decide_legacy(code, tool_type, agent_context, voters, hmads)
+
+    def _decide_profile(self, code, tool_type, agent_context, voters, hmads):
+        outcome = voters.cmd
+        if outcome is None:  # the profile call itself failed: HMADS governs
+            from backend.dmss_decision_profile import SafetyCommandOutcome
+            outcome = SafetyCommandOutcome(True, fallback_reason="runtime_error")
+        metadata = {
+            "attempted": outcome.attempted,
+            "accepted": outcome.decision is not None,
+            "profile_key": "safety.command",
+            "profile_mode": outcome.mode,
+            "migration_source": "decision_profile",
+            "fallback_reason": outcome.fallback_reason,
+            "correlation_id": outcome.correlation_id,
+        }
+        if outcome.decision is not None:
+            metadata.update({"model_decision": outcome.decision,
+                             "model_confidence": outcome.confidence,
+                             "model_id": outcome.model_id,
+                             "provider_key": outcome.provider_key,
+                             "model_latency_ms": outcome.latency_ms,
+                             "confident": outcome.confident})
+        if outcome.decision is not None and outcome.mode == "enforce":
+            model = _model_verdict(outcome.decision, "decision_profile", metadata,
+                                   "Command Safety", "safety_command")
+            if outcome.confident:
+                result = model
                 # Same floor contract as the native DMSS path: HMADS may only
-                # make an accepted model decision stricter.
+                # make a confident model decision stricter.
                 floor_settings = self._load_settings()
                 if floor_settings is not None and getattr(floor_settings, "hmads_floor", False):
-                    deterministic = self._timed_deterministic(code, tool_type, agent_context)
-                    result = _apply_hmads_floor(result, deterministic)
+                    result = _apply_hmads_floor(result, hmads)
             else:
-                deterministic = self._timed_deterministic(code, tool_type, agent_context)
-                source = "deterministic_fallback" if outcome.decision is None else "deterministic_shadow"
-                result = dict(deterministic)
-                result["decision_source"] = source
-                result["decim_safety"] = {**metadata, "decision_source": source}
-            self._record_profile_outcome(code, tool_type, agent_context, deterministic, outcome,
-                                         result, dmss_ms)
-            return result
+                result = _vote(model, hmads, metadata)
+        else:
+            source = "deterministic_fallback" if outcome.decision is None else "deterministic_shadow"
+            result = dict(hmads)
+            result["decision_source"] = source
+            result["decim_safety"] = {**metadata, "decision_source": source}
 
-        settings = decim_settings
-        if settings is None:
-            settings = self._load_settings()
-        if settings is None or not settings.enabled or settings.mode == "off" \
-                or tool_type not in SCOPED_TOOL_TYPES:
-            return self._timed_deterministic(code, tool_type, agent_context)
+        def record(final):
+            self._record_profile_outcome(code, tool_type, agent_context, voters.det, outcome,
+                                         final, voters.cmd_ms)
+        return result, record
 
-        # Shadow compares against the HMADS verdict it leaves in charge; enforce
-        # only needs HMADS when the model's answer is unusable -- unless the
-        # HMADS floor is enabled, in which case HMADS always scores the command
-        # so its verdict can raise (never lower) the DMSS severity.
-        deterministic = None
-        if settings.mode == "shadow" or (
-                settings.mode == "enforce" and getattr(settings, "hmads_floor", False)):
-            deterministic = self._timed_deterministic(code, tool_type, agent_context)
+    def _decide_legacy(self, code, tool_type, agent_context, voters, hmads):
+        settings = voters.settings
+        resolution = voters.cmd
 
-        started = time.perf_counter()
-        try:
-            resolver = self._decim_resolver or self._get_resolver()
-            resolution = resolver.resolve(code, tool_type, agent_context, settings)
-        except Exception:
-            logger.exception("Decim Safety resolution failed; using deterministic result")
-            deterministic = deterministic or self._timed_deterministic(code, tool_type, agent_context)
-            result = dict(deterministic)
+        if voters.cmd_error is not None or resolution is None:
+            logger.error("Decim Safety resolution failed; using deterministic result",
+                         exc_info=voters.cmd_error)
+            result = dict(hmads)
             result["decision_source"] = "deterministic_fallback"
             result["decim_safety"] = {
                 "attempted": True, "accepted": False,
                 "decision_source": "deterministic_fallback",
                 "fallback_reason": "provider_error",
             }
-            self._record(settings, code, tool_type, agent_context, deterministic,
-                         model_decision=None, confidence=None, latency_ms=_elapsed_ms(started),
-                         fallback_reason="provider_error", decision_source="deterministic_fallback",
-                         final_level=deterministic["level"])
-            return result
+
+            def record(final):
+                self._record(settings, code, tool_type, agent_context, voters.det,
+                             model_decision=None, confidence=None, latency_ms=voters.cmd_ms,
+                             fallback_reason="provider_error", decision_source="deterministic_fallback",
+                             final_level=final["level"])
+            return result, record
 
         metadata = {
             "attempted": resolution.attempted,
@@ -365,20 +401,21 @@ class SafetyPipeline:
         }
 
         if not resolution.attempted:
-            return deterministic or self._timed_deterministic(code, tool_type, agent_context)
+            return hmads, None
 
         if resolution.decision is None:
-            deterministic = deterministic or self._timed_deterministic(code, tool_type, agent_context)
-            result = dict(deterministic)
+            result = dict(hmads)
             result["decision_source"] = "deterministic_fallback"
             result["decim_safety"] = {**metadata, "decision_source": "deterministic_fallback"}
-            self._record(settings, code, tool_type, agent_context, deterministic,
-                         model_decision=None, confidence=None, latency_ms=_elapsed_ms(started),
-                         fallback_reason=resolution.fallback_reason,
-                         decision_source="deterministic_fallback",
-                         correlation_id=resolution.correlation_id,
-                         final_level=deterministic["level"])
-            return result
+
+            def record(final):
+                self._record(settings, code, tool_type, agent_context, voters.det,
+                             model_decision=None, confidence=None, latency_ms=voters.cmd_ms,
+                             fallback_reason=resolution.fallback_reason,
+                             decision_source="deterministic_fallback",
+                             correlation_id=resolution.correlation_id,
+                             final_level=final["level"])
+            return result, record
 
         decision = resolution.decision
         metadata.update({
@@ -388,43 +425,41 @@ class SafetyPipeline:
             "model_decision": decision.decision,
             "model_confidence": decision.confidence,
             "model_latency_ms": decision.latency_ms,
+            "confident": resolution.confident,
         })
 
+        def record_decision(source):
+            def record(final):
+                event_id = self._record(
+                    settings, code, tool_type, agent_context, voters.det,
+                    model_decision=decision.decision, confidence=decision.confidence,
+                    latency_ms=decision.latency_ms, fallback_reason=None,
+                    decision_source=source if source else final["decision_source"],
+                    correlation_id=decision.correlation_id,
+                    provider_key=decision.provider_key,
+                    model_id=decision.model_id, policy_version=decision.policy_version,
+                    final_level=final["level"])
+                if event_id:
+                    final.setdefault("decim_safety", {})["event_id"] = event_id
+            return record
+
         if settings.mode == "shadow":
-            result = dict(deterministic)
+            result = dict(hmads)
             result["decision_source"] = "deterministic_shadow"
             result["decim_safety"] = {**metadata, "decision_source": "deterministic_shadow"}
-            event_id = self._record(settings, code, tool_type, agent_context, deterministic,
-                                    model_decision=decision.decision, confidence=decision.confidence,
-                                    latency_ms=decision.latency_ms, fallback_reason=None,
-                                    decision_source="deterministic_shadow",
-                                    correlation_id=decision.correlation_id,
-                                    provider_key=decision.provider_key,
-                                    model_id=decision.model_id, policy_version=decision.policy_version,
-                                    final_level=deterministic["level"])
-            if event_id:
-                result["decim_safety"]["event_id"] = event_id
-            return result
+            return result, record_decision("deterministic_shadow")
 
-        # In enforce mode an accepted Decim decision governs the public verdict.
-        # With the HMADS floor enabled, the deterministic verdict already scored
-        # above can only make it stricter, never more permissive.
-        result = _model_verdict(decision.decision, "decim", metadata, "Decim Safety", "decim")
-        if deterministic is not None:
-            result = _apply_hmads_floor(result, deterministic)
-        level = result["level"]
-
-        event_id = self._record(settings, code, tool_type, agent_context, deterministic or {},
-                                model_decision=decision.decision, confidence=decision.confidence,
-                                latency_ms=decision.latency_ms, fallback_reason=None,
-                                decision_source=result["decision_source"],
-                                correlation_id=decision.correlation_id,
-                                provider_key=decision.provider_key,
-                                model_id=decision.model_id, policy_version=decision.policy_version,
-                                final_level=level)
-        if event_id:
-            result["decim_safety"]["event_id"] = event_id
-        return result
+        # In enforce mode a confident decision governs the public verdict; with
+        # the HMADS floor enabled, HMADS can only make it stricter.  A less
+        # confident decision is a vote: the stricter verdict wins.
+        model = _model_verdict(decision.decision, "decim", metadata, "Decim Safety", "decim")
+        if resolution.confident:
+            result = model
+            if getattr(settings, "hmads_floor", False):
+                result = _apply_hmads_floor(result, hmads)
+        else:
+            result = _vote(model, hmads, metadata)
+        return result, record_decision(None)
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -597,6 +632,115 @@ class SafetyPipeline:
             return None
 
 
+# Confidence at or above which a model answer is final when no setting says otherwise.
+_DEFAULT_CONFIDENCE = 0.90
+# HMADS categories the safety.ssh_guard profile speaks for.
+_SSH_CATEGORIES = frozenset({"ssh_access", "ssh_key"})
+
+
+@dataclass(frozen=True)
+class _GuardVote:
+    """The safety.ssh_guard answer: which measures were true, and how sure the model was."""
+
+    flagged: list
+    confidence: float | None = None
+
+    def confident(self, threshold: float) -> bool:
+        return self.confidence is not None and self.confidence >= threshold
+
+
+@dataclass
+class _Voters:
+    """Everything the parallel gather produced for one check."""
+
+    det: dict
+    profile: dict | None = None
+    settings: Any = None
+    legacy: bool = False
+    cmd: Any = None
+    cmd_error: Exception | None = None
+    cmd_ms: int = 0
+    guard: _GuardVote | None = None
+    threshold: float = _DEFAULT_CONFIDENCE
+
+
+def _without_ssh_matches(det: dict, code: str = "") -> dict:
+    """The HMADS verdict with its built-in SSH matches taken out.
+
+    The score is the original minus the dropped weights (an approximation: the
+    AST layer and modifiers are not re-run).  User-defined rules are never
+    dropped.  Returns ``det`` itself when no SSH match is present.
+    """
+    matched = det.get("matched_patterns") or []
+    dropped = [m for m in matched if m.get("category") in _SSH_CATEGORIES and not m.get("user_defined")]
+    if not dropped:
+        return det
+    categories = {m["category"] for m in dropped}
+    descriptions = {m.get("description") for m in dropped}
+    kept = [m for m in matched if m not in dropped]
+    verdict = _threshold_verdict(
+        code,
+        max(0, det.get("score", 0) - sum(m.get("weight", 0) for m in dropped)),
+        [r for r in det.get("reasons") or [] if r not in descriptions],
+        [b for b in det.get("blocked_patterns") or [] if b not in categories],
+        kept,
+    )
+    out = dict(det)
+    out.update(verdict)
+    out["matched_patterns"] = kept
+    out["ssh_matches_dropped"] = sorted(categories)
+    return out
+
+
+def _vote(model: dict, hmads: dict, metadata: dict) -> dict:
+    """A model answer below the confidence bar against HMADS: the stricter wins.
+
+    A tie goes to HMADS, whose verdict carries the specific reasons and the
+    approval details.
+    """
+    model_level, hmads_level = model.get("level", "safe"), hmads.get("level", "safe")
+    hmads_wins = _LEVEL_RANK.get(hmads_level, 0) >= _LEVEL_RANK.get(model_level, 0)
+    result = dict(hmads if hmads_wins else model)
+    result["decision_source"] = "vote"
+    result["decim_safety"] = {**metadata, "decision_source": "vote",
+                              "model_level": model_level, "hmads_level": hmads_level}
+    if hmads_wins and hmads_level != model_level:
+        result["reasons"] = list(result.get("reasons") or []) + [
+            f"Vote: HMADS ({hmads_level}) is stricter than the model ({model_level})."]
+    return result
+
+
+def _raise_for_ssh_guard(result: dict, guard: "_GuardVote | None") -> dict:
+    """Raise a verdict to approval when safety.ssh_guard saw a read or overwrite in ~/.ssh.
+
+    Applies at any confidence (a hesitant "yes" still asks the user) and never
+    lowers a verdict that already needs approval or is blocked.
+    """
+    if guard is None or not guard.flagged \
+            or _LEVEL_RANK.get(result.get("level"), 0) >= _LEVEL_RANK["requires_approval"]:
+        return result
+    what = " and ".join({"reads_ssh": "read", "overwrite_ssh": "overwrite"}[k] for k in guard.flagged)
+    info = _generate_approval_info(["ssh_access"], 1)
+    info.update({"risk_level": "high",
+                 "description": "This action touches SSH keys or configuration, which may expose or replace private credentials."})
+    guarded = dict(result)
+    guarded.update({
+        "level": "requires_approval",
+        "score": max(result.get("score", 0), 14),
+        "reasons": list(result.get("reasons") or []) + [f"Decision model detected an {what} of files in ~/.ssh."],
+        "blocked_patterns": list(result.get("blocked_patterns") or []) + ["ssh_access"],
+        "requires_approval": True,
+        "approval_info": info,
+        "decision_source": "ssh_guard",
+        "decim_safety": {**(result.get("decim_safety") or {}), "decision_source": "ssh_guard",
+                         "ssh_guard": list(guard.flagged), "ssh_guard_confidence": guard.confidence,
+                         "model_level": result.get("level")},
+    })
+    logger.warning("[safety_pipeline] SSH guard raised %s -> requires_approval (%s)",
+                   result.get("level"), what)
+    return guarded
+
+
 def _model_verdict(decision: str, source: str, metadata: dict,
                    label: str, pattern_prefix: str) -> dict:
     """Build the public verdict for an accepted enforce-mode model decision."""
@@ -705,8 +849,12 @@ def verdict_provenance(safety: dict | None) -> dict:
         source, mode = "rules", "shadow"
     elif decision_source == "deterministic_fallback":
         source, mode = "rules", "fallback"
-    elif decision_source == "ssh_read_guard":
-        source, mode = "dmss", "enforce"
+    elif decision_source == "ssh_guard":
+        source, mode = "guard", "enforce"
+    elif decision_source == "vote":
+        # HMADS and a less-than-confident DMSS answer disagreed or agreed; the
+        # stricter one stands, so the badge names the rules, not the model.
+        source, mode = "rules", "vote"
     elif decision_source == "decim_floor":
         # DMSS answered, HMADS overruled it: attribute the decision to the rules
         # so the badge never claims the model cleared something it did not.

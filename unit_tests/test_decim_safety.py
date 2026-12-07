@@ -137,12 +137,17 @@ def test_resolver_accepts_confident_decision():
     assert result.decision.correlation_id
 
 
-def test_resolver_falls_back_on_low_confidence():
+def test_resolver_returns_a_low_confidence_decision_as_a_vote():
     resolver = _resolver({"systemone": _Provider(_decision("allow", 0.4))})
     result = resolver.resolve("echo hi", "bash", {}, _settings(mode="enforce"))
     assert result.attempted is True
-    assert result.decision is None
-    assert result.fallback_reason == "low_confidence"
+    assert result.decision.decision == "allow"
+    assert result.confident is False
+    assert result.fallback_reason is None
+    # A hesitant answer is not a provider failure.
+    assert resolver.breaker.permits(_settings(mode="enforce"))
+    assert _resolver({"systemone": _Provider(_decision("allow", 0.95))}).resolve(
+        "echo hi", "bash", {}, _settings(mode="enforce")).confident is True
 
 
 def test_resolver_isolates_provider_exceptions():
@@ -448,12 +453,13 @@ def test_enforce_valid_review_requires_approval():
     assert result["approval_info"]
 
 
-def test_enforce_fallback_preserves_deterministic_result():
+def test_enforce_low_confidence_allow_is_outvoted_by_stricter_hmads():
     pipeline = _pipeline(_Provider(_decision("allow", 0.1)))
     result = pipeline.check(UNSAFE_BASH, tool_type="bash", decim_settings=_settings(mode="enforce"))
     assert result["level"] != "safe"
-    assert result["decision_source"] == "deterministic_fallback"
-    assert result["decim_safety"]["fallback_reason"] == "low_confidence"
+    assert result["decision_source"] == "vote"
+    assert result["decim_safety"]["model_level"] == "safe"
+    assert result["decim_safety"]["confident"] is False
 
 
 def test_disabled_decim_skips_model_entirely():
