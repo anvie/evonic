@@ -170,16 +170,21 @@ def execute(agent: dict, args: dict) -> dict:
         except Exception:
             pass
         try:
-            fallback = db.get_agent_fallback_model(target_id)
-            if fallback:
-                model_info["fallback"] = {
+            fallbacks = db.get_agent_fallback_models(target_id)
+        except Exception:
+            fallbacks = []
+        if fallbacks:
+            model_info["fallbacks"] = [
+                {
                     "id": fallback.get("id"),
                     "name": fallback.get("name"),
                     "provider": fallback.get("provider"),
                     "model_name": fallback.get("model_name"),
                 }
-        except Exception:
-            pass
+                for fallback in fallbacks
+            ]
+            # Legacy field: the first model of the chain.
+            model_info["fallback"] = model_info["fallbacks"][0]
         result["models"] = model_info
 
     return result

@@ -630,6 +630,30 @@ def _session_override_fallbacks(session_data, override_model) -> List[Dict[str, 
     return models
 
 
+def _agent_fallback_models(agent_id: str) -> List[Dict[str, Any]]:
+    """Enabled models of the agent's ordered fallback chain, in order.
+
+    Prefers ``db.get_agent_fallback_models`` (the JSON chain) and falls back to
+    the single-model accessor when a caller or test double only provides that.
+    Missing or disabled models are skipped, like the global chains.
+    """
+    try:
+        chain = db.get_agent_fallback_models(agent_id)
+    except Exception:
+        chain = None
+    if isinstance(chain, list):
+        return [model for model in chain
+                if model and model.get('enabled', True)]
+    models: List[Dict[str, Any]] = []
+    try:
+        single = db.get_agent_fallback_model(agent_id)
+    except Exception:
+        single = None
+    if single and single.get('enabled', True):
+        models.append(single)
+    return models
+
+
 def run_tool_loop(agent: Dict[str, Any],
                   agent_context: dict,
                   messages: List[dict],
@@ -1815,9 +1839,9 @@ def run_tool_loop(agent: Dict[str, Any],
             if error_type in ('provider_error', 'connection_error') and timeout_retries < max_timeout_retries:
                 timeout_retries += 1
                 from backend.agent_runtime import explorer as _explorer
-                _has_fallback = (
-                    _explorer.fallback_model(agent) or db.get_agent_fallback_model(agent_id)
-                ) is not None
+                _has_fallback = bool(
+                    _explorer.fallback_models(agent) or _agent_fallback_models(agent_id)
+                )
                 # If a fallback model is configured, only retry once then fall through
                 # to fallback logic (line ~573+). Without fallback: retry as usual.
                 if not _has_fallback or timeout_retries < 1:
@@ -2080,8 +2104,7 @@ def run_tool_loop(agent: Dict[str, Any],
             if not _fallback_candidates:
                 _fallback_candidates = _explorer.fallback_models(agent)
             if not _fallback_candidates:
-                _agent_fallback = db.get_agent_fallback_model(agent_id)
-                _fallback_candidates = [_agent_fallback] if _agent_fallback else []
+                _fallback_candidates = _agent_fallback_models(agent_id)
             _using_global_fallback = False
             if not _fallback_candidates and _using_global_default_model:
                 from backend.default_model_chain import get_fallback_models as _chain_models

@@ -32,6 +32,34 @@ MODEL_TYPES = ("llm", "decision")
 LEGACY_MODEL_TYPES = ("remote", "local")
 _DECISION_OPERATIONS = ("decision", "strict_output")
 
+# A per-agent fallback chain is capped like the global chains.
+MAX_AGENT_FALLBACKS = 5
+
+
+def _clean_model_ids(ids, limit: int = MAX_AGENT_FALLBACKS) -> List[str]:
+    """Drop blanks and duplicates, keep order, cap at the maximum."""
+    out: List[str] = []
+    for model_id in ids or []:
+        model_id = str(model_id or "").strip()
+        if model_id and model_id not in out:
+            out.append(model_id)
+    return out[:limit]
+
+
+def _decode_chain(raw: Any) -> List[str]:
+    """Read a stored fallback chain value (JSON text or list) as ids."""
+    if not raw:
+        return []
+    if isinstance(raw, (list, tuple)):
+        return [str(item).strip() for item in raw if str(item or "").strip()]
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if isinstance(parsed, list):
+        return [str(item).strip() for item in parsed if str(item or "").strip()]
+    return []
+
 
 def normalize_model_type(value: Any) -> str:
     return "decision" if value == "decision" else "llm"
@@ -230,39 +258,82 @@ class ModelsMixin:
         """Deprecated alias — use set_agent_model()."""
         return self.set_agent_model(agent_id, model_id)
 
+    def get_agent_fallback_model_ids(self, agent_id: str) -> List[str]:
+        """Ordered fallback model ids configured for an agent (may be empty).
+
+        The JSON ``fallback_model_ids`` chain is authoritative; a row written
+        before the chain existed reads as a one-model chain from the legacy
+        ``fallback_model_id`` column. An id equal to the agent's own primary
+        model is dropped so the chain never retries the model that just failed.
+        """
+        with self._connect() as conn:
+            cursor = conn.cursor()
+            try:
+                cursor.execute(
+                    "SELECT fallback_model_ids, fallback_model_id, model_id "
+                    "FROM agents WHERE id = ?",
+                    (agent_id,),
+                )
+                row = cursor.fetchone()
+            except sqlite3.OperationalError:
+                return []
+        if not row:
+            return []
+        chain_json, legacy_id, primary_id = row[0], row[1], row[2]
+        ids = _decode_chain(chain_json) or ([legacy_id] if legacy_id else [])
+        return [mid for mid in _clean_model_ids(ids) if mid != primary_id]
+
+    def get_agent_fallback_models(self, agent_id: str) -> List[Dict[str, Any]]:
+        """Enabled fallback model rows for an agent, in chain order."""
+        models: List[Dict[str, Any]] = []
+        for model_id in self.get_agent_fallback_model_ids(agent_id):
+            model = self.get_model_by_id(model_id)
+            if model and model.get('enabled', True):
+                models.append(model)
+        return models
+
     def get_agent_fallback_model(self, agent_id: str) -> Optional[Dict[str, Any]]:
-        """Return agent's fallback model or None.
+        """Return the first model of the agent's fallback chain, or None.
 
         Unlike get_agent_default_model, there is no global fallback —
         if the agent has no fallback configured, returns None.
         """
-        with self._connect() as conn:
-            conn.row_factory = sqlite3.Row
-            cursor = conn.cursor()
-            cursor.execute("SELECT fallback_model_id FROM agents WHERE id = ?", (agent_id,))
-            row = cursor.fetchone()
-            if row and row["fallback_model_id"]:
-                cursor.execute(f"SELECT {_MODEL_COLUMNS} FROM llm_models WHERE id = ?", (row["fallback_model_id"],))
-                model_row = cursor.fetchone()
-                if model_row:
-                    return _decode_capabilities(dict(model_row))
-            return None
+        models = self.get_agent_fallback_models(agent_id)
+        return models[0] if models else None
 
-    def set_agent_fallback_model(self, agent_id: str, model_id: Optional[str]) -> bool:
-        """Set agent's fallback model. model_id can be None to clear."""
-        if model_id:
+    def set_agent_fallback_models(self, agent_id: str, model_ids) -> bool:
+        """Replace an agent's ordered fallback chain (up to MAX_AGENT_FALLBACKS).
+
+        Ids are validated, canonicalized, deduplicated and capped; the first
+        entry is mirrored into ``fallback_model_id`` so older readers keep
+        working. Returns False (leaving the stored chain untouched) when any id
+        does not resolve to a chat model. An empty list clears the chain.
+        """
+        canonical: List[str] = []
+        for model_id in _clean_model_ids(model_ids):
             model = self.get_model_by_id(model_id)
             if not model or model.get('type') == 'decision':
                 return False
-            model_id = model['id']  # canonicalize legacy ids
+            canonical.append(model['id'])
         with self._connect() as conn:
             cursor = conn.cursor()
+            cursor.execute("SELECT model_id FROM agents WHERE id = ?", (agent_id,))
+            row = cursor.fetchone()
+            primary_id = row[0] if row else None
+            chain = [mid for mid in canonical if mid != primary_id]
             cursor.execute(
-                "UPDATE agents SET fallback_model_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (model_id, agent_id)
+                "UPDATE agents SET fallback_model_ids = ?, fallback_model_id = ?, "
+                "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (json.dumps(chain) if chain else None,
+                 chain[0] if chain else None, agent_id),
             )
             conn.commit()
             return cursor.rowcount > 0
+
+    def set_agent_fallback_model(self, agent_id: str, model_id: Optional[str]) -> bool:
+        """Set a single fallback model (replaces the chain). None clears it."""
+        return self.set_agent_fallback_models(
+            agent_id, [model_id] if model_id else [])
 
     def create_model(self, model_data: Dict[str, Any]) -> str:
         """Create a new model. Returns model ID.
@@ -374,6 +445,16 @@ class ModelsMixin:
                     references["agents"].extend(f"{column}:{row[0]}" for row in cursor.fetchall())
                 except sqlite3.OperationalError:
                     continue
+            # A model may only appear deeper in an agent's ordered fallback chain.
+            try:
+                cursor.execute(
+                    "SELECT id FROM agents "
+                    "WHERE instr(COALESCE(fallback_model_ids, ''), ?) > 0",
+                    (json.dumps(model_id),))
+                references["agents"].extend(
+                    f"fallback_model_ids:{row[0]}" for row in cursor.fetchall())
+            except sqlite3.OperationalError:
+                pass
             cursor.execute("SELECT profile_key FROM decision_profiles WHERE primary_model_id = ? OR fallback_model_id = ? "
                            "OR instr(COALESCE(fallback_model_ids_json, ''), ?) > 0",
                            (model_id, model_id, json.dumps(model_id)))

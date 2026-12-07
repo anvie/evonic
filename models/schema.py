@@ -540,6 +540,14 @@ class SchemaMixin:
             except sqlite3.OperationalError:
                 pass
 
+            # Migration: ordered per-agent fallback chain (JSON list of model
+            # ids). fallback_model_id stays the mirror of its first entry so
+            # older readers keep working.
+            try:
+                cursor.execute("ALTER TABLE agents ADD COLUMN fallback_model_ids TEXT")
+            except sqlite3.OperationalError:
+                pass
+
             # Migration: add model_id (renamed from default_model_id for clarity)
             try:
                 cursor.execute("ALTER TABLE agents ADD COLUMN model_id TEXT")

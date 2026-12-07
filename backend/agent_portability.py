@@ -1,5 +1,6 @@
 """Portable, versioned agent export and import support."""
 
+import json
 import os
 import re
 import shutil
@@ -24,7 +25,8 @@ CONFIG_KEYS = frozenset({
     "attachment_max_size_mb", "artifacts_enabled", "safety_checker_enabled",
     "disable_parallel_tool_execution", "disable_turn_prefetch",
     "agent_messaging_enabled", "tool_compression_enabled", "message_wrapper_enabled",
-    "fallback_model_id", "model_id", "audio_enabled", "video_enabled", "run_as_user",
+    "fallback_model_id", "fallback_model_ids", "model_id",
+    "audio_enabled", "video_enabled", "run_as_user",
     "bash_exec_enabled", "vision_model_id", "inter_agent_clear_context",
     "builtin_tools_enabled", "messaging_acl", "messaging_acl_mode", "memory_engine",
     "kb_organizer_mode", "enable_cmp", "always_execute",
@@ -143,6 +145,24 @@ def validate_payload(payload: Any) -> Dict[str, Any]:
         except InvalidReasoningEffort as exc:
             raise AgentPortabilityError(
                 f"agent.configuration.reasoning_effort is invalid: {exc}") from exc
+    if "fallback_model_ids" in agent["configuration"]:
+        # The ordered fallback chain travels as a JSON list in a string, the
+        # only shape the configuration's scalar-value rule allows.
+        raw = agent["configuration"]["fallback_model_ids"]
+        chain: List[str] = []
+        if raw not in (None, ""):
+            _require(isinstance(raw, str),
+                     "agent.configuration.fallback_model_ids must be a JSON list of model ids.")
+            try:
+                parsed = json.loads(raw)
+            except (TypeError, ValueError) as exc:
+                raise AgentPortabilityError(
+                    "agent.configuration.fallback_model_ids must be a JSON list of model ids.") from exc
+            _require(isinstance(parsed, list)
+                     and all(isinstance(item, str) and item for item in parsed),
+                     "agent.configuration.fallback_model_ids must be a JSON list of model ids.")
+            chain = parsed
+        agent["configuration"]["fallback_model_ids"] = json.dumps(chain) if chain else None
     for field in ("tools", "skills"):
         _require(isinstance(agent[field], list) and all(isinstance(value, str) and value for value in agent[field]), f"agent.{field} must be a list of identifiers.")
         _require(all(DEPENDENCY_ID_RE.fullmatch(value) for value in agent[field]), f"agent.{field} contains an invalid identifier.")

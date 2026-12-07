@@ -4,6 +4,8 @@
 {% block content %}
 <link rel="stylesheet" href="{{ url_for('static', filename='css/state-ui.css') }}?v=18">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/ask-user.css') }}?v=3">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/model-chain.css') }}?v=12">
+<script src="{{ url_for('static', filename='js/model-chain.js') }}?v=10"></script>
 <!-- Toast Container -->
 <style>
 footer { display: none; }
@@ -1579,20 +1581,10 @@ html.dark #tab-general { --gs-line: rgb(148 163 184 / .22); --gs-surface: rgb(14
         </div>
         <div class="gcard bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-600 p-6">
             <div class="gcard-h"><span class="gcard-ic"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/></svg></span><div><h3>Model &amp; Environment</h3><p>Which model runs the agent and where it executes</p></div></div>
-            <div class="mb-4">
-                <label class="block mb-1 text-gray-600 dark:text-gray-300 text-sm font-medium">Model</label>
-                <select id="agent-model-select" data-ev-combobox class="w-full p-2.5 border border-gray-300 rounded-md text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/10 dark:bg-gray-700 dark:text-gray-100">
-                    <option value="">-- Use global default --</option>
-                </select>
-                <p class="text-xs text-gray-400 mt-1">Select a model configured in Settings &gt; Models. "Use global default" uses whichever model is marked as default.</p>
-            </div>
-            <div class="mb-4">
-                <label class="block mb-1 text-gray-600 dark:text-gray-300 text-sm font-medium">Fallback Model</label>
-                <select id="agent-fallback-model-select" data-ev-combobox class="w-full p-2.5 border border-gray-300 rounded-md text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/10 dark:bg-gray-700 dark:text-gray-100">
-                    <option value="">-- None (no fallback) --</option>
-                </select>
-                <p class="text-xs text-gray-400 mt-1">If the primary model fails after all retries, the agent will automatically attempt this fallback model. Leave empty to skip fallback.</p>
-            </div>
+            <!-- Model chain: main model + ordered fallbacks, rendered by the
+                 shared ModelChain component. An empty main model follows the
+                 default model and its chain from System Settings. -->
+            <div id="agent-model-chain" class="mb-4"></div>
             <div class="mb-4">
                 <label class="block mb-1 text-gray-600 dark:text-gray-300 text-sm font-medium" for="agent-reasoning-effort">Reasoning Effort</label>
                 <select id="agent-reasoning-effort" data-ev-combobox class="w-full p-2.5 border border-gray-300 rounded-md text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/10 dark:bg-gray-700 dark:text-gray-100">
@@ -4258,18 +4250,6 @@ async function putAgent(body) {
     return data;
 }
 
-async function saveAgentModel() {
-    const model_id = document.getElementById('agent-model-select').value || null;
-    const fallback_model_id = document.getElementById('agent-fallback-model-select').value || null;
-    const res = await fetch(`/api/agents/${AGENT_ID}/model`, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ model_id, fallback_model_id }),
-    });
-    const data = await res.json();
-    if (!data.success) throw new Error(data.error || 'Failed to set model');
-}
-
 async function saveSummarizePrompt() {
     const override = document.getElementById('agent-summarize-prompt-override').checked;
     const val = override ? (document.getElementById('agent-summarize-prompt').value || null) : null;
@@ -4325,8 +4305,6 @@ const AgentAutoSave = {
         { id: 'agent-help-enabled', key: 'help_enabled', type: 'bool' },
         // Special-handled controls (persist fn registered below); listed here so
         // they still get change/blur listeners wired.
-        { id: 'agent-model-select' },
-        { id: 'agent-fallback-model-select' },
         { id: 'agent-workspace' },
         { id: 'agent-attachment-max-mb' },
         { id: 'agent-builtin-tools' },
@@ -4338,9 +4316,6 @@ const AgentAutoSave = {
     init() {
         if (this._inited) return; // idempotent — safe across soft agent switches
         this._inited = true;
-        // Composite model save (primary + fallback together).
-        this._handlers['agent-model-select'] = saveAgentModel;
-        this._handlers['agent-fallback-model-select'] = saveAgentModel;
         // Workspace change requires a reload (affects sandbox paths) — parity
         // with the old saveGeneral behavior.
         this._handlers['agent-workspace'] = async (el) => {
@@ -9283,8 +9258,16 @@ document.addEventListener('evonic:agent-state-changed', function() {
     refreshSessionState();
 });
 
-// ==================== Model Selector ====================
+// ==================== Model chain ====================
+// Settings → Model & Environment uses the shared ModelChain component: one
+// main model plus up to five ordered fallbacks. An empty main model means
+// "global default": the agent follows the default model *and* its fallback
+// chain from System Settings.
+let _agentModelChain = null;
+
 async function loadAgentModelSelector() {
+    const root = document.getElementById('agent-model-chain');
+    if (!root || typeof ModelChain === 'undefined') return;
     try {
         const [modelsRes, agentModelRes] = await Promise.all([
             fetch('/api/models'),
@@ -9292,16 +9275,50 @@ async function loadAgentModelSelector() {
         ]);
         const modelsData = await modelsRes.json();
         const agentModelData = await agentModelRes.json();
-        const currentModelId = agentModelData.model_id || '';
-        const currentFallbackModelId = agentModelData.fallback_model_id || '';
-
-        const sel = document.getElementById('agent-model-select');
-        const fbSel = document.getElementById('agent-fallback-model-select');
-        const models = modelsData.models || [];
-        ui.populateModelSelect(sel, models, { selectedValue: currentModelId });
-        ui.populateModelSelect(fbSel, models, { selectedValue: currentFallbackModelId });
+        if (!_agentModelChain) {
+            _agentModelChain = new ModelChain(root, {
+                title: 'Model',
+                description: 'The main model runs this agent; the fallbacks are tried in order when it fails.',
+                fallbacks: agentModelData.fallback_max || 5,
+                mainLabel: 'Main',
+                mainEmptyText: 'Global default model',
+                inherit: {
+                    label: 'Global default model',
+                    note: 'Uses the default model and its fallback chain from System Settings.',
+                    href: '/system#general-models-routing',
+                },
+                onSave: async ({ mainId, fallbackIds }) => {
+                    const res = await fetch(`/api/agents/${AGENT_ID}/model`, {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({
+                            model_id: mainId || null,
+                            fallback_model_ids: fallbackIds,
+                        }),
+                    });
+                    const data = await res.json().catch(() => ({}));
+                    if (!res.ok || !data.success) {
+                        throw new Error(data.error || 'Failed to set model');
+                    }
+                    return {
+                        mainId: data.model_id || '',
+                        fallbackIds: data.fallback_model_ids || [],
+                    };
+                },
+            });
+        }
+        const globalDefault = agentModelData.global_default || {};
+        _agentModelChain.setModels(modelsData.models || []);
+        _agentModelChain.setInherited({
+            mainId: globalDefault.model_id || '',
+            fallbackIds: globalDefault.fallback_model_ids || [],
+        });
+        _agentModelChain.setValue({
+            mainId: agentModelData.model_id || '',
+            fallbackIds: agentModelData.fallback_model_ids || [],
+        });
     } catch (err) {
-        console.error('[ModelSelector] Failed to load:', err);
+        console.error('[ModelChain] Failed to load:', err);
     }
 }
 // Settings-tab data loads lazily on first open of the tab (see showTab) so

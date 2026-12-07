@@ -11,7 +11,12 @@ from flask import Blueprint, Response, jsonify, request
 from backend import model_transfer
 from backend.tools.lib.model_routing_contracts import AdapterKey, ContractValidationError, parse_capabilities
 from models.db import db
-from models.mixins.models import LEGACY_MODEL_TYPES, MODEL_TYPES, normalize_model_type
+from models.mixins.models import (
+    LEGACY_MODEL_TYPES,
+    MAX_AGENT_FALLBACKS,
+    MODEL_TYPES,
+    normalize_model_type,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -720,7 +725,7 @@ def api_test_model(model_id):
 
 @models_bp.route("/api/agents/<agent_id>/model", methods=["GET"])
 def api_get_agent_model(agent_id):
-    """Get agent's default model and fallback model."""
+    """Get the agent's model chain: primary model plus ordered fallbacks."""
     agent = db.get_agent(agent_id)
     if not agent:
         return jsonify({"error": "Agent not found"}), 404
@@ -728,44 +733,80 @@ def api_get_agent_model(agent_id):
     model = db.get_agent_model(agent_id)
     if model:
         _sanitize_model(model)
-    fallback_model = db.get_agent_fallback_model(agent_id)
-    if fallback_model:
+    fallback_ids = db.get_agent_fallback_model_ids(agent_id)
+    fallback_models = db.get_agent_fallback_models(agent_id)
+    for fallback_model in fallback_models:
         _sanitize_model(fallback_model)
+    # The global default chain an agent follows when it has no model of its own.
+    from backend.default_model_chain import get_fallback_ids as _default_fallback_ids
+    default_model = db.get_default_model() or {}
     return jsonify(
         {
             "agent_id": agent_id,
             "model_id": agent.get("model_id"),
             "model": model,
-            "fallback_model_id": agent.get("fallback_model_id"),
-            "fallback_model": fallback_model,
+            "fallback_model_ids": fallback_ids,
+            "fallback_models": fallback_models,
+            # Legacy single-fallback fields (first chain entry).
+            "fallback_model_id": fallback_ids[0] if fallback_ids else None,
+            "fallback_model": fallback_models[0] if fallback_models else None,
+            "fallback_max": MAX_AGENT_FALLBACKS,
+            "global_default": {
+                "model_id": default_model.get("id"),
+                "fallback_model_ids": _default_fallback_ids(db),
+            },
         }
     )
 
 
 @models_bp.route("/api/agents/<agent_id>/model", methods=["POST"])
 def api_set_agent_model(agent_id):
-    """Set agent's default model and/or fallback model."""
+    """Set the agent's primary model and/or ordered fallback chain."""
     agent = db.get_agent(agent_id)
     if not agent:
         return jsonify({"error": "Agent not found"}), 404
 
-    data = request.get_json()
-    model_id = data.get("model_id") if data else None
-    fallback_model_id = data.get("fallback_model_id") if data else None
+    data = request.get_json(silent=True) or {}
 
-    # Set primary model (None means "clear" → use global default)
-    success = db.set_agent_model(agent_id, model_id)
-    if not success and model_id:
-        return jsonify({"success": False, "error": "Failed to set primary model"}), 400
+    # Primary model (None means "clear" → use global default). Only touched
+    # when the caller sends it, so a fallback-only update cannot wipe it.
+    if "model_id" in data:
+        model_id = data.get("model_id") or None
+        success = db.set_agent_model(agent_id, model_id)
+        if not success and model_id:
+            return jsonify({"success": False, "error": "Failed to set primary model"}), 400
 
-    # Set fallback model (None means "clear" → no fallback)
-    # Only set if explicitly provided (even if None)
-    if "fallback_model_id" in (data or {}):
-        fb_success = db.set_agent_fallback_model(agent_id, fallback_model_id)
-        if not fb_success and fallback_model_id:
-            return jsonify({"success": False, "error": "Failed to set fallback model"}), 400
+    # Ordered fallback chain; the legacy single id is read as a one-model chain.
+    chain = None
+    if "fallback_model_ids" in data:
+        raw = data.get("fallback_model_ids")
+        if raw is None:
+            chain = []
+        elif isinstance(raw, list):
+            chain = raw
+        elif isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+            except (TypeError, ValueError):
+                parsed = None
+            chain = parsed if isinstance(parsed, list) else [raw]
+        else:
+            return jsonify({"success": False, "error": "fallback_model_ids must be a list"}), 400
+    elif "fallback_model_id" in data:
+        legacy_id = data.get("fallback_model_id") or None
+        chain = [legacy_id] if legacy_id else []
 
-    return jsonify({"success": True})
+    if chain is not None and not db.set_agent_fallback_models(agent_id, chain):
+        return jsonify({"success": False, "error": "Failed to set fallback models"}), 400
+
+    return jsonify(
+        {
+            "success": True,
+            "model_id": db.get_agent(agent_id).get("model_id"),
+            "fallback_model_ids": db.get_agent_fallback_model_ids(agent_id),
+        }
+    )
+
 
 
 @models_bp.route("/api/agents/<agent_id>/model/reset", methods=["POST"])

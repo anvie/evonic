@@ -20,6 +20,7 @@ DB agent, the super agent, or a normal sub-agent, so every guard is a no-op for
 them — guaranteeing zero behavior change for existing callers.
 """
 
+import json
 from typing import Any, Dict, List, Optional, Tuple
 
 SKILL_ID = 'explorer'
@@ -69,6 +70,30 @@ def primary_model(agent: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     return db.get_model_by_id(mid)
 
 
+def _chain_ids(agent: Optional[Dict[str, Any]]) -> List[str]:
+    """Fallback ids on an agent row/config, in order (may be empty).
+
+    Accepts the JSON chain column (a JSON list stored as text), an in-memory
+    list built by ``_model_fields``, or the legacy single ``fallback_model_id``.
+    """
+    agent = agent or {}
+    ids = agent.get('fallback_model_ids')
+    if isinstance(ids, str):
+        try:
+            ids = json.loads(ids)
+        except (TypeError, ValueError):
+            ids = [ids]
+    if not isinstance(ids, (list, tuple)):
+        ids = []
+    if not ids:
+        ids = [agent.get('fallback_model_id')]
+    out: List[str] = []
+    for fid in ids or []:
+        if fid and fid not in out:
+            out.append(fid)
+    return out
+
+
 def fallback_model_ids(agent: Optional[Dict[str, Any]]) -> List[str]:
     """Ordered fallback model ids configured for an explorer (may be empty).
 
@@ -77,15 +102,7 @@ def fallback_model_ids(agent: Optional[Dict[str, Any]]) -> List[str]:
     """
     if not is_explorer(agent):
         return []
-    agent = agent or {}
-    ids = agent.get('fallback_model_ids')
-    if not ids:
-        ids = [agent.get('fallback_model_id')]
-    out: List[str] = []
-    for fid in ids or []:
-        if fid and fid not in out:
-            out.append(fid)
-    return out
+    return _chain_ids(agent)
 
 
 def fallback_models(agent: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -194,8 +211,8 @@ def _model_fields(parent_agent: Dict[str, Any], skill_cfg: Dict[str, Any]) -> Di
     """
     if skill_cfg.get('inherit_parent_model'):
         model_id = parent_agent.get('model_id') or None
-        fb = parent_agent.get('fallback_model_id')
-        ids = [fb] if fb else []
+        # Copy the whole fallback chain, not just its first entry.
+        ids = _chain_ids(parent_agent)
     else:
         model_id = skill_cfg.get('model_id') or None
         ids = skill_cfg.get('fallback_model_ids') or []

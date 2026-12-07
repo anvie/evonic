@@ -218,6 +218,9 @@ DEFAULTS: Dict[str, Any] = {
     "learned_skills_enabled": 0,
     # Models
     "fallback_model_id": None,
+    # Ordered fallback chain (JSON list of model ids); the first entry mirrors
+    # into fallback_model_id above.
+    "fallback_model_ids": None,
     "model_id": None,
     "vision_model_id": None,
     # Per-agent override of the model's reasoning effort; None inherits.

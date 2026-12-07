@@ -44,15 +44,17 @@ def test_helper_is_exported_through_window_ui():
     assert "window.ui" in source
 
 
-def test_agent_detail_uses_shared_helper_for_primary_and_fallback():
+def test_agent_detail_uses_the_shared_model_chain_component():
     source = read_repo_file("templates/agent_detail.html")
 
-    assert "ui.populateModelSelect(sel, models, { selectedValue: currentModelId })" in source
-    assert (
-        "ui.populateModelSelect(fbSel, models, { selectedValue: currentFallbackModelId })"
-        in source
-    )
-    # The old inline grouping implementation must be gone.
+    # One main model plus ordered fallbacks, rendered by the shared component.
+    assert 'id="agent-model-chain"' in source
+    assert "new ModelChain(" in source
+    assert "js/model-chain.js" in source and "css/model-chain.css" in source
+    assert "fallback_model_ids" in source
+    # The old primary/fallback selects and hand-built groups must be gone.
+    assert "agent-model-select" not in source
+    assert "agent-fallback-model-select" not in source
     assert "modelsByProvider" not in source
     assert "const fallbackGroup = document.createElement('optgroup')" not in source
 

@@ -1,7 +1,47 @@
+import json
 import sqlite3
 from typing import Dict, Any, List, Optional
 
 from models.boolean import normalize_bool
+
+
+def _fallback_chain_json(raw: Any) -> Optional[str]:
+    """Normalise a per-agent fallback chain into JSON text (or None).
+
+    Accepts a list/tuple of ids or JSON text already stored in the column, so
+    cloning, portability import and direct writes all end up with one format.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)):
+        ids = [str(item).strip() for item in raw if str(item or "").strip()]
+        return json.dumps(ids) if ids else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return json.dumps([text])
+    if isinstance(parsed, list):
+        ids = [str(item).strip() for item in parsed if str(item or "").strip()]
+        return json.dumps(ids) if ids else None
+    return json.dumps([text])
+
+
+def _fallback_chain_first_id(chain_json: Optional[str]) -> Optional[str]:
+    """First id of a JSON chain column value, or None."""
+    if not chain_json:
+        return None
+    try:
+        parsed = json.loads(chain_json)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(parsed, list):
+        for item in parsed:
+            if str(item or "").strip():
+                return str(item).strip()
+    return None
 
 
 class AgentMixin:
@@ -11,7 +51,7 @@ class AgentMixin:
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
-            cursor.execute("SELECT id, name, description, system_prompt, vision_enabled, created_at, updated_at, summarize_threshold, summarize_tail, summarize_prompt, message_buffer_seconds, inject_agent_id, inject_datetime, send_intermediate_responses, outbound_buffer_seconds, enable_agent_state, workspace, is_super, enabled, default_model_id, sandbox_enabled, attachments_enabled, attachment_max_size_mb, send_file_allowed_path_regex, audio_enabled, video_enabled, artifacts_enabled, last_active_at, safety_checker_enabled, bash_exec_enabled, primary_channel_id, avatar_path, disable_parallel_tool_execution, disable_turn_prefetch, agent_messaging_enabled, session_count, fallback_model_id, model_id, reasoning_effort, tool_compression_enabled, message_wrapper_enabled, run_as_user, vision_model_id, inter_agent_clear_context, builtin_tools_enabled, workplace_id, messaging_acl, messaging_acl_mode, memory_engine, kb_organizer_mode, enable_cmp, always_execute, hidden_slash_commands, disabled_slash_commands, help_enabled, ask_user_enabled, learned_skills_enabled FROM agents ORDER BY last_active_at DESC NULLS LAST, name")
+            cursor.execute("SELECT id, name, description, system_prompt, vision_enabled, created_at, updated_at, summarize_threshold, summarize_tail, summarize_prompt, message_buffer_seconds, inject_agent_id, inject_datetime, send_intermediate_responses, outbound_buffer_seconds, enable_agent_state, workspace, is_super, enabled, default_model_id, sandbox_enabled, attachments_enabled, attachment_max_size_mb, send_file_allowed_path_regex, audio_enabled, video_enabled, artifacts_enabled, last_active_at, safety_checker_enabled, bash_exec_enabled, primary_channel_id, avatar_path, disable_parallel_tool_execution, disable_turn_prefetch, agent_messaging_enabled, session_count, fallback_model_id, fallback_model_ids, model_id, reasoning_effort, tool_compression_enabled, message_wrapper_enabled, run_as_user, vision_model_id, inter_agent_clear_context, builtin_tools_enabled, workplace_id, messaging_acl, messaging_acl_mode, memory_engine, kb_organizer_mode, enable_cmp, always_execute, hidden_slash_commands, disabled_slash_commands, help_enabled, ask_user_enabled, learned_skills_enabled FROM agents ORDER BY last_active_at DESC NULLS LAST, name")
             return [dict(row) for row in cursor.fetchall()]
 
     def get_enabled_agents_sorted(self, limit: int = None) -> List[Dict[str, Any]]:
@@ -19,7 +59,7 @@ class AgentMixin:
         Filters and sorts in SQL instead of Python for performance."""
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
-            sql = """SELECT id, name, description, system_prompt, vision_enabled, created_at, updated_at, summarize_threshold, summarize_tail, summarize_prompt, message_buffer_seconds, inject_agent_id, inject_datetime, send_intermediate_responses, outbound_buffer_seconds, enable_agent_state, workspace, is_super, enabled, default_model_id, sandbox_enabled, attachments_enabled, attachment_max_size_mb, send_file_allowed_path_regex, audio_enabled, video_enabled, artifacts_enabled, last_active_at, safety_checker_enabled, bash_exec_enabled, primary_channel_id, avatar_path, disable_parallel_tool_execution, disable_turn_prefetch, agent_messaging_enabled, session_count, fallback_model_id, model_id, reasoning_effort, tool_compression_enabled, message_wrapper_enabled, run_as_user, vision_model_id, inter_agent_clear_context, builtin_tools_enabled, workplace_id, messaging_acl, messaging_acl_mode, memory_engine, kb_organizer_mode, enable_cmp, always_execute, hidden_slash_commands, disabled_slash_commands, help_enabled, ask_user_enabled, learned_skills_enabled FROM agents
+            sql = """SELECT id, name, description, system_prompt, vision_enabled, created_at, updated_at, summarize_threshold, summarize_tail, summarize_prompt, message_buffer_seconds, inject_agent_id, inject_datetime, send_intermediate_responses, outbound_buffer_seconds, enable_agent_state, workspace, is_super, enabled, default_model_id, sandbox_enabled, attachments_enabled, attachment_max_size_mb, send_file_allowed_path_regex, audio_enabled, video_enabled, artifacts_enabled, last_active_at, safety_checker_enabled, bash_exec_enabled, primary_channel_id, avatar_path, disable_parallel_tool_execution, disable_turn_prefetch, agent_messaging_enabled, session_count, fallback_model_id, fallback_model_ids, model_id, reasoning_effort, tool_compression_enabled, message_wrapper_enabled, run_as_user, vision_model_id, inter_agent_clear_context, builtin_tools_enabled, workplace_id, messaging_acl, messaging_acl_mode, memory_engine, kb_organizer_mode, enable_cmp, always_execute, hidden_slash_commands, disabled_slash_commands, help_enabled, ask_user_enabled, learned_skills_enabled FROM agents
                      WHERE enabled = 1
                      ORDER BY last_active_at DESC NULLS LAST, name"""
             if limit is not None:
@@ -31,7 +71,7 @@ class AgentMixin:
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
-            cursor.execute("SELECT id, name, description, system_prompt, vision_enabled, created_at, updated_at, summarize_threshold, summarize_tail, summarize_prompt, message_buffer_seconds, inject_agent_id, inject_datetime, send_intermediate_responses, outbound_buffer_seconds, enable_agent_state, workspace, is_super, enabled, default_model_id, sandbox_enabled, attachments_enabled, attachment_max_size_mb, send_file_allowed_path_regex, audio_enabled, video_enabled, artifacts_enabled, last_active_at, safety_checker_enabled, bash_exec_enabled, primary_channel_id, avatar_path, disable_parallel_tool_execution, disable_turn_prefetch, agent_messaging_enabled, session_count, fallback_model_id, model_id, reasoning_effort, tool_compression_enabled, message_wrapper_enabled, run_as_user, vision_model_id, inter_agent_clear_context, builtin_tools_enabled, workplace_id, messaging_acl, messaging_acl_mode, memory_engine, kb_organizer_mode, enable_cmp, always_execute, dm_only, workplace_switch_enabled, workplace_switch_allowed, hidden_slash_commands, disabled_slash_commands, help_enabled, ask_user_enabled, learned_skills_enabled FROM agents WHERE id = ?", (agent_id,))
+            cursor.execute("SELECT id, name, description, system_prompt, vision_enabled, created_at, updated_at, summarize_threshold, summarize_tail, summarize_prompt, message_buffer_seconds, inject_agent_id, inject_datetime, send_intermediate_responses, outbound_buffer_seconds, enable_agent_state, workspace, is_super, enabled, default_model_id, sandbox_enabled, attachments_enabled, attachment_max_size_mb, send_file_allowed_path_regex, audio_enabled, video_enabled, artifacts_enabled, last_active_at, safety_checker_enabled, bash_exec_enabled, primary_channel_id, avatar_path, disable_parallel_tool_execution, disable_turn_prefetch, agent_messaging_enabled, session_count, fallback_model_id, fallback_model_ids, model_id, reasoning_effort, tool_compression_enabled, message_wrapper_enabled, run_as_user, vision_model_id, inter_agent_clear_context, builtin_tools_enabled, workplace_id, messaging_acl, messaging_acl_mode, memory_engine, kb_organizer_mode, enable_cmp, always_execute, dm_only, workplace_switch_enabled, workplace_switch_allowed, hidden_slash_commands, disabled_slash_commands, help_enabled, ask_user_enabled, learned_skills_enabled FROM agents WHERE id = ?", (agent_id,))
             row = cursor.fetchone()
             return dict(row) if row else None
 
@@ -75,6 +115,7 @@ class AgentMixin:
             'tool_compression_enabled': 1 if agent.get('tool_compression_enabled', 1) else 0,
             'message_wrapper_enabled': _bool('message_wrapper_enabled', True),
             'fallback_model_id': agent.get('fallback_model_id'),
+            'fallback_model_ids': _fallback_chain_json(agent.get('fallback_model_ids')),
             'default_model_id': agent.get('default_model_id'),
             'model_id': agent.get('model_id'),
             'audio_enabled': 1 if agent.get('audio_enabled') else 0,
@@ -124,7 +165,8 @@ class AgentMixin:
                    'avatar_path', 'disable_parallel_tool_execution', 'disable_turn_prefetch',
                    'agent_messaging_enabled', 'workplace_id',
                    'attachments_enabled', 'attachment_max_size_mb', 'send_file_allowed_path_regex', 'artifacts_enabled',
-                   'fallback_model_id', 'audio_enabled', 'video_enabled',
+                   'fallback_model_id', 'fallback_model_ids',
+                   'audio_enabled', 'video_enabled',
                    'model_id',
                    'run_as_user', 'bash_exec_enabled', 'vision_model_id',
                    'inter_agent_clear_context', 'builtin_tools_enabled', 'tool_compression_enabled',
@@ -135,6 +177,16 @@ class AgentMixin:
                    'hidden_slash_commands', 'disabled_slash_commands', 'help_enabled',
                    'ask_user_enabled', 'learned_skills_enabled'}
         updates = {k: v for k, v in data.items() if k in allowed}
+        if 'fallback_model_ids' in updates:
+            updates['fallback_model_ids'] = _fallback_chain_json(updates['fallback_model_ids'])
+            # Keep the legacy single-id mirror in step with the chain.
+            if 'fallback_model_id' not in updates:
+                updates['fallback_model_id'] = _fallback_chain_first_id(updates['fallback_model_ids'])
+        elif 'fallback_model_id' in updates:
+            # A legacy single-id write replaces the chain, exactly like the
+            # single-key fallbacks of the global chains.
+            updates['fallback_model_ids'] = _fallback_chain_json(
+                [updates['fallback_model_id']] if updates['fallback_model_id'] else [])
         if 'message_wrapper_enabled' in updates:
             updates['message_wrapper_enabled'] = 1 if normalize_bool(updates['message_wrapper_enabled'], True) else 0
         if 'help_enabled' in updates:
@@ -221,7 +273,7 @@ class AgentMixin:
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
-            cursor.execute("SELECT id, name, description, system_prompt, vision_enabled, created_at, updated_at, summarize_threshold, summarize_tail, summarize_prompt, message_buffer_seconds, inject_agent_id, inject_datetime, send_intermediate_responses, outbound_buffer_seconds, enable_agent_state, workspace, is_super, enabled, default_model_id, sandbox_enabled, attachments_enabled, attachment_max_size_mb, send_file_allowed_path_regex, audio_enabled, video_enabled, artifacts_enabled, last_active_at, safety_checker_enabled, bash_exec_enabled, primary_channel_id, avatar_path, disable_parallel_tool_execution, disable_turn_prefetch, agent_messaging_enabled, session_count, fallback_model_id, model_id, reasoning_effort, tool_compression_enabled, message_wrapper_enabled, run_as_user, vision_model_id, inter_agent_clear_context, builtin_tools_enabled, workplace_id, always_execute, help_enabled, ask_user_enabled, learned_skills_enabled FROM agents WHERE is_super = 1 LIMIT 1")
+            cursor.execute("SELECT id, name, description, system_prompt, vision_enabled, created_at, updated_at, summarize_threshold, summarize_tail, summarize_prompt, message_buffer_seconds, inject_agent_id, inject_datetime, send_intermediate_responses, outbound_buffer_seconds, enable_agent_state, workspace, is_super, enabled, default_model_id, sandbox_enabled, attachments_enabled, attachment_max_size_mb, send_file_allowed_path_regex, audio_enabled, video_enabled, artifacts_enabled, last_active_at, safety_checker_enabled, bash_exec_enabled, primary_channel_id, avatar_path, disable_parallel_tool_execution, disable_turn_prefetch, agent_messaging_enabled, session_count, fallback_model_id, fallback_model_ids, model_id, reasoning_effort, tool_compression_enabled, message_wrapper_enabled, run_as_user, vision_model_id, inter_agent_clear_context, builtin_tools_enabled, workplace_id, always_execute, help_enabled, ask_user_enabled, learned_skills_enabled FROM agents WHERE is_super = 1 LIMIT 1")
             row = cursor.fetchone()
             return dict(row) if row else None
 

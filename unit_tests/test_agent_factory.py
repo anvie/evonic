@@ -76,6 +76,7 @@ FULL_SPEC_VALUES = {
     "tool_compression_enabled": 0,
     "message_wrapper_enabled": 0,
     "fallback_model_id": "fallback-model-x",
+    "fallback_model_ids": json.dumps(["fallback-model-x"]),
     "model_id": "model-x",
     "audio_enabled": 1,
     "video_enabled": 1,
