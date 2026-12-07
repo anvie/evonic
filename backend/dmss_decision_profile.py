@@ -48,6 +48,9 @@ class SafetyCommandOutcome:
     latency_ms: int | None = None
     correlation_id: str | None = None
     fallback_reason: str | None = None
+    # True when confidence reaches the profile's ``minimum_confidence``: such a
+    # decision is final.  A lower one is a vote the pipeline weighs against HMADS.
+    confident: bool = True
 
 
 class SafetyCommandDecisionRunner:
@@ -89,6 +92,8 @@ class SafetyCommandDecisionRunner:
                 policy_metadata={"consumer": "dmss"}, correlation_id=correlation_id,
                 cancellation=DecisionCancellation(deadline_unix_ms=int(time.time() * 1000) + self.timeout_ms),
                 channel="dmss", rate_limit_key=PROFILE_KEY, activity_source="production",
+                # Hand back low-confidence answers too: they are weighed as votes below.
+                confidence_floor=0.0,
             ))
             if result.error:
                 return SafetyCommandOutcome(True, mode=mode, fallback_reason=result.error.code.value)
@@ -98,10 +103,11 @@ class SafetyCommandDecisionRunner:
                 return SafetyCommandOutcome(True, mode=mode, fallback_reason="invalid_result")
             # DMSS enforcement is fail-closed: a provider must supply bounded,
             # independently meaningful confidence before it can influence policy.
-            if field.confidence is None or field.confidence < float(profile.get("minimum_confidence", 1.0)):
+            if field.confidence is None:
                 return SafetyCommandOutcome(True, mode=mode, fallback_reason="low_confidence")
+            confident = field.confidence >= float(profile.get("minimum_confidence", 1.0))
             return SafetyCommandOutcome(
-                True, mode=mode, decision=field.value, confidence=field.confidence,
+                True, mode=mode, decision=field.value, confidence=field.confidence, confident=confident,
                 model_id=result.provider.model_id if result.provider else None,
                 provider_key=result.provider.provider_key if result.provider else None,
                 latency_ms=result.timing.total_ms, correlation_id=correlation_id,

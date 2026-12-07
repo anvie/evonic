@@ -624,6 +624,13 @@ def api_test_model(model_id):
                 return jsonify({"success": True, "message": f"Claude Code CLI {status['version']} ready"})
             return jsonify({"success": False, "error": status["error"]})
 
+        if api_format == "agy_cli":
+            from backend.provider.agy_cli import get_status
+            status = get_status(force=True)
+            if status["logged_in"]:
+                return jsonify({"success": True, "message": f"Antigravity CLI {status['version']} ready"})
+            return jsonify({"success": False, "error": status["error"]})
+
         if api_format == "codex":
             from backend.provider.oauth_codex import get_valid_token
             token = get_valid_token(db, provider_id)

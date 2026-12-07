@@ -953,6 +953,14 @@ class SchemaMixin:
                         "",
                         "",
                     ),
+                    (
+                        "antigravity",
+                        "Antigravity (agy CLI)",
+                        "",
+                        "agy_cli",
+                        "",
+                        "",
+                    ),
                 ],
             )
             # Evonic no longer stores or uses Claude OAuth tokens. Drop any
@@ -1615,9 +1623,11 @@ class SchemaMixin:
                     }]}, sort_keys=True, separators=(",", ":")),
                 ),
             )
-            # SSH read guard (DMSS complement for bash/runpy): enabled from the
-            # start but names no model, so it runs on the default decision
-            # models and does nothing until one is available.
+            from backend.agent_decisions import BUILTIN_DECISION_SPECS
+            # SSH guard (DMSS complement for bash/runpy): enabled from the start
+            # but names no model, so it runs on the default decision models and
+            # does nothing until one is available. minimum_confidence stays 0.0 on
+            # purpose: the pipeline weighs its answers by confidence itself.
             cursor.execute(
                 """INSERT OR IGNORE INTO decision_profiles (
                     profile_key, display_name, description, enabled, mode,
@@ -1625,18 +1635,31 @@ class SchemaMixin:
                     fallback_model_id, timeout_ms, retry_limit, minimum_confidence
                 ) VALUES (?, ?, ?, 1, 'enforce', 'decision-schema/v1', '1', ?, '', NULL, 3000, 0, 0.0)""",
                 (
-                    "safety.ssh_read",
-                    "SSH Read Guard",
-                    "Detects bash and Python commands that read files inside the ~/.ssh directory, including obfuscated or indirect paths the HMADS patterns miss.",
-                    json.dumps({"version": "decision-schema/v1", "fields": [{
-                        "key": "reads_ssh", "kind": "boolean",
-                        "description": "Whether running the command or script would read, list, copy, print or send "
-                                       "files inside the user's ~/.ssh directory (keys, config, known_hosts, "
-                                       "authorized_keys), including through variables, globs, encoding, symlinks "
-                                       "or other indirect paths.",
-                    }]}, sort_keys=True, separators=(",", ":")),
+                    "safety.ssh_guard",
+                    "SSH Guard",
+                    "Detects bash and Python commands that read or overwrite files inside the ~/.ssh directory, including obfuscated or indirect paths the HMADS patterns miss.",
+                    json.dumps(BUILTIN_DECISION_SPECS["safety.ssh_guard"].schema,
+                               sort_keys=True, separators=(",", ":")),
                 ),
             )
+            # Renamed twice (safety.ssh_read, then ssh.guard): carry an existing
+            # row's configuration over once, newest name last so it wins, then drop it.
+            for old_key in ("safety.ssh_read", "ssh.guard"):
+                cursor.execute(
+                    """UPDATE decision_profiles SET
+                           enabled = (SELECT enabled FROM decision_profiles WHERE profile_key = ?1),
+                           mode = (SELECT mode FROM decision_profiles WHERE profile_key = ?1),
+                           primary_model_id = (SELECT primary_model_id FROM decision_profiles WHERE profile_key = ?1),
+                           fallback_model_id = (SELECT fallback_model_id FROM decision_profiles WHERE profile_key = ?1),
+                           fallback_model_ids_json = (SELECT fallback_model_ids_json FROM decision_profiles WHERE profile_key = ?1),
+                           timeout_ms = (SELECT timeout_ms FROM decision_profiles WHERE profile_key = ?1),
+                           retry_limit = (SELECT retry_limit FROM decision_profiles WHERE profile_key = ?1),
+                           sample_input_json = (SELECT sample_input_json FROM decision_profiles WHERE profile_key = ?1)
+                       WHERE profile_key = 'safety.ssh_guard'
+                         AND EXISTS (SELECT 1 FROM decision_profiles WHERE profile_key = ?1)""",
+                    (old_key,),
+                )
+                cursor.execute("DELETE FROM decision_profiles WHERE profile_key = ?", (old_key,))
             # Verifies an agent's claim that its /goal is unachievable. Active from
             # the start on the default decision models; until those are set the
             # goal evaluator's LLM verifier is used instead.
@@ -1695,6 +1718,16 @@ class SchemaMixin:
                 ),
             )
 
+            # The SSH guard's definition changed (wording, then a second measure).
+            # Built-in definitions are read-only, so existing rows are brought in line.
+            ssh_schema = json.dumps(BUILTIN_DECISION_SPECS["safety.ssh_guard"].schema,
+                                    sort_keys=True, separators=(",", ":"))
+            cursor.execute(
+                "UPDATE decision_profiles SET schema_json = ?, revision = revision + 1 "
+                "WHERE profile_key = 'safety.ssh_guard' AND schema_json != ?",
+                (ssh_schema, ssh_schema),
+            )
+
             # Clears an execute-mode task list that the user's new message has moved
             # away from. Destructive, so opt-in: disabled/off until a model is chosen.
             cursor.execute(
@@ -1721,10 +1754,9 @@ class SchemaMixin:
             # Playground sample inputs for the profiles added with the built-in
             # decision work. The presets live next to each profile's spec; IS NULL
             # keeps the backfill idempotent and never overwrites an edited sample.
-            from backend.agent_decisions import BUILTIN_DECISION_SPECS
             from backend.dmss_decision_profile import SAFETY_COMMAND_SPEC
             samples = {key: BUILTIN_DECISION_SPECS[key].playground_preset
-                       for key in ("cmp.path_route", "safety.ssh_read", "agent.task_relevance",
+                       for key in ("cmp.path_route", "safety.ssh_guard", "agent.task_relevance",
                                    "agent.goal_completion")}
             samples["safety.command"] = SAFETY_COMMAND_SPEC["playground_preset"]
             cursor.executemany(

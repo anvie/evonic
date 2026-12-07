@@ -465,7 +465,7 @@
             this._set("#sg-posture-desc", {
                 hmads: "Deterministic heuristic rules decide every command. The DMSS provider is never called.",
                 shadow: "HMADS decides; model decisions are recorded and compared.",
-                enforce: "The model decides when it can; HMADS is the exact fallback.",
+                enforce: "HMADS and the model run in parallel; a confident model decision wins, otherwise the stricter verdict does.",
             }[state]);
             this._set("#sg-provider", dmssOn ? (settings.model_id || "—") : "— (disabled)");
             this._set("#sg-fallback",
@@ -1569,7 +1569,7 @@
 
             var notes = [];
             if (d.fallback_reason === "low_confidence") {
-                notes.push("Production would fall back to HMADS (confidence below the configured minimum).");
+                notes.push("Production would treat this as a vote: HMADS and the model both count and the stricter verdict wins (confidence below the configured minimum).");
             } else if (d.fallback_reason) {
                 notes.push("Fallback reason: " + d.fallback_reason + ".");
             }

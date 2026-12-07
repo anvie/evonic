@@ -127,12 +127,15 @@ class DecimResolution:
 
     ``decision`` is present only after local validation accepts every part of the
     provider result.  Consumers must use deterministic safety otherwise.
+    ``confident`` is False for a valid decision below ``minimum_confidence``:
+    it is a vote to weigh against HMADS, not a final answer.
     """
 
     attempted: bool
     decision: DecimDecision | None = None
     fallback_reason: str | None = None
     correlation_id: str | None = None
+    confident: bool = True
 
 
 class DecimSafetyProvider(Protocol):
@@ -632,8 +635,6 @@ class DecimSafetyResolver:
                 raise DecimProviderError("invalid_response")
             if not math.isfinite(decision.confidence) or not 0.0 <= decision.confidence <= 1.0:
                 raise DecimProviderError("invalid_response")
-            if decision.confidence < settings.minimum_confidence:
-                raise DecimProviderError("low_confidence")
         except DecimProviderError as exc:
             self.breaker.failure(settings)
             return DecimResolution(True, fallback_reason=exc.category)
@@ -642,7 +643,8 @@ class DecimSafetyResolver:
             self.breaker.failure(settings)
             return DecimResolution(True, fallback_reason="provider_error")
         self.breaker.success()
-        return DecimResolution(True, decision=decision, correlation_id=decision.correlation_id)
+        return DecimResolution(True, decision=decision, correlation_id=decision.correlation_id,
+                               confident=decision.confidence >= settings.minimum_confidence)
 
 
 _resolver: DecimSafetyResolver | None = None
