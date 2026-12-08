@@ -2664,6 +2664,129 @@ def api_bg_job_log(agent_id):
         return jsonify({'error': str(e)}), 500
 
 
+@agents_bp.route('/api/agents/<agent_id>/bg-job/stop', methods=['POST'])
+def api_bg_job_stop(agent_id):
+    """Stop one running background job from the UI.
+
+    Body: {job_id, session_id, notify}
+      notify=true  -> the agent is notified that the user stopped the process
+      notify=false -> silent stop
+    Monitors watching the stopped job are ALWAYS detached, so a monitor left
+    attached cannot fire an "ended" report about a deliberate kill.
+    """
+    data = request.get_json(silent=True) or {}
+    job_id = (data.get('job_id') or '').strip()
+    session_id = (data.get('session_id') or '').strip()
+    notify = bool(data.get('notify'))
+    if not job_id or not session_id:
+        return jsonify({'error': 'job_id and session_id are required'}), 400
+
+    from backend.agent_runtime.background_jobs import background_jobs
+    job = background_jobs.get(job_id)
+    if not job or job.session_id != session_id:
+        return jsonify({'error': 'Job not found in this session'}), 404
+    if job.status != 'running':
+        return jsonify({'error': f'Job is not running (status: {job.status})'}), 409
+
+    agent = db.get_agent(agent_id)
+    if not agent:
+        return jsonify({'error': 'Agent not found'}), 404
+
+    from backend.tools.lib.exec_backend import registry
+    # Same spawn-time snapshot overlay the log route uses, so the stop command
+    # reaches the IDENTICAL sandbox that owns the process.
+    backend_context = {**agent, 'agent_id': agent_id, **(job.backend_ctx or {})}
+    try:
+        backend = registry.get_backend(session_id, backend_context)
+    except Exception as e:
+        logger.warning('bg-job stop: backend resolve failed: %s', e)
+        return jsonify({'error': 'Could not reach the execution backend'}), 502
+
+    stopped = background_jobs.stop_job(job_id, lambda script: backend.run_bash(script, 15, {}))
+    if not stopped:
+        return jsonify({'error': 'Failed to stop the job'}), 502
+
+    detached = []
+    try:
+        from backend.agent_runtime import monitors
+        detached = monitors.detach_for_jobs(agent_id, session_id, [job_id])
+    except Exception as e:
+        logger.warning('bg-job stop: monitor auto-detach failed: %s', e)
+
+    notified = False
+    if notify:
+        try:
+            from backend.agent_runtime.notifier import notify_agent
+            cmd = ' '.join((job.command or '').split())[:200]
+            extra = (f" Related monitor(s) {', '.join(detached)} were detached too."
+                     if detached else "")
+            notify_agent(
+                agent_id=agent_id,
+                tag='SYSTEM/BACKGROUND',
+                message=(f"The user stopped your background process `{job_id}` "
+                         f"(`{cmd}`) from the UI. It will not continue." + extra +
+                         " Do not wait for its result; continue with whatever "
+                         "remains of your task."),
+                session_id=session_id,
+                trigger_llm=True,
+                dedup=False,
+            )
+            notified = True
+        except Exception as e:
+            logger.warning('bg-job stop: notify failed: %s', e)
+
+    return jsonify({'success': True, 'job_id': job_id, 'status': 'stopped',
+                    'detached_monitors': detached, 'notified': notified})
+
+
+@agents_bp.route('/api/agents/<agent_id>/monitor/detach', methods=['POST'])
+def api_monitor_detach(agent_id):
+    """Detach a monitor from the UI. Body: {monitor_id, session_id?, notify}.
+
+    Detaching only stops the watching — the watched background process keeps
+    running. notify=true tells the agent; notify=false detaches silently.
+    """
+    data = request.get_json(silent=True) or {}
+    monitor_id = (data.get('monitor_id') or '').strip()
+    session_id = (data.get('session_id') or '').strip()
+    notify = bool(data.get('notify'))
+    if not monitor_id:
+        return jsonify({'error': 'monitor_id is required'}), 400
+
+    from backend.agent_runtime import monitors
+    active = monitors.list_for_session(agent_id, session_id)
+    match = next((m for m in active if m['monitor_id'] == monitor_id), None)
+    if not match:
+        return jsonify({'error': 'Monitor not found in this session'}), 404
+
+    res = monitors.detach(agent_id, monitor_id)
+    if res.get('error'):
+        return jsonify({'error': res['error']}), 400
+
+    notified = False
+    if notify:
+        try:
+            from backend.agent_runtime.notifier import notify_agent
+            watching = match.get('watching') or ''
+            notify_agent(
+                agent_id=agent_id,
+                tag='SYSTEM/MONITOR',
+                message=(f"The user detached your monitor `{monitor_id}`"
+                         + (f" (watching `{watching}`)" if watching else "")
+                         + " from the UI. You will not be notified about it "
+                           "anymore. The watched process itself keeps running "
+                           "— only the watching stopped."),
+                session_id=session_id or None,
+                trigger_llm=True,
+                dedup=False,
+            )
+            notified = True
+        except Exception as e:
+            logger.warning('monitor detach: notify failed: %s', e)
+
+    return jsonify({'success': True, 'monitor_id': monitor_id, 'notified': notified})
+
+
 @agents_bp.route('/api/agents/<agent_id>/chat/clear', methods=['POST'])
 def api_chat_clear(agent_id):
     agent = db.get_agent(agent_id)

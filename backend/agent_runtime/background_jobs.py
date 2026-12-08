@@ -59,6 +59,22 @@ def _job_number(job_id: str) -> int:
     return int(m.group(1)) if m else 0
 
 
+def _stop_command(job: "BackgroundJob") -> str:
+    """Shell command that kills one background job; "" when nothing to kill."""
+    if job.kind == "tmux" and job.session_name:
+        return f"tmux kill-session -t {shlex.quote(job.session_name)} 2>/dev/null || true"
+    if job.kind == "screen" and job.session_name:
+        return f"screen -S {shlex.quote(job.session_name)} -X quit 2>/dev/null || true"
+    if job.pid_file:
+        pid = shlex.quote(job.pid_file)
+        return (
+            f"if [ -s {pid} ]; then p=$(cat {pid}); kill -- -$p 2>/dev/null || kill $p 2>/dev/null || true; "
+            f"sleep 0.1; kill -9 -- -$p 2>/dev/null || kill -9 $p 2>/dev/null || true; fi")
+    if job.pgrep_pattern:
+        return f"pkill -f -- {shlex.quote(job.pgrep_pattern)} 2>/dev/null || true"
+    return ""
+
+
 class BackgroundJobRegistry:
     """Thread-safe registry of background jobs (running + recent), persisted to the DB."""
 
@@ -187,19 +203,7 @@ class BackgroundJobRegistry:
         jobs = self.running_for_session(session_id)
         if not jobs:
             return []
-        commands = []
-        for job in jobs:
-            if job.kind == "tmux" and job.session_name:
-                commands.append(f"tmux kill-session -t {shlex.quote(job.session_name)} 2>/dev/null || true")
-            elif job.kind == "screen" and job.session_name:
-                commands.append(f"screen -S {shlex.quote(job.session_name)} -X quit 2>/dev/null || true")
-            elif job.pid_file:
-                pid = shlex.quote(job.pid_file)
-                commands.append(
-                    f"if [ -s {pid} ]; then p=$(cat {pid}); kill -- -$p 2>/dev/null || kill $p 2>/dev/null || true; "
-                    f"sleep 0.1; kill -9 -- -$p 2>/dev/null || kill -9 $p 2>/dev/null || true; fi")
-            elif job.pgrep_pattern:
-                commands.append(f"pkill -f -- {shlex.quote(job.pgrep_pattern)} 2>/dev/null || true")
+        commands = [c for c in (_stop_command(j) for j in jobs) if c]
         try:
             result = runner("\n".join(commands))
         except Exception:
@@ -210,6 +214,27 @@ class BackgroundJobRegistry:
         for job in jobs:
             self.mark_finished(job.job_id, "stopped", None)
         return [job.job_id for job in jobs]
+
+    def stop_job(self, job_id: str, runner) -> bool:
+        """Stop one running job via its execution backend; mark it stopped.
+
+        Returns True when the job was stopped (or had nothing to kill), False
+        when the job is unknown/not running or the stop command failed.
+        """
+        job = self.get(job_id)
+        if not job or job.status != "running":
+            return False
+        command = _stop_command(job)
+        if command:
+            try:
+                result = runner(command)
+            except Exception:
+                _logger.exception("[bgjob] failed stopping %s", job_id)
+                return False
+            if result and result.get("error"):
+                return False
+        self.mark_finished(job_id, "stopped", None)
+        return True
 
 
 # Singleton

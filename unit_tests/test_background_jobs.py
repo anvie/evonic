@@ -118,6 +118,77 @@ def test_stop_for_session_uses_only_owned_jobs():
     assert 'sleep 100' not in calls[0]
 
 
+def test_stop_for_session_kills_tmux_session_by_name():
+    job = _job(command='sleep 100')
+    calls = []
+
+    def runner(script):
+        calls.append(script)
+        return {'exit_code': 0}
+
+    stopped = background_jobs.stop_for_session('sess-bg', runner)
+    assert stopped == [job.job_id]
+    assert f'tmux kill-session -t {job.session_name}' in calls[0]
+
+
+def test_stop_job_stops_only_the_requested_job():
+    first = _job(command='sleep 100')
+    second = _job(command='sleep 200')
+    calls = []
+
+    def runner(script):
+        calls.append(script)
+        return {'exit_code': 0}
+
+    assert background_jobs.stop_job(first.job_id, runner) is True
+    assert first.status == 'stopped'
+    assert second.status == 'running'
+    assert len(calls) == 1
+    assert f'tmux kill-session -t {first.session_name}' in calls[0]
+    assert second.session_name not in calls[0]
+
+
+def test_stop_job_unknown_or_finished_returns_false():
+    calls = []
+
+    def runner(script):
+        calls.append(script)
+        return {'exit_code': 0}
+
+    assert background_jobs.stop_job('job9999', runner) is False
+    job = _job()
+    background_jobs.mark_finished(job.job_id, 'done', 0)
+    assert background_jobs.stop_job(job.job_id, runner) is False
+    assert calls == []
+
+
+def test_stop_job_runner_error_keeps_job_running():
+    job = _job()
+
+    def runner(script):
+        return {'error': 'backend down'}
+
+    assert background_jobs.stop_job(job.job_id, runner) is False
+    assert job.status == 'running'
+
+
+def test_stop_job_without_kill_target_still_marks_stopped():
+    # A job with no tmux/screen name, pid file, or pgrep pattern has nothing
+    # to kill — the registry entry is still closed out.
+    job = background_jobs.register(
+        session_id='sess-bg', session_name='', log_file='', pid_file='',
+        command='ghost', kind='tmux')
+    calls = []
+
+    def runner(script):
+        calls.append(script)
+        return {'exit_code': 0}
+
+    assert background_jobs.stop_job(job.job_id, runner) is True
+    assert job.status == 'stopped'
+    assert calls == []
+
+
 def test_monitored_jobs_are_flagged(monkeypatch):
     from backend.agent_runtime import monitors
     j = _job()

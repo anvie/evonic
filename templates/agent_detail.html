@@ -8936,7 +8936,7 @@ function openSessionMonitorsModal(trigger) {
     const rows = monitors.map(m => {
         const condition = m.condition || 'Notify when the monitor condition is met.';
         const config = Object.entries(m.when || {}).map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`).join('\n') || 'No additional condition configuration.';
-        return `<article class="rounded-xl border border-gray-200 p-4 dark:border-white/10"><dl class="space-y-3 text-sm"><div><dt class="text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Target</dt><dd class="mt-1 break-words font-mono text-xs text-gray-800 dark:text-gray-100">${escapeHtml(m.watching || 'Session condition')}</dd></div><div><dt class="text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Condition</dt><dd class="mt-1 text-gray-700 dark:text-gray-200">${escapeHtml(condition)}</dd></div><div><dt class="text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Configuration</dt><dd class="mt-1"><textarea readonly aria-label="Monitor condition configuration" class="w-full resize-none rounded-lg border border-gray-200 bg-gray-50 p-2 font-mono text-xs leading-5 text-gray-700 dark:border-white/10 dark:bg-black/20 dark:text-gray-200" rows="${Math.min(5, Math.max(2, config.split('\n').length))}">${escapeHtml(config)}</textarea></dd></div>${m.note ? `<div><dt class="text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Note</dt><dd class="mt-1 text-gray-600 dark:text-gray-300">${escapeHtml(m.note)}</dd></div>` : ''}<div class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-gray-500 dark:text-gray-400"><span>Checks every ${escapeHtml(_formatMonitorDuration(m.interval_seconds))}</span><span>Expires in ${escapeHtml(_formatMonitorDuration(m.expires_in_seconds))}</span></div></dl></article>`;
+        return `<article class="rounded-xl border border-gray-200 p-4 dark:border-white/10"><dl class="space-y-3 text-sm"><div><dt class="text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Target</dt><dd class="mt-1 break-words font-mono text-xs text-gray-800 dark:text-gray-100">${escapeHtml(m.watching || 'Session condition')}</dd></div><div><dt class="text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Condition</dt><dd class="mt-1 text-gray-700 dark:text-gray-200">${escapeHtml(condition)}</dd></div><div><dt class="text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Configuration</dt><dd class="mt-1"><textarea readonly aria-label="Monitor condition configuration" class="w-full resize-none rounded-lg border border-gray-200 bg-gray-50 p-2 font-mono text-xs leading-5 text-gray-700 dark:border-white/10 dark:bg-black/20 dark:text-gray-200" rows="${Math.min(5, Math.max(2, config.split('\n').length))}">${escapeHtml(config)}</textarea></dd></div>${m.note ? `<div><dt class="text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Note</dt><dd class="mt-1 text-gray-600 dark:text-gray-300">${escapeHtml(m.note)}</dd></div>` : ''}<div class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-gray-500 dark:text-gray-400"><span>Checks every ${escapeHtml(_formatMonitorDuration(m.interval_seconds))}</span><span>Expires in ${escapeHtml(_formatMonitorDuration(m.expires_in_seconds))}</span></div></dl><div class=\"mt-3 flex justify-end\"><button type=\"button\" onclick=\"requestMonitorDetach('${escapeHtml(m.monitor_id)}')\" class=\"inline-flex items-center gap-1.5 rounded-lg border border-red-300 px-2.5 py-1.5 text-xs font-medium text-red-700 transition hover:bg-red-50 focus:outline-none focus:ring-2 focus:ring-red-500/50 dark:border-red-500/40 dark:text-red-300 dark:hover:bg-red-500/10\">Detach monitor</button></div></article>`;
     }).join('');
     const backdrop = document.createElement('div');
     backdrop.id = 'session-monitors-modal';
@@ -8947,6 +8947,64 @@ function openSessionMonitorsModal(trigger) {
     document.body.appendChild(backdrop);
     document.addEventListener('keydown', _sessionMonitorsEsc, true);
     setTimeout(() => backdrop.querySelector('button[aria-label="Close monitor details"]')?.focus(), 0);
+}
+
+// ==================== Detach Monitor (confirmation) ====================
+
+function closeMonitorDetachConfirm() {
+    const el = document.getElementById('monitor-detach-confirm-backdrop');
+    if (el) el.remove();
+    window._monitorDetachTargetId = null;
+    document.removeEventListener('keydown', _monitorDetachEsc, true);
+}
+function _monitorDetachEsc(event) { if (event.key === 'Escape') { event.stopPropagation(); closeMonitorDetachConfirm(); } }
+
+function requestMonitorDetach(monitorId) {
+    const m = _sessionMonitorsData[monitorId];
+    if (!m) return;
+    window._monitorDetachTargetId = monitorId;
+    closeMonitorDetachConfirm();
+    const backdrop = document.createElement('div');
+    backdrop.id = 'monitor-detach-confirm-backdrop';
+    backdrop.className = 'fixed inset-0 z-[130] flex items-end justify-center bg-slate-950/70 p-0 backdrop-blur-sm sm:items-center sm:p-4';
+    backdrop.setAttribute('role', 'presentation');
+    backdrop.innerHTML = `<section class="w-full max-w-md rounded-t-2xl border border-gray-200 bg-white p-5 shadow-2xl dark:border-white/10 dark:bg-slate-950 sm:rounded-2xl" role="alertdialog" aria-modal="true" aria-labelledby="monitor-detach-confirm-title"><h3 id="monitor-detach-confirm-title" class="text-lg font-bold text-gray-900 dark:text-white">Detach monitor?</h3><p class="mt-2 break-words font-mono text-xs text-gray-500 dark:text-gray-400">${escapeHtml(m.watching || 'Session condition')}</p><p class="mt-2 text-sm text-gray-600 dark:text-gray-300">Only the watching stops — the watched process keeps running. You will no longer be notified about this monitor.</p><div class="mt-4 flex flex-col gap-2"><button type="button" onclick="confirmMonitorDetach(true)" class="inline-flex items-center justify-center gap-2 rounded-lg bg-red-600 px-3 py-2 text-sm font-semibold text-white transition hover:bg-red-700 focus:outline-none focus:ring-2 focus:ring-red-500/50">Detach &amp; notify agent</button><button type="button" onclick="confirmMonitorDetach(false)" class="inline-flex items-center justify-center gap-2 rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-100 dark:border-white/15 dark:text-gray-200 dark:hover:bg-white/10">Detach silently</button><button type="button" onclick="closeMonitorDetachConfirm()" class="inline-flex items-center justify-center rounded-lg px-3 py-2 text-sm text-gray-500 transition hover:bg-gray-100 dark:text-gray-400 dark:hover:bg-white/10">Cancel</button></div></section>`;
+    backdrop.addEventListener('mousedown', event => { if (event.target === backdrop) closeMonitorDetachConfirm(); });
+    document.body.appendChild(backdrop);
+    document.addEventListener('keydown', _monitorDetachEsc, true);
+    setTimeout(() => backdrop.querySelector('button')?.focus(), 0);
+}
+
+async function confirmMonitorDetach(notify) {
+    const backdrop = document.getElementById('monitor-detach-confirm-backdrop');
+    if (backdrop) backdrop.querySelectorAll('button').forEach(b => { b.disabled = true; });
+    try {
+        const monitorId = window._monitorDetachTargetId || '';
+        if (!monitorId) throw new Error('Monitor id missing');
+        const sessionId = await _getChatSessionId() || '';
+        const res = await fetch(`/api/agents/${AGENT_ID}/monitor/detach`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ monitor_id: monitorId, session_id: sessionId, notify }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+        closeMonitorDetachConfirm();
+        closeSessionMonitorsModal();
+        refreshSessionState();
+    } catch (err) {
+        if (backdrop) {
+            backdrop.querySelectorAll('button').forEach(b => { b.disabled = false; });
+            let errEl = document.getElementById('monitor-detach-confirm-error');
+            if (!errEl) {
+                errEl = document.createElement('p');
+                errEl.id = 'monitor-detach-confirm-error';
+                errEl.className = 'mt-2 text-xs text-red-600 dark:text-red-400';
+                backdrop.querySelector('section').appendChild(errEl);
+            }
+            errEl.textContent = String(err.message || err);
+        }
+    }
 }
 
 function buildBgProcessesHtml(procs) {
@@ -9010,6 +9068,13 @@ function openBgProcessModal(jobId) {
         html += '<div class="flex flex-wrap items-center gap-4 border-t border-gray-200 pt-5 dark:border-white/10"><div class="flex items-center gap-3"><svg class="h-5 w-5 flex-shrink-0 text-gray-400 dark:text-gray-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v4m0 4h.01M10.3 4.7l-7.6 13.2A2 2 0 004.4 21h15.2a2 2 0 001.7-3.1L13.7 4.7a2 2 0 00-3.4 0z"/></svg><span class="font-bold text-gray-700 dark:text-gray-200">Live output unavailable</span></div><span class="hidden h-8 w-px bg-gray-200 sm:block dark:bg-white/10"></span><span class="text-sm text-gray-500 dark:text-gray-500">This process was started without a log file.</span></div>';
     }
 
+    // Danger zone — stop the process from the UI.
+    html += '<div class="border-t border-gray-200 pt-5 dark:border-white/10">';
+    html += '<h4 class="text-sm font-bold text-gray-700 dark:text-gray-300">Danger zone</h4>';
+    html += '<p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Kills this process immediately. Monitors watching it are detached automatically.</p>';
+    html += `<button id="bg-process-stop-btn" type="button" onclick="requestBgProcessStop('${escapeHtml(jobId)}')" class="mt-2.5 inline-flex items-center gap-2 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-sm font-medium text-red-700 transition hover:bg-red-100 focus:outline-none focus:ring-2 focus:ring-red-500/50 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300 dark:hover:bg-red-500/20"><svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><rect x="9" y="9" width="6" height="6" rx="1" fill="currentColor" stroke="none"/></svg>Stop process</button>`;
+    html += '</div>';
+
     html += '</div>';
     title.textContent = 'Background Process';
     body.innerHTML = html;
@@ -9061,6 +9126,63 @@ function closeBgProcessModal() {
     _stopBgLogPolling();
     if (_bgProcessModalTrigger && document.contains(_bgProcessModalTrigger)) _bgProcessModalTrigger.focus();
     _bgProcessModalTrigger = null;
+}
+
+// ==================== Stop Background Process (confirmation) ====================
+
+function closeBgStopConfirm() {
+    const el = document.getElementById('bg-stop-confirm-backdrop');
+    if (el) el.remove();
+    document.removeEventListener('keydown', _bgStopConfirmEsc, true);
+}
+function _bgStopConfirmEsc(event) { if (event.key === 'Escape') { event.stopPropagation(); closeBgStopConfirm(); } }
+
+function requestBgProcessStop(jobId) {
+    const p = _bgProcessesData[jobId];
+    if (!p) return;
+    closeBgStopConfirm();
+    const backdrop = document.createElement('div');
+    backdrop.id = 'bg-stop-confirm-backdrop';
+    backdrop.className = 'fixed inset-0 z-[130] flex items-end justify-center bg-slate-950/70 p-0 backdrop-blur-sm sm:items-center sm:p-4';
+    backdrop.setAttribute('role', 'presentation');
+    backdrop.innerHTML = `<section class="w-full max-w-md rounded-t-2xl border border-gray-200 bg-white p-5 shadow-2xl dark:border-white/10 dark:bg-slate-950 sm:rounded-2xl" role="alertdialog" aria-modal="true" aria-labelledby="bg-stop-confirm-title"><h3 id="bg-stop-confirm-title" class="text-lg font-bold text-gray-900 dark:text-white">Stop background process?</h3><p class="mt-2 break-words font-mono text-xs text-gray-500 dark:text-gray-400">${escapeHtml(p.command || jobId)}</p><p class="mt-2 text-sm text-gray-600 dark:text-gray-300">The process is killed immediately. Any monitor watching it is detached automatically.</p><div class="mt-4 flex flex-col gap-2"><button type="button" onclick="confirmBgProcessStop(true)" class="inline-flex items-center justify-center gap-2 rounded-lg bg-red-600 px-3 py-2 text-sm font-semibold text-white transition hover:bg-red-700 focus:outline-none focus:ring-2 focus:ring-red-500/50">Stop &amp; notify agent</button><button type="button" onclick="confirmBgProcessStop(false)" class="inline-flex items-center justify-center gap-2 rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-100 dark:border-white/15 dark:text-gray-200 dark:hover:bg-white/10">Stop silently</button><button type="button" onclick="closeBgStopConfirm()" class="inline-flex items-center justify-center rounded-lg px-3 py-2 text-sm text-gray-500 transition hover:bg-gray-100 dark:text-gray-400 dark:hover:bg-white/10">Cancel</button></div></section>`;
+    backdrop.addEventListener('mousedown', event => { if (event.target === backdrop) closeBgStopConfirm(); });
+    document.body.appendChild(backdrop);
+    document.addEventListener('keydown', _bgStopConfirmEsc, true);
+    setTimeout(() => backdrop.querySelector('button')?.focus(), 0);
+}
+
+async function confirmBgProcessStop(notify) {
+    const jobId = _bgProcessModalJobId;
+    const p = _bgProcessesData[jobId];
+    if (!jobId) return;
+    const backdrop = document.getElementById('bg-stop-confirm-backdrop');
+    if (backdrop) backdrop.querySelectorAll('button').forEach(b => { b.disabled = true; });
+    try {
+        const sessionId = (p && p.session_id) || await _getChatSessionId() || '';
+        const res = await fetch(`/api/agents/${AGENT_ID}/bg-job/stop`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ job_id: jobId, session_id: sessionId, notify }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+        closeBgStopConfirm();
+        closeBgProcessModal();
+        refreshSessionState();
+    } catch (err) {
+        if (backdrop) {
+            backdrop.querySelectorAll('button').forEach(b => { b.disabled = false; });
+            let errEl = document.getElementById('bg-stop-confirm-error');
+            if (!errEl) {
+                errEl = document.createElement('p');
+                errEl.id = 'bg-stop-confirm-error';
+                errEl.className = 'mt-2 text-xs text-red-600 dark:text-red-400';
+                backdrop.querySelector('section').appendChild(errEl);
+            }
+            errEl.textContent = String(err.message || err);
+        }
+    }
 }
 
 function _fetchBgLog() {

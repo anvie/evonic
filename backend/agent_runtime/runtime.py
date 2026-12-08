@@ -1344,16 +1344,30 @@ class AgentRuntime:
         process_tracker.kill(session_id)
 
         # Also stop detached tmux/screen/nohup jobs owned by this session.
+        # Silent by design: the user asked for /stop, so no notification is
+        # sent — and monitors watching the stopped jobs are detached too,
+        # otherwise they would fire an "ended" report about a deliberate kill.
+        stopped: list = []
         try:
             from backend.agent_runtime.background_jobs import background_jobs
             from backend.tools.lib.exec_backend import registry
             backend = registry.get_backend(session_id, {})
-            background_jobs.stop_for_session(
+            stopped = background_jobs.stop_for_session(
                 session_id,
                 lambda script: backend.run_bash(script, 15, {}),
-            )
+            ) or []
         except Exception:
             _logger.exception("Failed to stop detached background jobs for %s", session_id)
+        if stopped:
+            try:
+                from backend.agent_runtime import monitors
+                from models.db import db
+                sess = db.get_session(session_id) or {}
+                agent_id = sess.get("agent_id") or ""
+                if agent_id:
+                    monitors.detach_for_jobs(agent_id, session_id, stopped)
+            except Exception:
+                _logger.exception("Failed to detach monitors of stopped jobs for %s", session_id)
 
     def is_stop_requested(self, session_id: str) -> bool:
         """True if /stop was signalled for this session and not yet consumed.

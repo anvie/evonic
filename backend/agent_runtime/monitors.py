@@ -387,6 +387,28 @@ def detach(agent_id: str, monitor_id: str) -> dict:
     return {"status": "detached", "monitor_id": monitor_id}
 
 
+def detach_for_jobs(agent_id: str, session_id: str, job_ids) -> list:
+    """Detach every monitor watching any of ``job_ids``. Returns monitor ids.
+
+    Used when jobs are stopped from outside the agent (UI stop, ``/stop``):
+    a monitor left attached would fire an "ended" notification about a
+    process the user deliberately killed.
+    """
+    wanted = {jid for jid in (job_ids or ()) if jid}
+    if not wanted or not agent_id:
+        return []
+    detached = []
+    for m in list_for_session(agent_id, session_id):
+        if m.get("job_id") in wanted:
+            res = detach(agent_id, m["monitor_id"])
+            if not res.get("error"):
+                detached.append(m["monitor_id"])
+            else:
+                _logger.warning("[monitor] auto-detach failed for %s: %s",
+                                m["monitor_id"], res.get("error"))
+    return detached
+
+
 # ---------------------------------------------------------------------------
 # Poll tick (called by the scheduler)
 # ---------------------------------------------------------------------------
