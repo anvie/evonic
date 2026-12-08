@@ -7,7 +7,7 @@ The **Image Generator** skill gives agents two tools:
 | `generate_image` | Generate validated image artifacts through an enabled provider. |
 | `list_providers` | List the providers that are currently available and enabled, with their capabilities. |
 
-Providers: `google-gemini` (default), `openrouter`, `automatic1111` (local), `comfyui` (local), `mock`.
+Providers: `google-gemini` (default), `openrouter`, `antigravity` (signed-in `agy` CLI, no API key, off by default), `automatic1111` (local), `comfyui` (local), `mock`.
 
 ## Availability model
 

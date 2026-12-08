@@ -105,6 +105,8 @@ _OUTPUT_SCHEMA = {
 }
 
 _EFFORT_SUFFIX = re.compile(r"-(low|medium|high|xhigh|max)$")
+_BRAIN_DIR = os.path.join("~", ".gemini", "antigravity-cli", "brain")
+_CONVERSATION_ID = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
 
 _status_lock = threading.Lock()
 _status_cache: Dict[str, Any] = {"at": 0.0, "value": None}
@@ -248,11 +250,12 @@ def _write_pictures(workdir: str, transcript: str, images: List[Dict[str, Any]])
     return _IMAGE_MARKER.sub(describe, transcript), folder if paths else ""
 
 
-def _write_gate(workdir: str, picture_dir: str) -> None:
+def _write_gate(workdir: str, script: str, argument: str) -> None:
+    """Install ``script`` as the ``PreToolUse`` hook for every native tool."""
     gate = os.path.join(os.path.realpath(workdir), "gate.py")
     with open(gate, "w", encoding="utf-8") as handle:
-        handle.write(_GATE_SCRIPT)
-    command = " ".join(shlex.quote(part) for part in (sys.executable, "-I", gate, picture_dir))
+        handle.write(script)
+    command = " ".join(shlex.quote(part) for part in (sys.executable, "-I", gate, argument))
     with open(os.path.join(workdir, ".agents", "hooks.json"), "w", encoding="utf-8") as handle:
         json.dump({"evonic-gate": {"PreToolUse": [
             {"matcher": "*", "hooks": [{"command": command, "timeout": 30}]}]}}, handle)
@@ -323,11 +326,15 @@ def _parse_events(stdout: str):
 
 
 def _forget_conversation(conversation_id: str) -> None:
-    """Delete the conversation ``agy`` saved for this one-shot call."""
-    if not conversation_id:
+    """Delete what ``agy`` saved for this one-shot call."""
+    if not _CONVERSATION_ID.match(conversation_id or ""):
         return
 
     def _clean():
+        # ``conversations clean`` leaves this folder behind, with the full
+        # transcript and any generated files in it.
+        shutil.rmtree(os.path.join(os.path.expanduser(_BRAIN_DIR), conversation_id),
+                      ignore_errors=True)
         try:
             _run_query(["conversations", "clean", "--yes", conversation_id])
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -386,7 +393,7 @@ def send_request(
                      system_prompt + (_PICTURE_INSTRUCTIONS if picture_dir else ""),
                      native + (["finish"] if tools else []))
         if picture_dir:
-            _write_gate(workdir, picture_dir)
+            _write_gate(workdir, _GATE_SCRIPT, picture_dir)
             deny = _BASE_DENY + [f"read_file({root})" for root in _protected_roots()]
             cmd += ["--settings", json.dumps({"permissions": {"deny": deny}})]
         else:
