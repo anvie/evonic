@@ -17,6 +17,7 @@ def test_image_generator_declares_provider_first_settings_metadata():
 
     assert settings_ui["layout"] == "provider-first"
     assert {provider["id"] for provider in settings_ui["provider_selector"]["providers"]} == {
+        "antigravity",
         "google-gemini",
         "automatic1111",
         "comfyui",

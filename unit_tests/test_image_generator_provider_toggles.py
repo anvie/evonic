@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 
 SKILL_JSON = Path(__file__).resolve().parents[1] / "skills" / "image-generator" / "skill.json"
-PROVIDER_IDS = ("automatic1111", "comfyui", "google-gemini", "mock", "openrouter")
+PROVIDER_IDS = ("antigravity", "automatic1111", "comfyui", "google-gemini", "mock", "openrouter")
 
 
 def test_every_provider_has_an_enabled_toggle():

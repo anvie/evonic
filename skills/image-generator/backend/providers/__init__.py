@@ -10,6 +10,7 @@ from .base import (
     ProviderConfigField,
     SafeErrorCode,
 )
+from .antigravity import AntigravityProvider
 from .automatic1111 import Automatic1111Provider
 from .comfyui import ComfyUiProvider
 from .google import GoogleGeminiProvider
@@ -18,6 +19,7 @@ from .openrouter import OpenRouterProvider
 from .registry import ImageProviderRegistry, provider_registry
 
 __all__ = [
+    "AntigravityProvider",
     "Automatic1111Provider",
     "ComfyUiProvider",
     "DeterministicMockProvider",
