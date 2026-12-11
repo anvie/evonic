@@ -635,7 +635,19 @@ if (not _reloader_active or _is_reloader_child) and not _smoke_test and not _tes
 
         _unreplied_count = 0
         _total_sessions = 0
-        _pending = []  # (agent_dict, session_id, external_user_id, channel_id)
+        _pending = []  # (agent_dict, session_id, external_user_id, channel_id, send_via_channel)
+        from backend.agent_runtime import agent_runtime
+        _interrupted = getattr(agent_runtime, 'restart_interrupted', set())
+        # The session that asked for the restart already gets its own follow-up
+        # (ready message / greeting); resuming its cut-off turn could re-run the
+        # restart tool and loop.
+        import json as _json
+        _restart_origin_sids = set()
+        for _flag in (_restart_ready_flag, _restart_greeting_flag):
+            try:
+                _restart_origin_sids.add(_json.loads(_flag).get('session_id'))
+            except Exception:
+                pass
 
         for _agent in _enabled:
             if _agent.get('is_subagent'):
@@ -667,7 +679,13 @@ if (not _reloader_active or _is_reloader_child) and not _smoke_test and not _tes
                     _last.get('type') == 'final'
                     and (_last.get('metadata') or {}).get('busy_rejection')
                 )
-                if _last.get('type') != 'user' and not _is_busy_rejection_tail:
+                # A turn the restart cut off mid-run (tail is an intermediate or
+                # tool entry, not the user message) must be resumed too.
+                if _session_id in _restart_origin_sids:
+                    continue  # gets the restart ready message / greeting instead
+                _was_interrupted = (_agent_id, _session_id) in _interrupted
+                if (_last.get('type') != 'user' and not _is_busy_rejection_tail
+                        and not _was_interrupted):
                     continue  # last message is agent/system — already replied
 
                 # Slash commands (e.g. /autopilot on, /clear) are system/control
@@ -688,7 +706,8 @@ if (not _reloader_active or _is_reloader_child) and not _smoke_test and not _tes
                     _agent_name, _session_id, _ts_str, _preview
                 )
                 _pending.append((_agent, _session_id, _sess.get('external_user_id', ''),
-                                 _sess.get('channel_id'), _is_busy_rejection_tail))
+                                 _sess.get('channel_id'),
+                                 _is_busy_rejection_tail or _was_interrupted))
 
         if _unreplied_count:
             _log.warning(
@@ -696,9 +715,8 @@ if (not _reloader_active or _is_reloader_child) and not _smoke_test and not _tes
                 _unreplied_count, _total_sessions,
             )
             # Re-enqueue unreplied sessions so agents follow up. For sessions
-            # stranded by a busy rejection, deliver the answer via the channel
-            # too (the user only ever saw the rejection there).
-            from backend.agent_runtime import agent_runtime
+            # stranded by a busy rejection or cut off mid-turn by the restart,
+            # deliver the answer via the channel too (the user is only there).
             for _agent, _sid, _ext_uid, _ch_id, _was_rejected in _pending:
                 try:
                     agent_runtime.resume_session(
