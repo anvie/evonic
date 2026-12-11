@@ -52,20 +52,22 @@ def restart_in_place(delay: float = 1.5) -> None:
     except Exception as e:
         log.error("Error shutting down scheduler during restart: %s", e, exc_info=True)
 
-    # Close inherited file descriptors (including Flask's bound socket) so the
-    # new process can re-bind the same port. close_range(inheritable=False) keeps
-    # the FDs in this process but stops them leaking into the new image; fall back
-    # to closerange on older Python. POSIX-only — skip on Windows.
+    # Mark FDs (including Flask's bound socket) non-inheritable so they close at
+    # exec and the new image can re-bind the port. Never close them here: closing
+    # the live listening socket kills the main thread's serve loop, the process
+    # exits through atexit and the execv below never runs (os has no close_range,
+    # so the old fallback to os.closerange did exactly that). POSIX-only.
     if sys.platform != 'win32':
         try:
             import resource
             maxfd = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
             if maxfd == resource.RLIM_INFINITY or maxfd > 65535:
                 maxfd = 4096
-            try:
-                os.close_range(3, maxfd, inheritable=False)
-            except AttributeError:
-                os.closerange(3, maxfd)
+            for fd in range(3, maxfd):
+                try:
+                    os.set_inheritable(fd, False)
+                except OSError:
+                    pass  # not an open FD
         except Exception:
             pass
 

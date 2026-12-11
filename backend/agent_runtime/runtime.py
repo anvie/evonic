@@ -951,6 +951,10 @@ class AgentRuntime:
         self._buffer_timers: Dict[str, threading.Timer] = {}
         self._buffer_lock = threading.Lock()
         self._workers: list[threading.Thread] = []
+        # (agent_id, session_id) of turns cut off by the previous process; the
+        # startup unreplied-chat scan resumes these even when the chat tail is
+        # an intermediate/tool entry rather than a user message.
+        self.restart_interrupted: set[tuple[str, str]] = set()
         background_enabled = not (
             os.environ.get('EVONIC_TESTING') == '1'
             or os.environ.get('EVONIC_SMOKE_TEST') == '1'
@@ -961,6 +965,7 @@ class AgentRuntime:
                 interrupted = realtime_store.interrupt_stale_turns()
                 if interrupted:
                     _logger.warning("Marked %d turn(s) interrupted after restart", len(interrupted))
+                self.restart_interrupted = {(t['agent_id'], t['session_id']) for t in interrupted}
             except Exception as exc:
                 _logger.error("Failed to recover durable active turns: %s", exc)
             # Read worker count from DB (user-configurable), fall back to config default
