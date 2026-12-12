@@ -31,6 +31,46 @@ def _tmux_job(session_id='sess-mon'):
 
 
 # ---------------------------------------------------------------------------
+# Stubs shared by the attach() tests — attach() now runs one probe at attach
+# time, so tests that only care about the scheduler side must keep the probe
+# deterministic (or unavailable, which falls through to the normal path).
+# ---------------------------------------------------------------------------
+
+def _stub_scheduler(monkeypatch):
+    from backend.scheduler import scheduler
+    monkeypatch.setattr(scheduler, '_register_job', lambda *a, **k: None)
+    monkeypatch.setattr(scheduler, '_remove_job', lambda *a, **k: None)
+    monkeypatch.setattr(scheduler, '_update_next_run', lambda *a, **k: None)
+
+
+def _stub_backend(monkeypatch, stdout):
+    """Make every probe return ``stdout``; returns the fake backend."""
+    backend = _FakeBackend(stdout)
+    monkeypatch.setattr(
+        'backend.tools.lib.exec_backend.registry.get_backend',
+        lambda *a, **k: backend)
+    return backend
+
+
+def _stub_backend_unavailable(monkeypatch):
+    def _boom(*a, **k):
+        raise RuntimeError('no backend in unit tests')
+    monkeypatch.setattr(
+        'backend.tools.lib.exec_backend.registry.get_backend', _boom)
+
+
+def _stub_notify(monkeypatch):
+    sent = []
+
+    def _notify(agent_id, tag, message, **kw):
+        sent.append({'agent_id': agent_id, 'tag': tag, 'message': message, **kw})
+        return {'success': True}
+
+    monkeypatch.setattr('backend.agent_runtime.notifier.notify_agent', _notify)
+    return sent
+
+
+# ---------------------------------------------------------------------------
 # attach() validation — all of these must fail before touching the scheduler
 # ---------------------------------------------------------------------------
 
@@ -297,11 +337,10 @@ def test_poll_marks_the_job_finished(poll):
 # ---------------------------------------------------------------------------
 
 def test_monitor_lifecycle(monkeypatch):
-    from backend.scheduler import scheduler
-
-    monkeypatch.setattr(scheduler, '_register_job', lambda *a, **k: None)
-    monkeypatch.setattr(scheduler, '_remove_job', lambda *a, **k: None)
-    monkeypatch.setattr(scheduler, '_update_next_run', lambda *a, **k: None)
+    _stub_scheduler(monkeypatch)
+    # The attach-time probe has no backend here — inconclusive, so attach()
+    # falls through to the normal scheduled monitor (the path under test).
+    _stub_backend_unavailable(monkeypatch)
 
     job = _wrapper_job()
     res = monitors.attach(AGENT, {'job_id': job.job_id},
@@ -326,11 +365,8 @@ def test_monitor_lifecycle(monkeypatch):
 
 
 def test_attach_caps_monitors_per_session(monkeypatch):
-    from backend.scheduler import scheduler
-
-    monkeypatch.setattr(scheduler, '_register_job', lambda *a, **k: None)
-    monkeypatch.setattr(scheduler, '_remove_job', lambda *a, **k: None)
-    monkeypatch.setattr(scheduler, '_update_next_run', lambda *a, **k: None)
+    _stub_scheduler(monkeypatch)
+    _stub_backend_unavailable(monkeypatch)
 
     for _ in range(monitors._MAX_PER_SESSION):
         assert 'error' not in monitors.attach(AGENT, {}, {'shell': 'true'})
@@ -342,13 +378,134 @@ def test_attach_caps_monitors_per_session(monkeypatch):
 
 
 def test_detach_enforces_ownership(monkeypatch):
-    from backend.scheduler import scheduler
-
-    monkeypatch.setattr(scheduler, '_register_job', lambda *a, **k: None)
-    monkeypatch.setattr(scheduler, '_remove_job', lambda *a, **k: None)
-    monkeypatch.setattr(scheduler, '_update_next_run', lambda *a, **k: None)
+    _stub_scheduler(monkeypatch)
+    _stub_backend_unavailable(monkeypatch)
 
     res = monitors.attach(AGENT, {}, {'shell': 'true'})
     assert 'error' not in res
     assert 'error' in monitors.detach('someone_else', res['monitor_id'])
     assert monitors.detach('mon_test_agent', res['monitor_id'])['status'] == 'detached'
+
+
+# ---------------------------------------------------------------------------
+# decide-at-attach — trivial/already-finished cases resolve without a schedule
+# ---------------------------------------------------------------------------
+
+def test_attach_resolves_ended_when_target_already_finished(monkeypatch):
+    _stub_scheduler(monkeypatch)
+    sent = _stub_notify(monkeypatch)
+    # Wrapper job whose process is already gone: probe reports DONE/exit 0.
+    # on_failure can no longer be met, so the condition resolves to "ended".
+    _stub_backend(monkeypatch, "__EVMON__\nS:DONE\nX:0\nT:\nall good\n")
+    job = _wrapper_job()
+
+    res = monitors.attach(AGENT, {'job_id': job.job_id}, {'on_failure': True})
+
+    assert res.get('resolved') is True
+    assert res['status'] == 'ended'
+    assert 'monitor_id' not in res
+    assert 'already finished' in res['note']
+    # No scheduler row was persisted — nothing to clean up, nothing dangling.
+    assert monitors.list_for_session('mon_test_agent', 'sess-mon') == []
+    # The agent is told about the outcome exactly once, through the normal
+    # monitor notification path, with the standard "ended" wording.
+    assert len(sent) == 1
+    assert sent[0]['tag'] == 'SYSTEM/MONITOR'
+    assert 'stopped: process ended without meeting the condition' in sent[0]['message']
+    assert 'all good' in sent[0]['message']
+    # The finished job is marked done, same as a scheduled tick would.
+    assert background_jobs.get(job.job_id).status == 'done'
+
+
+def test_attach_resolves_matched_on_log_match(monkeypatch):
+    _stub_scheduler(monkeypatch)
+    sent = _stub_notify(monkeypatch)
+    _stub_backend(monkeypatch, "__EVMON__\nS:RUNNING\nM:1\nT:\nERROR: boom\n")
+
+    res = monitors.attach(AGENT, {'log_file': '/tmp/a.log'},
+                          {'log_match': 'ERROR'})
+
+    assert res.get('resolved') is True
+    assert res['status'] == 'matched'
+    assert 'monitor_id' not in res
+    assert monitors.list_for_session('mon_test_agent', 'sess-mon') == []
+    assert len(sent) == 1
+    assert 'log matched /ERROR/' in sent[0]['message']
+
+
+def test_attach_resolves_matched_on_shell_predicate(monkeypatch):
+    _stub_scheduler(monkeypatch)
+    sent = _stub_notify(monkeypatch)
+    _stub_backend(monkeypatch, "__EVMON__\nH:1\n")
+
+    res = monitors.attach(AGENT, {}, {'shell': 'true'})
+
+    assert res.get('resolved') is True
+    assert res['status'] == 'matched'
+    assert 'monitor_id' not in res
+    assert monitors.list_for_session('mon_test_agent', 'sess-mon') == []
+    assert len(sent) == 1
+    assert 'shell predicate succeeded' in sent[0]['message']
+
+
+def test_attach_resolves_matched_on_exit_at_attach_time(monkeypatch):
+    _stub_scheduler(monkeypatch)
+    _stub_notify(monkeypatch)
+    _stub_backend(monkeypatch, "__EVMON__\nS:DONE\nX:0\nT:\n")
+    job = _wrapper_job()
+
+    res = monitors.attach(AGENT, {'job_id': job.job_id}, {'on_exit': True})
+
+    assert res.get('resolved') is True
+    assert res['status'] == 'matched'
+    assert 'process finished (exit code 0)' in res['note']
+    assert monitors.list_for_session('mon_test_agent', 'sess-mon') == []
+
+
+def test_attach_falls_back_when_probe_unparseable(monkeypatch):
+    _stub_scheduler(monkeypatch)
+    sent = _stub_notify(monkeypatch)
+    # Garbled probe output (marker absent) → inconclusive → the normal
+    # scheduled monitor is created so the first tick can retry.
+    _stub_backend(monkeypatch, "bash: tmux: not found")
+    job = _wrapper_job()
+
+    res = monitors.attach(AGENT, {'job_id': job.job_id}, {'on_exit': True})
+
+    assert 'error' not in res
+    assert 'resolved' not in res
+    assert res['monitor_id'].startswith('mon-')
+    assert sent == []
+    assert [m['monitor_id'] for m in
+            monitors.list_for_session('mon_test_agent', 'sess-mon')] == [res['monitor_id']]
+
+
+def test_attach_falls_back_when_backend_unavailable(monkeypatch):
+    _stub_scheduler(monkeypatch)
+    _stub_backend_unavailable(monkeypatch)
+    job = _wrapper_job()
+
+    res = monitors.attach(AGENT, {'job_id': job.job_id}, {'on_exit': True})
+
+    assert 'error' not in res
+    assert res['monitor_id'].startswith('mon-')
+
+
+def test_attach_creates_monitor_for_running_target(monkeypatch):
+    # Regression: a healthy running target must still get a scheduled monitor,
+    # exactly as before decide-at-attach existed.
+    _stub_scheduler(monkeypatch)
+    sent = _stub_notify(monkeypatch)
+    _stub_backend(monkeypatch, "__EVMON__\nS:RUNNING\nT:\nbuilding\n")
+    job = _wrapper_job()
+
+    res = monitors.attach(AGENT, {'job_id': job.job_id}, {'on_exit': True},
+                          note='watch the build', interval=5, expires_in=99999)
+
+    assert 'error' not in res
+    assert 'resolved' not in res
+    assert res['monitor_id'].startswith('mon-')
+    assert res['interval_seconds'] == 10          # clamped up from 5
+    assert sent == []
+    listed = monitors.list_for_session('mon_test_agent', 'sess-mon')
+    assert [m['monitor_id'] for m in listed] == [res['monitor_id']]
