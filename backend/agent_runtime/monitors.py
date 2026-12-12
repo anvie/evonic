@@ -286,6 +286,42 @@ def attach(agent: dict, target: dict, when: dict, note: str = "",
                        or snapshot_backend_ctx(agent),
     }
 
+    # -- decide-at-attach ----------------------------------------------------
+    # Evaluate the condition once, right now, using the exact same probe and
+    # decision table the poll tick uses. A monitor attached to an
+    # already-finished target would otherwise sit idle until its first tick
+    # (or expiry) — the "dangling monitor". If it already resolves, skip
+    # creating the scheduler job entirely.
+    initial, initial_error = run_probe_once(agent, action_config)
+    if initial is not None:
+        verdict = _decide(initial, when)
+        if verdict is not None:
+            state, detail = verdict
+            # The agent is told about the outcome exactly once, through the
+            # normal monitor notification path (_resolve -> _notify), with the
+            # same wording a scheduled tick would produce. The payload
+            # returned below is the synchronous answer to this tool call —
+            # worded consistently with the notification, not a second
+            # dispatch.
+            _resolve(action_config, state, initial, detail)
+            return {
+                "resolved": True,
+                "status": state,
+                "watching": command or log_file or shell,
+                "condition": _describe(when),
+                "note": (f"Resolved immediately ({state}): {detail}. No "
+                         f"monitor was created — the target had already "
+                         f"finished. You were notified once about the "
+                         f"outcome."),
+            }
+    else:
+        # Inconclusive initial check (backend down, garbled probe): fall
+        # through and create the normal scheduled monitor — the first tick
+        # will retry with the same semantics.
+        _logger.warning(
+            "[monitor] attach-time probe inconclusive (%s); creating a "
+            "scheduled monitor anyway", initial_error or "probe_unparsed")
+
     try:
         sched = scheduler.create_schedule(
             name=f"monitor:{(command or log_file or shell)[:40]}",
@@ -410,8 +446,81 @@ def detach_for_jobs(agent_id: str, session_id: str, job_ids) -> list:
 
 
 # ---------------------------------------------------------------------------
-# Poll tick (called by the scheduler)
+# Shared probe execution + decision table
+#
+# Both the poll tick (run_monitor_poll) and the attach-time initial check in
+# attach() go through these helpers, so a monitor can never resolve with
+# different semantics depending on when it was evaluated.
 # ---------------------------------------------------------------------------
+
+def run_probe_once(agent: dict, action_config: dict):
+    """Run the monitor's probe script once and parse the output.
+
+    Returns ``(parsed, error)``:
+
+    * ``parsed`` — the parsed probe dict, or None when the probe could not be
+      evaluated or its output was unparseable (marker absent).
+    * ``error``  — None on a clean run; otherwise the state describing why
+      ``parsed`` is None (``backend_error``, ``probe_error``,
+      ``probe_unparsed``).
+
+    The shell predicate is agent-authored and may reference the agent's own
+    variables (e.g. an API token), so expose them for that probe only. Status
+    and log probes contain no agent-authored shell and stay env-free.
+    """
+    from backend.tools.lib.exec_backend import registry
+
+    session_id = action_config.get("session_id") or "default"
+    when = action_config.get("when") or {}
+
+    try:
+        backend = registry.get_backend(session_id, agent)
+    except Exception as e:
+        _logger.warning("[monitor] backend resolve failed: %s", e)
+        return None, "backend_error"
+
+    probe_env = {}
+    if when.get("shell"):
+        from backend.tools.lib.agent_env import build_agent_env
+        probe_env = build_agent_env(agent, action_config.get("agent_id") or "")
+
+    try:
+        res = backend.run_bash(action_config.get("probe_script") or "",
+                               _POLL_TIMEOUT, probe_env)
+    except Exception as e:
+        _logger.warning("[monitor] probe failed: %s", e)
+        return None, "probe_error"
+
+    parsed = parse_probe_output(res.get("stdout") or "")
+    if parsed is None:
+        return None, "probe_unparsed"
+    return parsed, None
+
+
+def _decide(probe: dict, when: dict) -> Optional[tuple]:
+    """Apply the resolution decision table to a parsed probe.
+
+    Returns ``(state, detail)`` when the condition resolves — ``matched`` or
+    ``ended`` — else None (still waiting). Shared by the poll tick and the
+    attach-time initial check.
+    """
+    ended = probe["status"] == "DONE"
+    exit_code = probe["exit_code"]
+
+    if probe["shell_ok"]:
+        return ("matched", "shell predicate succeeded")
+    if probe["matched"]:
+        return ("matched", f"log matched /{when.get('log_match')}/")
+    if ended and when.get("on_failure") and exit_code not in (0, None):
+        return ("matched", f"process failed (exit code {exit_code})")
+    if ended and when.get("on_exit"):
+        code = "unknown" if exit_code is None else exit_code
+        return ("matched", f"process finished (exit code {code})")
+    if ended:
+        # Watched process is gone and its condition can no longer be met.
+        return ("ended", "process ended without meeting the condition")
+    return None
+
 
 def run_monitor_poll(action_config: dict) -> dict:
     """Evaluate one monitor. Returns {'done': bool, 'state': str}.
@@ -421,10 +530,8 @@ def run_monitor_poll(action_config: dict) -> dict:
     notified. Inconclusive ticks (backend down, probe garbled) return False so
     the next interval retries.
     """
-    from backend.tools.lib.exec_backend import registry
     from models.db import db
 
-    session_id = action_config.get("session_id") or "default"
     when = action_config.get("when") or {}
     deadline_ts = action_config.get("deadline_ts") or 0
 
@@ -439,52 +546,17 @@ def run_monitor_poll(action_config: dict) -> dict:
     # and report a bogus "finished".
     agent = {**agent, **(action_config.get("backend_ctx") or {})}
     agent.setdefault("id", action_config.get("agent_id"))
-    try:
-        backend = registry.get_backend(session_id, agent)
-    except Exception as e:
-        _logger.warning("[monitor] backend resolve failed: %s", e)
-        return {"done": False, "state": "backend_error"}
 
-    # The shell predicate is agent-authored and may reference the agent's own
-    # variables (e.g. an API token), so expose them for that probe only. Status
-    # and log probes contain no agent-authored shell and stay env-free.
-    probe_env = {}
-    if when.get("shell"):
-        from backend.tools.lib.agent_env import build_agent_env
-        probe_env = build_agent_env(agent, action_config.get("agent_id") or "")
-
-    try:
-        res = backend.run_bash(action_config.get("probe_script") or "",
-                               _POLL_TIMEOUT, probe_env)
-    except Exception as e:
-        _logger.warning("[monitor] probe failed: %s", e)
-        return {"done": False, "state": "probe_error"}
-
-    probe = parse_probe_output(res.get("stdout") or "")
+    probe, error = run_probe_once(agent, action_config)
     if probe is None:
-        return {"done": False, "state": "probe_unparsed"}
+        return {"done": False, "state": error or "probe_unparsed"}
 
-    ended = probe["status"] == "DONE"
-    exit_code = probe["exit_code"]
+    verdict = _decide(probe, when)
+    if verdict is None:
+        return {"done": False, "state": "waiting"}
 
-    if probe["shell_ok"]:
-        return _resolve(action_config, "matched", probe, "shell predicate succeeded")
-    if probe["matched"]:
-        return _resolve(action_config, "matched", probe,
-                        f"log matched /{when.get('log_match')}/")
-    if ended and when.get("on_failure") and exit_code not in (0, None):
-        return _resolve(action_config, "matched", probe,
-                        f"process failed (exit code {exit_code})")
-    if ended and when.get("on_exit"):
-        code = "unknown" if exit_code is None else exit_code
-        return _resolve(action_config, "matched", probe,
-                        f"process finished (exit code {code})")
-    if ended:
-        # Watched process is gone and its condition can no longer be met.
-        return _resolve(action_config, "ended", probe,
-                        "process ended without meeting the condition")
-
-    return {"done": False, "state": "waiting"}
+    state, detail = verdict
+    return _resolve(action_config, state, probe, detail)
 
 
 def _resolve(action_config: dict, state: str, probe: dict, detail: str) -> dict:
