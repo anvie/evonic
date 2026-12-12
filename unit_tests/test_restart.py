@@ -22,7 +22,7 @@ class TestRestartInPlace(unittest.TestCase):
         sched_mod = mock.MagicMock(scheduler=scheduler)
         return channel_manager, scheduler, registry, sched_mod
 
-    def _run(self, registry, sched_mod, execv):
+    def _run(self, registry, sched_mod, execv, closerange=None):
         with mock.patch.dict(sys.modules, {
             'backend.channels.registry': registry,
             'backend.scheduler': sched_mod,
@@ -30,8 +30,8 @@ class TestRestartInPlace(unittest.TestCase):
                 mock.patch.object(restart.time, 'sleep'), \
                 mock.patch.object(restart.os, 'execv', execv), \
                 mock.patch.object(restart.os, 'chdir'), \
-                mock.patch.object(restart.os, 'close_range', create=True), \
-                mock.patch.object(restart.os, 'closerange', create=True):
+                mock.patch.object(restart.os, 'set_inheritable'), \
+                mock.patch.object(restart.os, 'closerange', closerange or mock.MagicMock()):
             restart.restart_in_place(delay=0)
 
     def test_stops_channels_scheduler_then_execs(self):
@@ -45,6 +45,15 @@ class TestRestartInPlace(unittest.TestCase):
         # Re-exec the interpreter against app.py.
         args = execv.call_args[0]
         self.assertTrue(args[1][-1].endswith('app.py'))
+
+    def test_never_closes_fds_before_exec(self):
+        """Closing the live listening socket kills the serve loop and the
+        process exits before execv runs (restart turned into a shutdown)."""
+        _, _, registry, sched_mod = self._patches()
+        execv, closerange = mock.MagicMock(), mock.MagicMock()
+        self._run(registry, sched_mod, execv, closerange)
+        closerange.assert_not_called()
+        execv.assert_called_once()
 
     def test_execs_even_if_stop_all_fails(self):
         """A channel-stop error must not prevent the re-exec."""

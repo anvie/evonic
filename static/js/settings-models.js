@@ -87,6 +87,9 @@ window.settingsModels = {
                 return;
             }
             const count = plan.models.create.length;
+            // Importing the file replaces filling in the form by hand, so the confirmation takes the place of the
+            // Add Model dialog instead of stacking on top of it. The form keeps its values, so Cancel can bring it back.
+            closeModal("model-modal");
             const ok = await showConfirm({
                 title: "Import models",
                 message: this._importSummary(plan),
@@ -94,7 +97,10 @@ window.settingsModels = {
                 cancelText: count ? "Cancel" : "Close",
                 danger: false,
             });
-            if (!ok || !count) return;
+            if (!ok || !count) {
+                openModal("model-modal");   // nothing was imported: hand the form back to the user
+                return;
+            }
 
             const result = await apiPost("/api/models/import", { data });
             if (!result.success) {
@@ -107,7 +113,7 @@ window.settingsModels = {
             if (result.needs_credentials.length) message += `. Add API keys for: ${result.needs_credentials.join(", ")}`;
             if (failed) message += `. ${failed} could not be imported`;
             notify(message, failed ? "error" : "success");
-            closeModal("model-modal");   // the file replaced filling in the form by hand
+            closeModal("model-modal");   // closed before the confirmation; kept as an idempotent safety net
             await this.reload();
         } catch (error) {
             notify("Import failed: " + error.message, "error");

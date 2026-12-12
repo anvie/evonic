@@ -141,8 +141,16 @@
     /* ====================================================================
      *  CONFIRM DIALOG
      * ==================================================================== */
+    /* Layer policy — keep dialogs from fighting over z-index:
+     *   1000   .modal (settings.css, model-chain.css)   app modals and their backdrop
+     *   1200   #confirmModal                            confirm/prompt, above any app modal
+     *   9999+  toast, keyboard cheatsheet               system notifications
+     * The value is applied with .css() because static/css/tailwind.css is a committed
+     * build artifact: an arbitrary class such as z-[1200] does not exist in it. */
+    var CONFIRM_Z_INDEX = 1200;
+
     var confirmModalHtml =
-        '<div id="confirmModal" class="hidden fixed inset-0 z-[250] flex items-center justify-center">' +
+        '<div id="confirmModal" class="hidden fixed inset-0 flex items-center justify-center">' +
             '<div id="confirmOverlay" class="absolute inset-0 bg-black/50 transition-opacity"></div>' +
             '<div id="confirmBox" class="relative bg-white dark:bg-gray-800 rounded-xl w-[90%] max-w-[400px] shadow-xl transform transition-all scale-95 opacity-0">' +
                 '<div class="p-6">' +
@@ -172,6 +180,7 @@
     function confirmInit() {
         if ($confirmModal) return;
         $confirmModal = $(confirmModalHtml);
+        $confirmModal.css('z-index', CONFIRM_Z_INDEX);
         $('body').append($confirmModal);
 
         $('#confirmCancelBtn').on('click', function() { confirmClose(false); });

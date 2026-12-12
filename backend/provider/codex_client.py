@@ -16,6 +16,13 @@ from backend.provider.oauth_codex import CODEX_BASE_URL, extract_account_id
 
 _log = logging.getLogger(__name__)
 
+# Codex CLI version we impersonate. The backend gates its model catalog on this
+# value: GPT-6.x Luna needs >= 0.155.0, GPT-6.2 Astra/Sol need >= 0.166.0, and
+# GPT-6.3 Astra needs >= 0.177.1. Keep this in sync with CODEX_USER_AGENT so the
+# catalog probe and the inference request report the same client.
+CODEX_CLIENT_VERSION = "0.177.1"
+CODEX_USER_AGENT = f"codex_cli_rs/{CODEX_CLIENT_VERSION}"
+
 
 def model_supports_fast_mode(model: Optional[str]) -> bool:
     """Return whether Codex advertises Fast mode for this model family."""
@@ -23,9 +30,21 @@ def model_supports_fast_mode(model: Optional[str]) -> bool:
     if "/" in model_id:
         model_id = model_id.split("/", 1)[1]
     model_id = model_id.split(":", 1)[0]
-    return (
+    if (
         model_id in {"gpt-5.4", "gpt-5.5", "gpt-5.6"}
         or model_id.startswith("gpt-5.6-")
+    ):
+        return True
+    # GPT-6 family (6.1 Sol, 6 Astra, 6 Sol, 6 Luna and the 6.2/6.3 variants).
+    # Accept only "gpt-6", "gpt-6-<name>" and "gpt-6.<minor>[-<name>]" so that
+    # unrelated slugs such as "gpt-6x" are not treated as Fast-capable.
+    if not model_id.startswith("gpt-6"):
+        return False
+    rest = model_id[len("gpt-6"):]
+    return (
+        rest == ""
+        or rest.startswith("-")
+        or (rest[:1] == "." and rest[1:2].isdigit())
     )
 
 
@@ -96,7 +115,7 @@ class CodexClient:
             "Authorization": f"Bearer {self.access_token}",
             "Content-Type": "application/json",
             "Accept": accept,
-            "User-Agent": "codex_cli_rs/0.0.0",
+            "User-Agent": CODEX_USER_AGENT,
             "originator": "codex_cli_rs",
         }
         if self._account_id:
@@ -483,7 +502,7 @@ class CodexClient:
             resp = httpx.get(
                 f"{self.base_url}/models",
                 headers=self._headers(accept="application/json"),
-                params={"client_version": "1.0.0"},
+                params={"client_version": CODEX_CLIENT_VERSION},
                 timeout=10,
             )
             if resp.status_code == 200:
