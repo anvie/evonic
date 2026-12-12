@@ -533,7 +533,7 @@ class PluginManager:
             old = app.url_map
             new = copy.copy(old)  # keeps converters and matching options
             new._rules_by_endpoint, new._matcher = {}, type(old._matcher)(old.merge_slashes)
-            new._remap, new._remap_lock = True, type(old._remap_lock)()
+            new._remap, new._remap_lock = True, old.lock_class()
             for rule in old.iter_rules():
                 if not owned(rule.endpoint.rpartition('.')[0]):
                     new.add(rule.empty())
