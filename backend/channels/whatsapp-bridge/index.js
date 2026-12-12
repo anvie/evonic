@@ -12,6 +12,7 @@ const { extractInboundLocation } = require('./inbound-location');
 const { extractQuotedMessage, unwrapMessage } = require('./quoted-message');
 const { normalizeRecipientJid } = require('./jid');
 const { OutboundLifecycle } = require('./outbound-lifecycle');
+const { SessionRecoveryPolicy, resetAuthState } = require('./session-recovery');
 
 const PORT = parseInt(process.env.PORT || '3001', 10);
 const CALLBACK_URL = process.env.CALLBACK_URL || '';
@@ -166,9 +167,13 @@ async function diagnoseReachoutTimelock() {
 let reconnectAttempts = 0;
 let restartScheduled = false;
 let reconnectTimer = null;
-// Set when WhatsApp reports connectionReplaced (440). A 401 arriving right after
-// a replace is conflict fallout — NOT a genuine logout — so we must not wipe on it.
-let sawReplaced = false;
+// Decides whether a 401 is conflict fallout or a genuine, unrecoverable logout.
+// See session-recovery.js for the exact policy.
+const sessionRecovery = new SessionRecoveryPolicy();
+// Bumped whenever stored credentials are discarded. Credential writes captured
+// under an older generation are dropped so a late `creds.update` from the dead
+// socket cannot recreate the rejected session.
+let authGeneration = 0;
 const BASE_RECONNECT_MS = 3000;
 const MAX_RECONNECT_MS = 60000;
 
@@ -272,6 +277,38 @@ function scheduleRestart() {
     }, delay);
 }
 
+// A 401 cannot be repaired by reconnecting: WhatsApp has already discarded the
+// linked-device session. Keep retrying and the socket never reaches the QR
+// handshake, which is why the operator UI stays on "Preparing QR code...".
+// Clearing the local session makes the next socket unpaired, so Baileys emits a
+// QR that can actually be scanned.
+function discardRejectedSession(decision) {
+    console.error(
+        '[whatsapp-bridge] WhatsApp rejected the stored session %d time(s) in a row (%s); '
+        + 'clearing credentials so a new QR code can be issued',
+        decision.authFailures, decision.reason);
+    return resetAuthState(AUTH_DIR)
+        .then(() => {
+            if (isShuttingDown) return;
+            console.log('[whatsapp-bridge] Rejected credentials cleared — a new QR code will be issued');
+            currentQR = null;
+            // The linked account is gone; drop its identity until the next scan.
+            botId = '';
+            botLid = '';
+            reconnectAttempts = 0;
+            backoffFloorMs = 0;
+            pushStatus();
+            scheduleRestart();
+        })
+        .catch((e) => {
+            if (isShuttingDown) return;
+            console.error('[whatsapp-bridge] Failed to clear rejected credentials: %s', e.message);
+            currentQR = null;
+            pushStatus();
+            scheduleRestart();
+        });
+}
+
 async function startBaileys() {
     const baileys = await import('@whiskeysockets/baileys');
     const {
@@ -299,7 +336,11 @@ async function startBaileys() {
     }
 
     const { state } = await useMultiFileAuthState(AUTH_DIR);
+    const generation = authGeneration;
     const saveCreds = async () => {
+        // Credentials were discarded while this socket was closing; writing the
+        // stale state back would resurrect the session WhatsApp just rejected.
+        if (generation !== authGeneration) return;
         const target = path.join(AUTH_DIR, 'creds.json');
         const temp = `${target}.${process.pid}.${Date.now()}.tmp`;
         const data = JSON.stringify(state.creds, baileys.BufferJSON.replacer);
@@ -309,6 +350,10 @@ async function startBaileys() {
             await handle.sync();
         } finally {
             await handle.close();
+        }
+        if (generation !== authGeneration) {
+            await fs.promises.rm(temp, { force: true });
+            return;
         }
         try {
             await fs.promises.rename(temp, target);
@@ -363,7 +408,7 @@ async function startBaileys() {
             reconnectAttempts = 0;
             backoffFloorMs = 0;
             consecutiveVersionRejects = 0;
-            sawReplaced = false;
+            sessionRecovery.onConnected();
             botId = sock.user?.id || '';
             // Baileys v7 sometimes omits lid from sock.user — fall back to creds.
             botLid = sock.user?.lid || state.creds?.me?.lid || '';
@@ -428,34 +473,37 @@ async function startBaileys() {
                 scheduleRestart();
             };
 
-            switch (statusCode) {
-                case DisconnectReason.loggedOut: // 401
-                    // Preserve the linked-device credentials. A 401 can follow a
-                    // transient socket conflict; unlinking must remain an explicit
-                    // user action through /logout.
-                    sawReplaced = false;
-                    requestRepair('Logged out');
-                    break;
+            const closeKind = statusCode === DisconnectReason.loggedOut ? 'logged_out'
+                : statusCode === DisconnectReason.badSession ? 'bad_session'
+                    : statusCode === DisconnectReason.connectionReplaced ? 'connection_replaced'
+                        : 'transient';
+            const decision = sessionRecovery.onClose(closeKind);
 
-                case DisconnectReason.badSession: // 500 — auth files corrupt
-                    requestRepair('Bad session');
-                    break;
-
-                case DisconnectReason.connectionReplaced: // 440
-                    // Another socket took over this session. Reconnecting would
-                    // restart the war and end in a false 401 wipe. Keep creds and
-                    // reconnect once after a long backoff instead of hammering.
-                    console.log('[whatsapp-bridge] Connection replaced — backing off, creds preserved');
-                    sawReplaced = true;
-                    reconnectAttempts = Math.max(reconnectAttempts, 3); // ~24s+ delay
-                    scheduleRestart();
-                    break;
-
-                default:
-                    // restartRequired (515), timedOut (408), connectionClosed (428),
-                    // unavailableService (503), network flaps — all transient.
-                    // Keep creds and reconnect with backoff.
-                    scheduleRestart();
+            if (decision.action === 'reset_auth') {
+                // Repeated 401s that a connection conflict cannot explain: the
+                // linked-device session is gone. Reconnecting with it would loop
+                // forever without ever emitting a QR, so discard it instead.
+                discardRejectedSession(decision);
+            } else if (closeKind === 'connection_replaced') {
+                // Another socket took over this session. Reconnecting would
+                // restart the war and end in a false 401 wipe. Keep creds and
+                // reconnect once after a long backoff instead of hammering.
+                console.log('[whatsapp-bridge] Connection replaced — backing off, creds preserved');
+                reconnectAttempts = Math.max(reconnectAttempts, 3); // ~24s+ delay
+                scheduleRestart();
+            } else if (closeKind === 'logged_out') {
+                // First 401, or a 401 that followed a replace: treat it as
+                // possibly transient conflict fallout and keep the credentials.
+                requestRepair(decision.conflict
+                    ? 'Logged out right after a connection conflict'
+                    : 'Logged out (unconfirmed)');
+            } else if (closeKind === 'bad_session') {
+                requestRepair('Bad session');
+            } else {
+                // restartRequired (515), timedOut (408), connectionClosed (428),
+                // unavailableService (503), network flaps — all transient.
+                // Keep creds and reconnect with backoff.
+                scheduleRestart();
             }
             pushStatus();
             return;
