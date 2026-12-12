@@ -29,6 +29,7 @@ import logging
 import re
 import shlex
 import time
+from datetime import datetime
 from typing import Optional
 
 _logger = logging.getLogger(__name__)
@@ -144,6 +145,49 @@ def _describe(when: dict) -> str:
     if when.get("shell"):
         parts.append(f"`{when['shell']}` succeeds")
     return " OR ".join(parts)
+
+
+def _iso_to_epoch(value) -> Optional[float]:
+    """Parse a stored schedule timestamp into epoch seconds.
+
+    ``schedules.created_at`` is written as naive server-local wall clock and is
+    re-emitted offset-aware by ``localize_schedule``; accept both, plus an
+    already-numeric value. Returns None when it cannot be parsed.
+    """
+    if value in (None, ""):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        stamp = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.astimezone()          # naive == system-local wall clock
+    return stamp.timestamp()
+
+
+def _interval_of(schedule: dict, cfg: dict) -> int:
+    """Poll interval in seconds.
+
+    ``attach`` stores the interval only in the schedule's ``trigger_config``;
+    earlier versions of :func:`list_for_session` therefore always reported the
+    30 s default. Read the trigger first and fall back to the (rarely present)
+    copy in ``action_config``.
+    """
+    trigger = (schedule or {}).get("trigger_config") or {}
+    for key, unit in (("seconds", 1), ("minutes", 60), ("hours", 3600)):
+        try:
+            value = int(trigger.get(key))
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value * unit
+    try:
+        value = int((cfg or {}).get("interval_seconds") or _DEFAULT_INTERVAL)
+    except (TypeError, ValueError):
+        return _DEFAULT_INTERVAL
+    return max(1, value)
 
 
 def _check_shell_safety(agent: dict, snippet: str) -> Optional[str]:
@@ -356,10 +400,103 @@ def list_for_session(agent_id: str, session_id: str) -> list:
                 if when.get(key) not in (None, False, "")
             },
             "note": cfg.get("note") or "",
-            "interval_seconds": cfg.get("interval_seconds") or _DEFAULT_INTERVAL,
+            "interval_seconds": _interval_of(s, cfg),
             "expires_in_seconds": max(0, int((cfg.get("deadline_ts") or now) - now)),
         })
     return out
+
+
+def monitored_targets(agent_id: str, session_id: str) -> list:
+    """Monitors that are *currently watching* something for this agent+session.
+
+    This is the enforcement view used by the bash read guard, not a UI listing
+    (that is :func:`list_for_session`). A monitor that is disabled, already past
+    its ``deadline_ts``, or was detached (its schedule row is gone) is not
+    watching anything, so it is not returned: refusing a read because of a
+    monitor that can never fire would trap the agent.
+
+    Boundary rule: only schedules owned by ``agent_id`` and stamped with
+    ``session_id`` are considered, so one agent's targets are never exposed to
+    another agent or to another session of the same agent.
+
+    Each entry carries what a nudge needs to be specific:
+
+        {
+          "monitor_id": "mon-5d13c1f5",
+          "target": {"log_file": "...", "job_id": "job3"},   # either may be ""
+          "log_file": "...", "job_id": "job3",
+          "created_at": 1797047588.0,        # epoch seconds (attach time)
+          "interval_seconds": 30,
+          "expires_at": 1797051188.0,        # epoch seconds (deadline)
+          "remaining_seconds": 3300,
+          "condition": "log matches /BUILD_EXIT=/",
+          "note": "...",
+          "job": {"session_name": "dcb", "pid_file": "...", "pgrep_pattern": ""},
+        }
+
+    ``job`` is None when the monitor has no job target (log-file or shell
+    monitors). Nothing here changes the monitor lifecycle \u2014 the schedule row
+    remains the single source of truth.
+    """
+    from backend.scheduler import scheduler
+
+    out = []
+    try:
+        schedules = scheduler.list_schedules(
+            owner_type=SCHEDULE_OWNER_TYPE, owner_id=agent_id)
+    except Exception as e:
+        _logger.warning("[monitor] target listing failed: %s", e)
+        return out
+
+    now = time.time()
+    for s in schedules:
+        cfg = s.get("action_config") or {}
+        if session_id and cfg.get("session_id") != session_id:
+            continue
+        if not s.get("enabled", 1):
+            continue                      # paused: cannot fire, cannot notify
+        deadline = cfg.get("deadline_ts") or 0
+        if deadline and now > deadline:
+            continue                      # expired, reaping tick not yet run
+
+        log_file = cfg.get("log_file") or ""
+        job_id = cfg.get("job_id") or ""
+        if not (log_file or job_id):
+            continue                      # shell-predicate monitor: no path
+        when = cfg.get("when") or {}
+        attached = _iso_to_epoch(s.get("created_at"))
+        out.append({
+            "monitor_id": cfg.get("monitor_id") or f"mon-{s.get('id')}",
+            "target": {"log_file": log_file, "job_id": job_id},
+            "log_file": log_file,
+            "job_id": job_id,
+            "created_at": attached if attached is not None else now,
+            "interval_seconds": _interval_of(s, cfg),
+            "expires_at": deadline or None,
+            "remaining_seconds": max(0, int(deadline - now)) if deadline else None,
+            "condition": _describe(when),
+            "note": cfg.get("note") or "",
+            "job": _job_details(job_id),
+        })
+    return out
+
+
+def _job_details(job_id: str) -> Optional[dict]:
+    """Where a monitored job keeps its PID/session name, for read matching."""
+    if not job_id:
+        return None
+    try:
+        from backend.agent_runtime.background_jobs import background_jobs
+        job = background_jobs.get(job_id)
+    except Exception:
+        return None
+    if not job:
+        return None
+    return {
+        "session_name": job.session_name or "",
+        "pid_file": job.pid_file or "",
+        "pgrep_pattern": job.pgrep_pattern or "",
+    }
 
 
 def monitored_job_ids(agent_id: str, session_id: str) -> set:
