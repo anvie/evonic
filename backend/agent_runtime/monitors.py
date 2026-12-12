@@ -514,6 +514,10 @@ def detach(agent_id: str, monitor_id: str) -> dict:
     if not schedule_id:
         return {"error": "monitor_id is required."}
 
+    # Read the config before cancelling: it carries the agent/session whose
+    # poll budget this monitor was covering.
+    config = _monitor_config(agent_id, monitor_id)
+
     try:
         ok = scheduler.cancel_schedule(schedule_id, owner_id=agent_id)
     except Exception as e:
@@ -521,6 +525,9 @@ def detach(agent_id: str, monitor_id: str) -> dict:
         return {"error": f"Could not detach: {e}"}
     if not ok:
         return {"error": f"No monitor {monitor_id!r} found for this agent."}
+    # Detaching is the agent saying "I am done waiting": the poll budget for
+    # that session may start over.
+    _forget_poll_budget(config)
     return {"status": "detached", "monitor_id": monitor_id}
 
 
@@ -633,8 +640,48 @@ def _resolve(action_config: dict, state: str, probe: dict, detail: str) -> dict:
     return {"done": True, "state": state}
 
 
+def _forget_poll_budget(action_config: dict) -> None:
+    """The wait this monitor watched is over — reset its poll counter.
+
+    A resolved (or deliberately detached) monitor is exactly the "wait is
+    resolved" signal the polling guard cannot observe by itself, so the
+    target-keyed counter for that agent+session starts fresh afterwards.
+    Bookkeeping only: never let it break a monitor operation.
+    """
+    try:
+        from backend.tools.lib.polling_guard import mark_wait_resolved
+        agent_id = action_config.get("agent_id") or ""
+        session_id = action_config.get("session_id") or ""
+        if agent_id or session_id:
+            mark_wait_resolved(agent_id, session_id)
+    except Exception:
+        _logger.debug("[monitor] poll-budget reset failed", exc_info=True)
+
+
+def _monitor_config(agent_id: str, monitor_id: str) -> dict:
+    """The action_config of one monitor, or {} when it is already gone."""
+    from backend.scheduler import scheduler
+
+    wanted = (monitor_id or "").strip()
+    if wanted.startswith("mon-"):
+        wanted = wanted[4:]
+    try:
+        schedules = scheduler.list_schedules(
+            owner_type=SCHEDULE_OWNER_TYPE, owner_id=agent_id)
+    except Exception as e:
+        _logger.debug("[monitor] config lookup failed: %s", e)
+        return {}
+    for schedule in schedules:
+        config = schedule.get("action_config") or {}
+        if str(schedule.get("id") or "") == wanted:
+            return config
+    return {}
+
+
 def _notify(action_config: dict, state: str, detail: str, tail: str = "") -> None:
     """Deliver the monitor result to the agent via the central notifier."""
+    # Whatever the outcome (matched / ended / expired) the wait is over.
+    _forget_poll_budget(action_config)
     command = action_config.get("command") or "the watched target"
     log_file = action_config.get("log_file") or ""
     note = action_config.get("note") or ""
