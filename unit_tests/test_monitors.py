@@ -457,3 +457,50 @@ def test_list_for_session_reports_the_real_interval(scheduler_off):
 
     assert monitors.list_for_session('mon_test_agent', 'sess-mon')[0][
         'interval_seconds'] == 120
+
+
+# ---------------------------------------------------------------------------
+# A resolved / detached monitor is the "wait is over" signal for the
+# target-keyed polling budget in polling_guard.
+# ---------------------------------------------------------------------------
+
+POLL_SCRIPT = 'tail -3 /tmp/evonic-monitor-budget.log'
+
+
+def _exhaust_poll_budget():
+    """Poll one target until the guard refuses (two free peeks)."""
+    from backend.tools.lib import polling_guard as pg
+
+    pg.reset_poll_budget()
+    for _ in range(pg.POLL_TARGET_MAX_PEEKS):
+        assert pg.check_poll_budget(POLL_SCRIPT, 'mon_test_agent', 'sess-mon') is None
+    assert pg.check_poll_budget(POLL_SCRIPT, 'mon_test_agent', 'sess-mon') is not None
+
+
+def test_detach_resets_the_poll_budget(scheduler_off):
+    from backend.tools.lib import polling_guard as pg
+
+    _exhaust_poll_budget()
+    res = monitors.attach(AGENT, {}, {'shell': 'true'})
+    assert monitors.detach('mon_test_agent', res['monitor_id'])['status'] == 'detached'
+
+    # Detaching is the agent saying "I am done waiting": a fresh count starts.
+    assert pg.check_poll_budget(POLL_SCRIPT, 'mon_test_agent', 'sess-mon') is None
+    pg.reset_poll_budget()
+
+
+def test_monitor_notification_resets_the_poll_budget(monkeypatch):
+    from backend.tools.lib import polling_guard as pg
+
+    sent = []
+    monkeypatch.setattr('backend.agent_runtime.notifier.notify_agent',
+                        lambda **kwargs: sent.append(kwargs))
+    _exhaust_poll_budget()
+
+    monitors._notify({'agent_id': 'mon_test_agent', 'session_id': 'sess-mon',
+                      'monitor_id': 'mon-x', 'command': 'make -j4'},
+                     'matched', 'log matched /DONE/')
+
+    assert sent, 'the monitor result must still be delivered'
+    assert pg.check_poll_budget(POLL_SCRIPT, 'mon_test_agent', 'sess-mon') is None
+    pg.reset_poll_budget()

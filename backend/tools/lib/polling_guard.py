@@ -38,21 +38,31 @@ capture call — the official fallback when `monitor` is not assigned to the
 agent. `usleep` and `tail -f` are not matched (the system's own monitor
 script uses `tail -f`).
 
-Per-session budget (the check above is per script and stateless, which an
-agent can loop around with `sleep 9; cat marker.log` forever): a session may
-make at most POLL_BUDGET_MAX_CALLS poll-mode calls within
-POLL_BUDGET_WINDOW_SECONDS. A call is poll-mode only when the whole script
-merely waits and reads state — `sleep` plus `tmux capture-pane`, or
-`cat`/`tail`/`head`/`grep` of a marker/log file, a bare `capture-pane`, or a
-bare read of a marker/log file. Every command in the script must be on a
-small read-only allowlist, and shell writes, command substitution and
-backticks disqualify it outright, so real work (build, test, git, package
-manager, file edits) is never classified as polling, even with a `sleep`.
-Any non-poll bash call from the same session clears its history (this module
-has no turn-end hook; a turn that never runs another bash call keeps its
-history only until the window expires). State is in-process, keyed by
-`(agent_id, session_id)`, guarded by a lock, and bounded by the window plus
-POLL_BUDGET_MAX_SESSIONS.
+Per-target budget (the per-script check above is per script and stateless, which
+an agent can loop around with `sleep 9; cat marker.log` forever): a poll-mode
+call is counted *per watched target* — the log file, pid, tmux pane or directory
+the script inspects. The first POLL_TARGET_MAX_PEEKS (2) polls of a target are
+free; the next one in a row is refused, because polling cannot make the work
+finish sooner. The count is cleared only when the wait it belonged to resolves:
+the watched process is gone, the target changes, a monitor fires or is detached,
+or the target has not been polled for POLL_TARGET_BURST_GAP_SECONDS (the agent
+went away and came back). Unrelated work — a
+`git commit`, a `grep` of the sources, a `python3` edit — neither counts nor
+clears it: interleaving real work with polling is the normal shape of agent
+behaviour, not a reset. A session-wide ceiling (POLL_BUDGET_MAX_CALLS inside
+POLL_BUDGET_WINDOW_SECONDS) stops target rotation from making the per-target cap
+toothless. State is in-process, keyed by `(agent_id, session_id)`, guarded by a
+lock, and bounded by the burst gap plus POLL_BUDGET_MAX_SESSIONS.
+
+A call is poll-mode only when the whole script merely waits and reads state —
+`sleep` plus `tmux capture-pane`, `cat`/`tail`/`head`/`grep`/`cut`/`wc` of a
+marker/log file, a bare `capture-pane`, a process probe (`ps`/`pgrep`/`pstree`/
+`du`), or a read of a marker/log file. Every command in the script must be on a
+small read-only allowlist, and shell writes plus backticks disqualify it
+outright, so real work (build, test, git, package manager, file edits) is never
+classified as polling, even with a `sleep`. Quoted separators do not split a
+command (`grep -n "A|B" f.log` is one command) and `$( ... )` is classified
+recursively, so `tail -2 dir/$(ls -t dir | head -1)` is a read of two files.
 
 Known limitation, consistent with the other guards: comments and quoted
 strings are not stripped, so `# sleep 90` or `echo "sleep 90"` are false
@@ -69,6 +79,7 @@ Usage:
 """
 from __future__ import annotations
 
+import os
 import re
 import threading
 import time
@@ -78,9 +89,20 @@ from collections import OrderedDict, deque
 # allowed; anything whose worst-case blocking wait exceeds this is rejected.
 WAIT_LIMIT_SECONDS = 10.0
 
-# Session budget: at most this many poll-mode calls in this sliding window.
-# A single short peek stays possible; the fourth poll in two minutes is not.
-POLL_BUDGET_MAX_CALLS = 3
+# Per-target budget: how many consecutive polls of the *same* watched target
+# are free before the next one is refused. Two peeks are legitimate (did it
+# start? is it still going?); the third is a loop.
+POLL_TARGET_MAX_PEEKS = 2
+# A target that has not been polled for this long is treated as a new wait:
+# the burst is over, so a fresh count starts. 120 s comfortably covers the
+# incident's 28 polls (largest gap between two of them: 49 s) while a poll
+# that comes back after a few minutes of other work is not penalised for it.
+# This is the only time-based reset; unrelated work never resets the counter.
+POLL_TARGET_BURST_GAP_SECONDS = 120.0
+# Session-wide ceiling inside the sliding window. It exists only so that
+# rotating between targets cannot make the per-target cap toothless; polling
+# two or three different things stays comfortably below it.
+POLL_BUDGET_MAX_CALLS = 10
 POLL_BUDGET_WINDOW_SECONDS = 120.0
 # Hard cap on tracked sessions so a long-lived process cannot leak memory.
 POLL_BUDGET_MAX_SESSIONS = 256
@@ -429,103 +451,443 @@ def check_polling_wait(script: str):
 
     return None
 
-
-# --- session budget ----------------------------------------------------------
+# --- poll-mode classification ------------------------------------------------
 #
-# The per-script check above is stateless, so a session can chain legal
-# single calls (`sleep 9; cat marker.log`, then `cat marker.log`, ...) into a
-# polling loop without ever exceeding the 10 s budget. The state below
-# remembers poll-mode calls per (agent_id, session_id) and rejects the ones
-# that come too fast. A poll-mode call is defined narrowly — the whole script
-# only waits and reads — so real work can never be counted against it.
+# `is_poll_mode()` answers one question: does this script only wait for, and
+# inspect, state that already exists? The incident that motivated this rewrite
+# (`pbnu_sen-c572451f`: 28 build-status reads, 0 detected) showed that a
+# classifier can be conservative in the wrong dimension — it rejected the
+# *shape* of the real polls (a quoted `\|` inside a grep pattern, a
+# `$(ls -t ...)` inside a path, `cut`/`ps` in the pipeline) while accepting
+# anything that looked tidy.
+#
+# The rules are therefore:
+#
+#   * splitting is quote- and escape-aware: a `|` inside '...' / "..." or
+#     behind a backslash is data, not a pipe;
+#   * `$( ... )` is classified recursively — the inner command must itself be a
+#     read, and the outer script keeps its own verdict;
+#   * the vocabulary covers the verbs agents really use on a running process
+#     (`ps`, `pgrep`, `pstree`, `jobs`, `du`, `df`) and on its output
+#     (`tail`, `head`, `grep`, `cut`, `wc`, `jq`, `sed -n`, ...);
+#   * anything that can change state (redirection, `sed -i`, `sort -o`,
+#     `find -delete`, git/build/test/package managers, python) is real work.
 
-# Commands a poll may consist of. Anything else (git, make, cargo, pytest,
-# python, npm, docker, sed -i, ...) makes the script real work, which is never
-# classified as polling: a false positive there would block a build.
-_POLL_COMMANDS = frozenset({
-    "sleep", "cat", "tail", "head", "grep", "egrep", "fgrep", "ls", "wc",
-    "stat", "test", "[", "echo", "printf", "true", ":", "date", "pgrep",
-    "tmux",
+# Verbs that make a segment *wait*.
+_WAIT_COMMANDS = frozenset({"sleep"})
+# Verbs that only touch shell state or produce a string.
+_NOOP_COMMANDS = frozenset({
+    "true", "false", ":", "echo", "printf", "date", "test", "[",
+    "basename", "dirname",
 })
+# Verbs that read existing state. None of them can start a build, edit a file
+# on its own, or reach the network; the few that *can* write (`sed -i`,
+# `sort -o`, `find -delete`) are filtered per command below.
 _READ_COMMANDS = frozenset({
-    "cat", "tail", "head", "grep", "egrep", "fgrep", "ls", "wc", "stat",
+    "cat", "tac", "tail", "head", "grep", "egrep", "fgrep", "ls", "wc",
+    "stat", "cut", "sort", "uniq", "tr", "jq", "nl", "sed", "find",
+    "readlink", "realpath",
 })
+# Verbs that inspect a process / filesystem instead of a file. Asking "is this
+# pid still alive / how big has the tree grown" is a poll even when no log path
+# is named.
+_PROBE_COMMANDS = frozenset({"ps", "pgrep", "pstree", "jobs", "pidof", "du", "df"})
 
-# Segment separators: what is executed does not change across them.
-_SEGMENT_SPLIT_RE = re.compile(r"&&|\|\||;|\n|\|")
-_FIRST_WORD_RE = re.compile(r"^([A-Za-z_\[\]:][\w\[\]-]*)")
+# Write flags hidden inside otherwise read-only verbs.
+_SED_INPLACE_RE = re.compile(r"(?:^|\s)(?:-i\b|-i\S+|--in-place\b)")
+_SED_READ_RE = re.compile(r"(?:^|\s)(?:-[A-Za-z]*n[A-Za-z]*\b|--quiet\b|--silent\b)")
+_SORT_WRITE_RE = re.compile(r"(?:^|\s)(?:-o\b|-o\S+|--output\b)")
+_FIND_WRITE_RE = re.compile(
+    r"(?:^|\s)(?:-exec\b|-execdir\b|-ok\b|-okdir\b|-delete\b"
+    r"|-fprint0?\b|-fprintf\b|-fls\b)"
+)
+
 # `tmux` is only a read when it inspects the pane/session state; spawning a
 # session (`tmux new-session ... make`) is real work.
 _TMUX_READ_RE = re.compile(r"\b(?:capture-pane|has-session)\b")
 # `2>/dev/null`, `2>&1` and `>&-` are not writes to a file; strip them before
 # looking for redirections.
 _BENIGN_REDIRECT_RE = re.compile(r"\d?>>?\s*/dev/null|\d?>&\d+|>&-")
-# A path that looks like a marker/log/pid file rather than source code.
+# A path that looks like a marker/log/pid file rather than source code. The
+# last alternative covers the "newest file in a log directory" idiom
+# (`$(ls -t dir | head -1)`), which is a read of a changing output stream.
 _MARKER_TARGET_RE = re.compile(
     r"(?:/tmp/|/var/log/|scratchpad)"
     r"|[\w./-]+\.(?:log|out|err|pid|done|marker|status|exit_code)\b"
-    r"|[\w./-]*(?:marker|progress)\b",
+    r"|[\w./-]*(?:marker|progress)\b"
+    r"|\$\(\s*(?:ls|find)\b",
     re.IGNORECASE,
 )
+
+_FIRST_WORD_RE = re.compile(r"^([A-Za-z_\[\]:][\w\[\]-]*)")
+_ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.+)$", re.DOTALL)
+_SEPARATORS = ";\n|&"
+
+
+def _split_segments(text: str) -> list:
+    """Split a shell one-liner on unquoted, unescaped `;` `|` `||` `&&` `&`/NL.
+
+    Quote- and escape-aware: `grep -n "A|B" x.log` stays one segment, and so
+    does `grep -n A\\|B x.log`. A `$( ... )` block is kept intact as well, so
+    the pipes of a command substitution can never masquerade as top-level
+    separators (the inner script is classified on its own later).
+    """
+    segments = []
+    buf = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            buf.append(text[i:i + 2])
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            j = i + 1
+            while j < n:
+                c = text[j]
+                if c == "\\" and quote == '"' and j + 1 < n:
+                    j += 2
+                    continue
+                if c == quote:
+                    j += 1
+                    break
+                j += 1
+            buf.append(text[i:j])
+            i = j
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "(":
+            depth = 0
+            j = i + 1
+            while j < n:
+                c = text[j]
+                if c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                    if depth == 0:
+                        j += 1
+                        break
+                j += 1
+            buf.append(text[i:j])
+            i = j
+            continue
+        if ch in _SEPARATORS:
+            if ch == "|" and i + 1 < n and text[i + 1] == "|":
+                i += 1
+            elif ch == "&" and i + 1 < n and text[i + 1] == "&":
+                i += 1
+            segments.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    segments.append("".join(buf))
+    return [s for s in (seg.strip() for seg in segments) if s]
+
+
+def _mask_quotes(text: str) -> str:
+    """Blank out quoted content, keeping offsets and length unchanged.
+
+    Used for verb detection and redirection detection: a `>` or a `$` inside
+    quotes is data, and a quoted word must not be mistaken for a command.
+    """
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            out.append("  ")
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            j = i + 1
+            while j < n:
+                c = text[j]
+                if c == "\\" and quote == '"' and j + 1 < n:
+                    j += 2
+                    continue
+                if c == quote:
+                    j += 1
+                    break
+                j += 1
+            out.append(" " * (j - i))
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _iter_inner(text: str):
+    """Yield the text inside each outermost `$( ... )` of `text`."""
+    i, n = 0, len(text)
+    while i < n:
+        if text.startswith("$(", i):
+            depth = 0
+            j = i + 1
+            end = -1
+            while j < n:
+                ch = text[j]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        end = j
+                        break
+                j += 1
+            if end < 0:
+                return  # unbalanced substitution: nothing more to inspect
+            yield text[i + 2:end]
+            i = end + 1
+            continue
+        i += 1
+
+
+def _strip_substitutions(text: str) -> str:
+    """Blank out every `$( ... )` span, keeping the text around it intact."""
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        if text.startswith("$(", i):
+            depth = 0
+            j = i + 1
+            end = -1
+            while j < n:
+                ch = text[j]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        end = j
+                        break
+                j += 1
+            if end < 0:
+                break
+            out.append(" " * (end + 1 - i))
+            i = end + 1
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _read_verb_allowed(command: str, masked: str) -> bool:
+    """False when an otherwise read-only verb is used in its writing form."""
+    if command == "sed":
+        return bool(_SED_READ_RE.search(masked)) and not _SED_INPLACE_RE.search(masked)
+    if command == "sort":
+        return not _SORT_WRITE_RE.search(masked)
+    if command == "find":
+        return not _FIND_WRITE_RE.search(masked)
+    return True
+
+
+def _empty_flags() -> dict:
+    return {"sleep": False, "read": False, "probe": False,
+            "capture": False, "marker": False}
+
+
+def _scan_segment(segment: str, depth: int):
+    """Flags for one command segment, or None when it is not read-only."""
+    if depth > 8:
+        return None
+    masked = _mask_quotes(segment)
+    if ">" in masked:
+        return None
+
+    flags = _empty_flags()
+    # A path that looks like build output (or a `$(ls -t dir)` that picks the
+    # newest file) is what separates "reading a log" from "reading a source
+    # file". Computed once for the segment so the assignment and command paths
+    # both see it.
+    flags["marker"] = bool(_MARKER_TARGET_RE.search(segment))
+    # A command substitution can hide anything; accept it only when the inner
+    # script is itself read-only. Its reads count, its marker evidence does not
+    # (the outer segment has to point at a watched target on its own).
+    for inner in _iter_inner(segment):
+        inner_flags = _scan(inner, depth + 1)
+        if inner_flags is None:
+            return None
+        for key in ("sleep", "read", "probe", "capture"):
+            flags[key] = flags[key] or inner_flags[key]
+
+    # `L=/path/$(ls -t ...)` — a variable assignment is not a command. When the
+    # assignment is the whole segment it is neutral; when a command follows it
+    # (`X=1 git status`) that command decides.
+    assign = _ASSIGNMENT_RE.match(masked)
+    if assign:
+        rest = segment[assign.end(1) + 1:].strip()
+        bare = _strip_substitutions(_mask_quotes(rest)).strip()
+        if not bare:
+            return flags           # pure assignment, e.g. `L=/path/$(...)`
+        if " " not in bare:
+            return flags           # value is one word (possibly a substitution)
+        # `X=1 git status`: the command after the assignment decides.
+        value_len = len(bare.split(None, 1)[0])
+        rest_flags = _scan_segment(rest[value_len:].lstrip(), depth + 1)
+        if rest_flags is None:
+            return None
+        for key in flags:
+            flags[key] = flags[key] or rest_flags[key]
+        return flags
+
+    match = _FIRST_WORD_RE.match(masked)
+    if not match:
+        return None
+    command = match.group(1)
+
+    if command in _WAIT_COMMANDS:
+        flags["sleep"] = True
+    elif command in _PROBE_COMMANDS:
+        flags["probe"] = True
+    elif command in _READ_COMMANDS:
+        if not _read_verb_allowed(command, masked):
+            return None
+        flags["read"] = True
+    elif command in _NOOP_COMMANDS:
+        pass
+    elif command == "tmux":
+        if not _TMUX_READ_RE.search(masked):
+            return None
+        flags["read"] = True
+        flags["capture"] = True
+    else:
+        return None
+
+    return flags
+
+
+def _scan(script: str, depth: int = 0):
+    """Poll flags for a whole script, or None when any part is real work."""
+    flags = _empty_flags()
+    segments = _split_segments(script)
+    if not segments:
+        return None
+    for segment in segments:
+        segment_flags = _scan_segment(segment, depth)
+        if segment_flags is None:
+            return None
+        for key in flags:
+            flags[key] = flags[key] or segment_flags[key]
+    return flags
 
 
 def is_poll_mode(script: str) -> bool:
     """True when `script` only waits for and inspects existing state.
 
-    Conservative by construction: the script must consist solely of an
-    allowlisted read/wait vocabulary, with no shell write and no command
-    substitution. A bare read counts only for `tmux capture-pane` or a
-    marker/log target, so reading source files is not mistaken for polling.
+    A wait (`sleep`) or a process probe (`ps -p`, `pstree`, `du -sh`) is a poll
+    on its own — no work can happen during the wait, and the per-script guard
+    already allows one such call. A plain read counts only for a captured pane
+    or a marker/log target, so reading source files is not mistaken for
+    polling. Anything that can write, build, or execute arbitrary code makes
+    the whole script real work.
     """
     if not script or not script.strip():
         return False
-    text = _BENIGN_REDIRECT_RE.sub(" ", script)
-    # Redirections, command substitution and backticks could do anything.
-    # Fail open (treat as real work) rather than risk a false positive.
-    if ">" in text or "$(" in text or "`" in text:
+    if "`" in script:
+        # Backticks are the same story as `$()` but rarer in real polls;
+        # refusing them costs nothing and keeps the scanner simple.
         return False
-
-    has_sleep = False
-    has_read = False
-    has_capture = False
-    has_marker = False
-    for raw in _SEGMENT_SPLIT_RE.split(text):
-        segment = raw.strip()
-        if not segment:
-            continue
-        match = _FIRST_WORD_RE.match(segment)
-        if not match:
-            return False
-        command = match.group(1)
-        if command not in _POLL_COMMANDS:
-            return False
-        if command == "tmux":
-            if not _TMUX_READ_RE.search(segment):
-                return False
-            has_read = True
-            has_capture = True
-            continue
-        if command == "sleep":
-            has_sleep = True
-        elif command in _READ_COMMANDS:
-            has_read = True
-        if _MARKER_TARGET_RE.search(segment):
-            has_marker = True
-
-    if has_sleep:
-        # A wait surrounded by nothing but read-only inspection is a poll,
-        # even if the read target is not a marker: no work can happen during
-        # it, and the per-script guard already allows one such call.
+    flags = _scan(_BENIGN_REDIRECT_RE.sub(" ", script))
+    if flags is None:
+        return False
+    if flags["sleep"] or flags["probe"]:
         return True
-    return has_read and (has_capture or has_marker)
+    return flags["read"] and (flags["capture"] or flags["marker"])
+
+
+# --- watched target ----------------------------------------------------------
+#
+# The budget is keyed by *what the poll watches*, not by the session: an agent
+# that interleaves real work with polls keeps hammering the same log, and that
+# must not look like a fresh start. The identity is deliberately coarse (one
+# key per script) so near-identical polls of the same build collapse onto it.
+
+_TARGET_TOKEN_RE = re.compile(r"[^\s'\"`;|&()<>]+")
+_LOGISH_RE = re.compile(r"\.(?:log|out|err|pid|done|marker|status|exit_code)$")
+_PATHISH_RE = re.compile(r"^(?:~|\.{0,2}/)")
+_TMUX_TARGET_RE = re.compile(r"-t\s+([^\s;|&'\"]+)")
+_PID_TARGET_RE = re.compile(r"(?:^|\s)(?:-p\s+|--pid[=\s])(\d+)\b")
+_DIR_VERBS = frozenset({"ls", "du", "df", "find"})
+
+
+def poll_target(script: str) -> str:
+    """Best-effort identity of the thing a poll inspects.
+
+    Returns `file:<path>` for a log/marker/pid file, `tmux:<name>` for a pane
+    capture, `pid:<n>` for a process probe and `dir:<path>` for a directory
+    listing/growth check. Falls back to `session` when nothing identifiable is
+    in the script, so unknown polls still share one bucket.
+    """
+    if not script:
+        return "session"
+    tokens = _TARGET_TOKEN_RE.findall(script)
+
+    # 1. The watched output file is the canonical poll target; prefer it even
+    #    when the same script also inspects a pid, so a session that alternates
+    #    between "tail the log" and "ps the pid" still counts as one target.
+    for token in tokens:
+        if _LOGISH_RE.search(token):
+            return "file:" + token.rstrip("/.")
+
+    # 2. A captured pane.
+    pane = _TMUX_TARGET_RE.search(script)
+    if pane and _TMUX_READ_RE.search(script):
+        return "tmux:" + pane.group(1)
+
+    # 3. A process.
+    pid = _PID_TARGET_RE.search(script)
+    if pid:
+        return "pid:" + pid.group(1)
+
+    # 4. A directory that is listed or measured ("is it still growing?").
+    for index, token in enumerate(tokens):
+        if token in _DIR_VERBS:
+            for follower in tokens[index + 1:]:
+                if _PATHISH_RE.match(follower):
+                    return "dir:" + follower.rstrip("/$")
+    return "session"
+
+
+def _pid_alive(pid: int) -> bool:
+    """True when the process exists (indirection point for tests)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
+def _target_resolved(target: str) -> bool:
+    """True when the wait this target belongs to is provably over."""
+    if target.startswith("pid:"):
+        try:
+            return not _pid_alive(int(target[4:]))
+        except ValueError:
+            return False
+    return False
 
 
 # In-process budget state. The bash tool runs from worker threads, so every
 # access goes through this lock.
 _BUDGET_LOCK = threading.RLock()
-# (agent_id, session_id) -> deque of poll timestamps, oldest first. Ordered so
-# the least recently touched session can be evicted first.
-_POLL_HISTORY: "OrderedDict[tuple, deque]" = OrderedDict()
+# (agent_id, session_id) -> OrderedDict{target: {count, first_ts, last_ts}}.
+# Ordered so the least recently polled target/session is evicted first.
+_POLL_TARGETS: "OrderedDict[tuple, OrderedDict]" = OrderedDict()
+# (agent_id, session_id) -> deque of poll timestamps, oldest first. Only used
+# for the session-wide ceiling that stops target rotation from making the
+# per-target cap toothless.
+_POLL_CALLS: "OrderedDict[tuple, deque]" = OrderedDict()
+_MAX_TARGETS_PER_SESSION = 32
 
 
 def _default_clock() -> float:
@@ -550,67 +912,132 @@ def _prune_history(history, now: float) -> None:
 
 def _evict_idle_sessions() -> None:
     """Keep the number of tracked sessions bounded (caller holds the lock)."""
-    for key in [k for k, v in _POLL_HISTORY.items() if not v]:
-        del _POLL_HISTORY[key]
-    while len(_POLL_HISTORY) > POLL_BUDGET_MAX_SESSIONS:
-        _POLL_HISTORY.popitem(last=False)
+    for mapping in (_POLL_TARGETS, _POLL_CALLS):
+        for key in [k for k, v in mapping.items() if not v]:
+            del mapping[key]
+        while len(mapping) > POLL_BUDGET_MAX_SESSIONS:
+            mapping.popitem(last=False)
 
 
-def _budget_verdict(count: int) -> dict:
+def _budget_verdict(target: str, count: int, reason: str = None) -> dict:
+    if reason is None:
+        reason = (
+            f"you have already polled `{target}` {count} times in a row "
+            f"(every target gets {POLL_TARGET_MAX_PEEKS} free peeks). "
+            f"Polling cannot make the work finish sooner — a `monitor` "
+            f"attached to that target resumes this session exactly once "
+            f"when it is done"
+        )
     return {
         "kind": "poll_budget",
-        "reason": (
-            f"session polling budget exceeded: {count} poll-type bash calls "
-            f"in the last {_fmt(POLL_BUDGET_WINDOW_SECONDS)}s. Repeated "
-            f"polling cannot advance the work — the `monitor` tool already "
-            f"covers this wait"
-        ),
+        "reason": reason,
         "score": _SCORES["poll_budget"],
         "total_seconds": None,
         "iterations": None,
         "sleep_seconds": None,
         "poll_calls": count,
-        "window_seconds": POLL_BUDGET_WINDOW_SECONDS,
+        "target": target,
+        "window_seconds": int(POLL_TARGET_BURST_GAP_SECONDS),
     }
 
 
-def reset_poll_budget(agent_id=None, session_id=None) -> None:
-    """Forget the budget for one session, or for every session when called
-    with no arguments (tests, session teardown)."""
+def mark_wait_resolved(agent_id=None, session_id=None, target=None) -> None:
+    """Forget poll counts because the wait they belonged to is over.
+
+    Called when a monitor fires or is detached, and available to any caller
+    that knows the watched process exited. With no arguments it clears every
+    session (tests, shutdown); `target` clears a single target.
+    """
     with _BUDGET_LOCK:
-        if agent_id is None and session_id is None:
-            _POLL_HISTORY.clear()
+        if agent_id is None and session_id is None and target is None:
+            _POLL_TARGETS.clear()
+            _POLL_CALLS.clear()
             return
-        _POLL_HISTORY.pop(_budget_key(agent_id, session_id), None)
+        key = _budget_key(agent_id, session_id)
+        if target is None:
+            _POLL_TARGETS.pop(key, None)
+            _POLL_CALLS.pop(key, None)
+        else:
+            targets = _POLL_TARGETS.get(key)
+            if targets is not None:
+                targets.pop(target, None)
+
+
+def reset_poll_budget(agent_id=None, session_id=None) -> None:
+    """Backwards-compatible alias for :func:`mark_wait_resolved`."""
+    mark_wait_resolved(agent_id, session_id)
 
 
 def check_poll_budget(script: str, agent_id, session_id, now=None):
-    """Record a poll-mode call and reject it once the session is over budget.
+    """Record a poll-mode call against its watched target and refuse repeats.
 
-    Returns a rejection dict (kind "poll_budget") when this call is the
-    (POLL_BUDGET_MAX_CALLS + 1)-th poll inside POLL_BUDGET_WINDOW_SECONDS,
-    else None. A non-poll script clears the session's history: this module has
-    no turn-end hook, so any real bash call is the reset signal (a turn that
-    runs no further bash call keeps its history only until the window slides).
+    Returns a rejection dict (kind ``poll_budget``) when this call is the
+    (``POLL_TARGET_MAX_PEEKS`` + 1)-th consecutive poll of the same target, or
+    when the session-wide ceiling is exceeded. Returns None otherwise — and
+    always None for a non-poll script: unrelated work (a `git commit`, a `grep`
+    of the sources, a `python3` edit) is not evidence about the wait, so it
+    neither counts nor clears the counter. That reset rule was the loophole in
+    the incident: real work interleaved with polls made 24 of 28 polls look
+    like a fresh start.
     """
     timestamp = _clock() if now is None else float(now)
 
     if not is_poll_mode(script):
-        reset_poll_budget(agent_id, session_id)
         return None
 
+    target = poll_target(script)
     key = _budget_key(agent_id, session_id)
+
     with _BUDGET_LOCK:
-        history = _POLL_HISTORY.get(key)
-        if history is None:
-            history = deque(maxlen=_POLL_HISTORY_MAXLEN)
-            _POLL_HISTORY[key] = history
+        targets = _POLL_TARGETS.get(key)
+        if targets is None:
+            targets = OrderedDict()
+            _POLL_TARGETS[key] = targets
         else:
-            _POLL_HISTORY.move_to_end(key)
-        _prune_history(history, timestamp)
+            _POLL_TARGETS.move_to_end(key)
+
+        state = targets.get(target)
+        if state is not None and (
+            timestamp - state["last_ts"] > POLL_TARGET_BURST_GAP_SECONDS
+            or _target_resolved(target)
+        ):
+            # Quiet for longer than the burst gap, or the watched process is
+            # gone: this counter belonged to a wait that is over, so start a
+            # fresh count.
+            del targets[target]
+            state = None
+
+        count = (state["count"] + 1) if state else 1
+        first_ts = state["first_ts"] if state else timestamp
+        targets[target] = {
+            "count": count, "first_ts": first_ts, "last_ts": timestamp,
+        }
+        targets.move_to_end(target)
+        while len(targets) > _MAX_TARGETS_PER_SESSION:
+            targets.popitem(last=False)
+
+        calls = _POLL_CALLS.get(key)
+        if calls is None:
+            calls = deque(maxlen=_POLL_HISTORY_MAXLEN)
+            _POLL_CALLS[key] = calls
+        _prune_history(calls, timestamp)
         # Rejected calls are recorded too, so a session that keeps hammering
         # stays blocked (and the count keeps climbing) while it does.
-        history.append(timestamp)
-        over_budget = len(history) > POLL_BUDGET_MAX_CALLS
+        calls.append(timestamp)
+
         _evict_idle_sessions()
-        return _budget_verdict(len(history)) if over_budget else None
+
+        if len(calls) > POLL_BUDGET_MAX_CALLS:
+            return _budget_verdict(
+                target, count,
+                reason=(
+                    f"session polling ceiling reached: {len(calls)} poll-type "
+                    f"bash calls in the last "
+                    f"{_fmt(POLL_BUDGET_WINDOW_SECONDS)}s, cycling through "
+                    f"targets. Repeated polling cannot advance the work — "
+                    f"attach a `monitor` and end the turn"
+                ),
+            )
+        if count > POLL_TARGET_MAX_PEEKS:
+            return _budget_verdict(target, count)
+        return None

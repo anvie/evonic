@@ -1,11 +1,17 @@
-"""Per-session polling budget for the bash polling guard.
+"""Per-target polling budget for the bash polling guard.
 
 The per-script guard in ``polling_guard.py`` is stateless: it rejects any
 single script whose worst-case inline wait exceeds 10 seconds, but it cannot
-see that a session has already waited three times. An agent can therefore loop
-``sleep 9; cat marker.log`` forever while every individual call is legal.
-These tests pin the session-scoped budget that closes that hole, using an
-injected clock so nothing depends on wall time.
+see that a session has already polled the same thing three times. An agent can
+therefore loop ``sleep 9; cat marker.log`` forever while every individual call
+is legal.
+
+These tests pin the target-keyed budget that closes that hole, using an
+injected clock so nothing depends on wall time. The key property is that the
+counter follows the *watched target*, not the session: interleaving real work
+(a commit, a grep of the sources, a file edit) must not reset it, because that
+is exactly the shape the incident session used to poll 28 times without a
+single nudge (see unit_tests/test_polling_guard_corpus.py for the corpus).
 """
 
 import os
@@ -114,9 +120,8 @@ def test_real_work_is_never_poll_mode(script):
 # Budget behaviour
 # --------------------------------------------------------------------------
 
-def test_fourth_poll_inside_window_is_rejected(clock):
-    assert pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-1') is None
-    clock.advance(10)
+def test_third_poll_of_the_same_target_is_rejected(clock):
+    """Two peeks are free; the third consecutive poll of a target is not."""
     assert pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-1') is None
     clock.advance(10)
     assert pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-1') is None
@@ -125,46 +130,51 @@ def test_fourth_poll_inside_window_is_rejected(clock):
     hit = pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-1')
     assert hit is not None
     assert hit['kind'] == 'poll_budget'
-    assert hit['poll_calls'] >= 4
-    assert hit['window_seconds'] == pg.POLL_BUDGET_WINDOW_SECONDS
-    # The message must tell the session what to use instead.
+    assert hit['poll_calls'] == pg.POLL_TARGET_MAX_PEEKS + 1
+    assert hit['target'] == pg.poll_target(POLL_SCRIPT)
+    # The message must name the target and tell the session what to use instead.
     assert 'monitor' in hit['reason']
+    assert hit['target'] in hit['reason']
     assert hit['score'] > 0
 
 
 def test_bare_marker_reads_count_against_the_same_budget(clock):
     """The incident's second phase was plain `cat marker` loops."""
-    for _ in range(3):
+    for _ in range(pg.POLL_TARGET_MAX_PEEKS):
         assert pg.check_poll_budget(BARE_POLL_SCRIPT, 'agent-a', 'sess-1') is None
         clock.advance(1)
     assert pg.check_poll_budget(BARE_POLL_SCRIPT, 'agent-a', 'sess-1') is not None
 
 
-def test_budget_window_slides(clock):
-    for _ in range(3):
+def test_an_idle_target_expires_after_the_burst_gap(clock):
+    for _ in range(pg.POLL_TARGET_MAX_PEEKS):
         assert pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-1') is None
         clock.advance(1)
 
-    # Still inside the window: blocked.
+    # Still in the same burst: refused.
     assert pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-1') is not None
 
-    # Past the window: the history has expired, one peek is allowed again.
-    clock.advance(pg.POLL_BUDGET_WINDOW_SECONDS + 1)
-    assert pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-1') is None
+    # The burst is over (the agent went away and came back); fresh count.
+    clock.advance(pg.POLL_TARGET_BURST_GAP_SECONDS + 1)
+    for _ in range(pg.POLL_TARGET_MAX_PEEKS):
+        assert pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-1') is None
+        clock.advance(1)
+    assert pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-1') is not None
 
 
-def test_non_poll_call_resets_the_budget(clock):
+def test_non_poll_call_does_not_reset_the_budget(clock):
+    """The incident's loophole: real work between polls used to clear it."""
     assert pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-1') is None
     clock.advance(1)
     assert pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-1') is None
 
-    # Real work from the same session clears its history.
+    # Real work from the same session neither counts nor clears the counter.
     clock.advance(1)
     assert pg.check_poll_budget(REAL_WORK_SCRIPT, 'agent-a', 'sess-1') is None
+    clock.advance(1)
+    assert pg.check_poll_budget('grep -rn TODO backend/tools/lib', 'agent-a',
+                                'sess-1') is None
 
-    for _ in range(3):
-        clock.advance(1)
-        assert pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-1') is None
     clock.advance(1)
     assert pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-1') is not None
 
@@ -178,29 +188,32 @@ def test_real_work_call_never_trips_the_budget(clock):
 
 
 def test_sessions_do_not_share_a_budget(clock):
-    for _ in range(3):
+    for _ in range(pg.POLL_TARGET_MAX_PEEKS):
         assert pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-1') is None
         clock.advance(1)
     assert pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-1') is not None
 
     # A different session starts from zero.
-    for _ in range(3):
+    for _ in range(pg.POLL_TARGET_MAX_PEEKS):
         assert pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-2') is None
         clock.advance(1)
     assert pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-2') is not None
 
 
 def test_agents_do_not_share_a_budget(clock):
-    for _ in range(3):
+    for _ in range(pg.POLL_TARGET_MAX_PEEKS):
         assert pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-1') is None
         clock.advance(1)
-    for _ in range(3):
+    assert pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-1') is not None
+
+    for _ in range(pg.POLL_TARGET_MAX_PEEKS):
         assert pg.check_poll_budget(POLL_SCRIPT, 'agent-b', 'sess-1') is None
         clock.advance(1)
+    assert pg.check_poll_budget(POLL_SCRIPT, 'agent-b', 'sess-1') is not None
 
 
 def test_reset_poll_budget_is_scoped(clock):
-    for _ in range(3):
+    for _ in range(pg.POLL_TARGET_MAX_PEEKS):
         assert pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-1') is None
         assert pg.check_poll_budget(POLL_SCRIPT, 'agent-a', 'sess-2') is None
         clock.advance(1)
@@ -216,11 +229,12 @@ def test_tracked_sessions_are_capped(clock):
     for i in range(pg.POLL_BUDGET_MAX_SESSIONS + 40):
         pg.check_poll_budget(POLL_SCRIPT, 'agent-a', f'sess-{i}')
         clock.advance(1)
-    assert len(pg._POLL_HISTORY) <= pg.POLL_BUDGET_MAX_SESSIONS
+    assert len(pg._POLL_TARGETS) <= pg.POLL_BUDGET_MAX_SESSIONS
+    assert len(pg._POLL_CALLS) <= pg.POLL_BUDGET_MAX_SESSIONS
 
 
 def test_budget_is_thread_safe(clock):
-    """The bash tool runs from worker threads; only N polls may pass."""
+    """The bash tool runs from worker threads; only the free peeks may pass."""
     allowed = []
     rejected = []
     lock = threading.Lock()
@@ -237,8 +251,8 @@ def test_budget_is_thread_safe(clock):
     for thread in threads:
         thread.join()
 
-    assert len(allowed) == pg.POLL_BUDGET_MAX_CALLS
-    assert len(rejected) == 40 - pg.POLL_BUDGET_MAX_CALLS
+    assert len(allowed) == pg.POLL_TARGET_MAX_PEEKS
+    assert len(rejected) == 40 - pg.POLL_TARGET_MAX_PEEKS
 
 
 # --------------------------------------------------------------------------
@@ -294,10 +308,11 @@ def _agent(**extra):
     return agent
 
 
-def test_bash_execute_rejects_fourth_poll(fake_backend, guard_on, clock):
+def test_bash_execute_rejects_third_poll_of_the_same_target(fake_backend, guard_on,
+                                                           clock):
     from backend.tools import bash
 
-    for _ in range(3):
+    for _ in range(pg.POLL_TARGET_MAX_PEEKS):
         result = bash.execute(_agent(), {'script': POLL_SCRIPT})
         assert result.get('stdout') == 'FAKE-RAN', result
         clock.advance(5)
@@ -309,7 +324,26 @@ def test_bash_execute_rejects_fourth_poll(fake_backend, guard_on, clock):
     assert 'monitor' in error
     assert 'log_match' in error and 'job_id' in error
     assert result.get('blocked_patterns') == ['polling_wait']
-    assert len(fake_backend.calls) == 3, 'the rejected poll must not execute'
+    assert len(fake_backend.calls) == pg.POLL_TARGET_MAX_PEEKS, (
+        'the rejected poll must not execute')
+
+
+def test_bash_execute_ignores_real_work_between_polls(fake_backend, guard_on, clock):
+    """Real work must not reset the target counter (the incident's shape)."""
+    from backend.tools import bash
+
+    assert bash.execute(_agent(), {'script': POLL_SCRIPT}).get('stdout') == 'FAKE-RAN'
+    clock.advance(5)
+    assert bash.execute(_agent(), {'script': REAL_WORK_SCRIPT}).get('stdout') == 'FAKE-RAN'
+    clock.advance(5)
+    assert bash.execute(_agent(), {'script': POLL_SCRIPT}).get('stdout') == 'FAKE-RAN'
+    clock.advance(5)
+    assert bash.execute(_agent(), {'script': REAL_WORK_SCRIPT}).get('stdout') == 'FAKE-RAN'
+    clock.advance(5)
+
+    result = bash.execute(_agent(), {'script': POLL_SCRIPT})
+    assert result.get('error', '').startswith('REJECTED'), result
+    assert len(fake_backend.calls) == 4
 
 
 def test_bash_execute_real_work_stays_unaffected(fake_backend, guard_on, clock):

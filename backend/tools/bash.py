@@ -285,17 +285,22 @@ def execute(agent: dict, args: dict) -> dict:
                 },
             }
 
-        # Session-scoped budget: the per-script check above is stateless, so a
+        # Target-keyed budget: the per-script check above is stateless, so a
         # session could chain legal single calls (`sleep 9; cat marker.log`,
-        # then `cat marker.log`, ...) into a polling loop. The guard remembers
-        # poll-mode calls by (agent, session) and rejects the fourth one inside
-        # the window; a non-poll bash call from the same session resets it
-        # (this module has no turn-end hook — see polling_guard's docstring).
+        # then `cat marker.log`, ...) into a polling loop. The guard counts
+        # poll-mode calls per watched target (log path / pid / tmux pane /
+        # directory) and refuses the third consecutive poll of the same one.
+        # Unrelated work does NOT reset that counter — interleaving real work
+        # with polling is the normal shape of agent behaviour, and treating it
+        # as a reset is what let the incident session poll 28 times unnoticed.
+        # The count is cleared when the wait resolves (pid gone, target
+        # changed, monitor fired/detached) or after a POLL_TARGET_BURST_GAP_
+        # SECONDS quiet period for that target.
         _poll_agent_id = (agent or {}).get('agent_id') or (agent or {}).get('id') or ''
         _pb = check_poll_budget(script, _poll_agent_id, session_id)
         if _pb:
             _pb_calls = _pb.get('poll_calls') or 0
-            _pb_window = int(_pb.get('window_seconds') or 0)
+            _pb_target = _pb.get('target') or 'this target'
             if monitor_available:
                 _pb_hint = (
                     "The `monitor` tool already covers this wait: repeated "
@@ -322,9 +327,9 @@ def execute(agent: dict, args: dict) -> dict:
                 )
             return {
                 'error': (
-                    f"REJECTED: Polling loop detected — {_pb_calls} poll-type "
-                    f"bash calls in the last {_pb_window}s. Do NOT retry this "
-                    f"call; it will be rejected again.\n\n" + _pb_hint
+                    f"REJECTED: Polling loop detected — you have polled "
+                    f"`{_pb_target}` {_pb_calls} times in a row. Do NOT retry "
+                    f"this call; it will be rejected again.\n\n" + _pb_hint
                 ),
                 'level': 'dangerous',
                 'score': _pb['score'],
