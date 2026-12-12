@@ -194,11 +194,13 @@ def api_fetch_provider_models(provider_id):
 
     params = {}
     if api_format == "codex":
-        params["client_version"] = "0.1.0"
+        from backend.provider.codex_client import CODEX_CLIENT_VERSION
+        params["client_version"] = CODEX_CLIENT_VERSION
 
     if api_format == "codex":
+        from backend.provider.codex_client import CODEX_USER_AGENT
         from backend.provider.oauth_codex import extract_account_id
-        headers["User-Agent"] = "codex_cli_rs/0.0.0"
+        headers["User-Agent"] = CODEX_USER_AGENT
         headers["originator"] = "codex_cli_rs"
         acct = extract_account_id(headers.get("Authorization", "").replace("Bearer ", ""))
         if acct:
@@ -303,11 +305,13 @@ def api_test_provider(provider_id):
 
     params = {}
     if api_format == "codex":
-        params["client_version"] = "0.1.0"
+        from backend.provider.codex_client import CODEX_CLIENT_VERSION
+        params["client_version"] = CODEX_CLIENT_VERSION
 
     if api_format == "codex":
+        from backend.provider.codex_client import CODEX_USER_AGENT
         from backend.provider.oauth_codex import extract_account_id
-        headers["User-Agent"] = "codex_cli_rs/0.0.0"
+        headers["User-Agent"] = CODEX_USER_AGENT
         headers["originator"] = "codex_cli_rs"
         acct = extract_account_id(headers.get("Authorization", "").replace("Bearer ", ""))
         if acct:

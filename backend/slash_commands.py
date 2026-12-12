@@ -1850,23 +1850,36 @@ def _register_builtins():
             'agent_id': agent_id, 'session_id': session_id,
             'user_id': external_user_id, 'channel_id': channel_id,
         }
-        attached, failed = [], []
+        attached, resolved, failed = [], [], []
         for job in pending:
             res = monitors.attach(agent, target={'job_id': job.job_id},
                                   when={'on_exit': True},
                                   note='attached via /detach')
-            (failed if res.get('error') else attached).append(job)
+            if res.get('error'):
+                failed.append(job)
+            elif res.get('resolved'):
+                # The job had already finished — attach() resolved it on the
+                # spot (no monitor created) and notified the outcome once.
+                resolved.append(job)
+            else:
+                attached.append(job)
 
-        if not attached:
+        if not attached and not resolved:
             return "Failed to detach: could not attach the monitor."
 
-        names = ", ".join(f"`{j.command}`" for j in attached)
-        msg = (f"Monitoring {len(attached)} background job(s): {names}.\n"
-               "They keep running — I'll report back when they finish (even if "
-               "the server restarts). Check anytime with /jobs.")
+        parts = []
+        if attached:
+            names = ", ".join(f"`{j.command}`" for j in attached)
+            parts.append(f"Monitoring {len(attached)} background job(s): {names}.\n"
+                         "They keep running — I'll report back when they finish "
+                         "(even if the server restarts). Check anytime with /jobs.")
+        if resolved:
+            names = ", ".join(f"`{j.command}`" for j in resolved)
+            parts.append(f"{len(resolved)} job(s) had already finished: {names}. "
+                         "The outcome was reported instead of a monitor.")
         if failed:
-            msg += f"\nCould not monitor {len(failed)} job(s)."
-        return msg
+            parts.append(f"Could not monitor {len(failed)} job(s).")
+        return "\n".join(parts)
 
     command_registry.register(
         "detach",
