@@ -352,3 +352,108 @@ def test_detach_enforces_ownership(monkeypatch):
     assert 'error' not in res
     assert 'error' in monitors.detach('someone_else', res['monitor_id'])
     assert monitors.detach('mon_test_agent', res['monitor_id'])['status'] == 'detached'
+
+
+# ---------------------------------------------------------------------------
+# monitored_targets — the enforcement view the bash read guard consults
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def scheduler_off(monkeypatch):
+    """Keep APScheduler out of the DB-only paths."""
+    from backend.scheduler import scheduler
+
+    monkeypatch.setattr(scheduler, '_register_job', lambda *a, **k: None)
+    monkeypatch.setattr(scheduler, '_remove_job', lambda *a, **k: None)
+    monkeypatch.setattr(scheduler, '_update_next_run', lambda *a, **k: None)
+
+
+def _set_deadline(monitor_id, seconds_from_now):
+    from models.db import db
+
+    schedule_id = monitor_id[4:] if monitor_id.startswith('mon-') else monitor_id
+    cfg = db.get_schedule(schedule_id)['action_config']
+    cfg['deadline_ts'] = time.time() + seconds_from_now
+    db.update_schedule(schedule_id, action_config=cfg)
+
+
+def test_monitored_targets_reports_a_log_monitor(scheduler_off):
+    res = monitors.attach(AGENT, {'log_file': '/tmp/targets.log'},
+                          {'log_match': 'DONE'}, interval=60, expires_in=600)
+
+    targets = monitors.monitored_targets('mon_test_agent', 'sess-mon')
+
+    assert [t['monitor_id'] for t in targets] == [res['monitor_id']]
+    target = targets[0]
+    assert target['log_file'] == '/tmp/targets.log'
+    assert target['target'] == {'log_file': '/tmp/targets.log', 'job_id': ''}
+    assert target['interval_seconds'] == 60          # from trigger_config
+    assert target['created_at'] <= time.time()
+    assert 500 < target['remaining_seconds'] <= 600
+    assert target['condition'] == 'log matches /DONE/'
+    assert target['job'] is None
+
+
+def test_monitored_targets_includes_job_details(scheduler_off):
+    job = _wrapper_job()
+    res = monitors.attach(AGENT, {'job_id': job.job_id}, {'on_exit': True})
+
+    target = monitors.monitored_targets('mon_test_agent', 'sess-mon')[0]
+
+    assert target['job_id'] == job.job_id
+    assert target['log_file'] == job.log_file
+    assert target['job'] == {'session_name': job.session_name,
+                             'pid_file': job.pid_file,
+                             'pgrep_pattern': ''}
+    assert target['monitor_id'] == res['monitor_id']
+
+
+def test_monitored_targets_hides_other_sessions_and_agents(scheduler_off):
+    monitors.attach(AGENT, {'log_file': '/tmp/targets.log'}, {'log_match': 'DONE'})
+
+    assert monitors.monitored_targets('mon_test_agent', 'other') == []
+    assert monitors.monitored_targets('someone_else', 'sess-mon') == []
+    assert len(monitors.monitored_targets('mon_test_agent', 'sess-mon')) == 1
+
+
+def test_monitored_targets_drops_expired_monitors(scheduler_off):
+    res = monitors.attach(AGENT, {'log_file': '/tmp/targets.log'},
+                          {'log_match': 'DONE'})
+    _set_deadline(res['monitor_id'], -1)
+
+    assert monitors.monitored_targets('mon_test_agent', 'sess-mon') == []
+    # ...but the UI listing still shows it until the reaping tick runs.
+    assert [m['monitor_id'] for m in monitors.list_for_session(
+        'mon_test_agent', 'sess-mon')] == [res['monitor_id']]
+
+
+def test_monitored_targets_drops_disabled_monitors(scheduler_off):
+    from models.db import db
+
+    res = monitors.attach(AGENT, {'log_file': '/tmp/targets.log'},
+                          {'log_match': 'DONE'})
+    db.update_schedule(res['monitor_id'][4:], enabled=0)
+
+    assert monitors.monitored_targets('mon_test_agent', 'sess-mon') == []
+
+
+def test_monitored_targets_drops_detached_monitors(scheduler_off):
+    res = monitors.attach(AGENT, {'log_file': '/tmp/targets.log'},
+                          {'log_match': 'DONE'})
+    assert monitors.detach('mon_test_agent', res['monitor_id'])['status'] == 'detached'
+
+    assert monitors.monitored_targets('mon_test_agent', 'sess-mon') == []
+
+
+def test_monitored_targets_skips_shell_only_monitors(scheduler_off):
+    monitors.attach(AGENT, {}, {'shell': 'test -f /tmp/ready'})
+    assert monitors.monitored_targets('mon_test_agent', 'sess-mon') == []
+
+
+def test_list_for_session_reports_the_real_interval(scheduler_off):
+    """It used to report the 30 s default for every monitor."""
+    monitors.attach(AGENT, {'log_file': '/tmp/targets.log'}, {'log_match': 'DONE'},
+                    interval=120, expires_in=600)
+
+    assert monitors.list_for_session('mon_test_agent', 'sess-mon')[0][
+        'interval_seconds'] == 120

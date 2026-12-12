@@ -411,6 +411,20 @@ ROOT_FS_SCAN_GUARD_ENABLED = _get_env_bool("RFS_GUARD_DISABLED", False, invert=T
 # System > Settings UI (like the long-running guard).
 POLLING_GUARD_ENABLED = _get_env_bool("POLL_GUARD_DISABLED", False, invert=True)
 
+# Monitor-aware read guard -- True unless MONITOR_READ_GUARD_DISABLED=1.
+# When a session already has an active monitor on a log file or background job,
+# a bash call whose whole content is a read-only poll of that target is refused
+# with a nudge instead of being executed: the monitor resumes the session exactly
+# once with the result, so re-reading cannot learn anything new. The decision is
+# based on the monitor registry, not on script-text heuristics (see
+# backend/tools/lib/monitor_read_guard.py). Like the polling guard this lives
+# outside the safety pipeline, honours `_skip_safety`, and is also switched off
+# by the `polling_guard_enabled` DB setting (System > Settings UI) — an operator
+# who silenced the polling nudge does not expect a second one here. This flag is
+# the env-level kill switch (MONITOR_READ_GUARD_DISABLED=1).
+MONITOR_READ_GUARD_ENABLED = _get_env_bool(
+    "MONITOR_READ_GUARD_DISABLED", False, invert=True)
+
 # ---- WhatsApp safe outbound delivery (global, system-wide) ----
 # These settings apply to ALL agents using WhatsApp channels.
 # They can be overridden at runtime via the System Settings UI (app_settings table).

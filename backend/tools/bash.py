@@ -37,6 +37,11 @@ except ImportError:
     check_polling_wait = lambda script: None
     check_poll_budget = lambda script, agent_id, session_id: None
 
+try:
+    from backend.tools.lib.monitor_read_guard import check_monitored_read
+except ImportError:
+    check_monitored_read = lambda script, agent, session_id: None
+
 
 def _get_long_running_setting() -> bool:
     """Check whether the long-running command guard is enabled.
@@ -98,6 +103,27 @@ def _polling_guard_enabled() -> bool:
         return val == '1'
     except Exception:
         return True
+
+
+def _monitor_read_guard_enabled() -> bool:
+    """Check whether the monitor-aware read guard is enabled.
+
+    Two switches, both must allow the guard:
+
+    1. env kill switch MONITOR_READ_GUARD_DISABLED=1 (config.py), and
+    2. the `polling_guard_enabled` DB setting (System > Settings UI).
+
+    The DB setting is shared with the polling/wait guard on purpose: an operator
+    who silenced polling nudges does not expect a different refusal from the same
+    family. Fails safe to True when config or the database cannot be read.
+    """
+    try:
+        import config as _cfg
+        if not getattr(_cfg, 'MONITOR_READ_GUARD_ENABLED', True):
+            return False
+    except Exception:
+        pass
+    return _polling_guard_enabled()
 
 
 def _update_decim_disposition(event_id, result=None, disposition=None):
@@ -181,6 +207,25 @@ def execute(agent: dict, args: dict) -> dict:
                 + f"To peek at output: {lr['monitor_script']}"
             ),
         }
+
+    # ------------------------------------------------------------------
+    # Monitor-aware read guard (deterministic, no script-text heuristics).
+    # If this agent+session already has an active monitor on a log file or a
+    # background job, a script whose *entire* content is a read-only poll of
+    # that target is refused: the monitor resumes the session exactly once with
+    # the result, so re-reading cannot reveal anything new. The decision comes
+    # from the monitor registry (which target is watched, until when), not from
+    # guessing whether the script "looks like" a poll — in the incident that
+    # motivated this guard 0 of 28 real build-status reads scored as poll-mode.
+    # Conservative by construction: any unrecognised command, write, grouping or
+    # backgrounding makes the script real work and it runs normally. Switches:
+    # MONITOR_READ_GUARD_DISABLED=1 (config.py) and, shared with the polling
+    # guard, the `polling_guard_enabled` DB setting. `_skip_safety` still wins.
+    # ------------------------------------------------------------------
+    if _monitor_read_guard_enabled() and not should_skip_safety(agent):
+        _mr = check_monitored_read(script, agent, session_id)
+        if _mr:
+            return _mr
 
     # ------------------------------------------------------------------
     # Polling/wait guard (performance concern: inline waits stall the turn).
