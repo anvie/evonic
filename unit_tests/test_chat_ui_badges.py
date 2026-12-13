@@ -54,7 +54,20 @@ def test_replay_forwards_safety_provenance():
 def test_cache_buster_bumped():
     for template in ('agent_detail.html', 'sessions.html'):
         src = _read('templates', template)
-        assert "filename='js/chat-ui.js') }}?v=84" in src, template
+        assert "filename='js/chat-ui.js') }}?v=85" in src, template
+
+
+def test_ask_agent_hand_off_covers_success_and_failure():
+    # Every !command result is quotable, not only a failed one: the server prints
+    # "(exit code N)" solely on failure, so the successful path needs its own
+    # footer link. Guard both branches in the module and in the bundle.
+    for parts in (('static', 'js', 'chat-ui', 'renderers.js'),
+                  ('static', 'js', 'chat-ui.js')):
+        src = _read(*parts)
+        assert "ask agent to check" in src, parts
+        assert "ask agent about this" in src, parts
+        assert '$bubble.append($(\'<div>\').css({ \'margin-top\'' in src, parts
+        assert r"/^\$ /m.test(content || '')" in src, parts
 
 
 def test_plan_preview_sanitizes_markdown():
