@@ -3407,9 +3407,10 @@ class Turn {
             : 'bg-orange-50/80 border-orange-300 dark:bg-orange-950/40 dark:border-orange-800';
         const description = (data.approval_info && data.approval_info.description) || 'This action requires careful consideration.';
         const reasons = (data.reasons || []);
-        const toolArgs = data.tool_args || {};
-        const codeSnippet = toolArgs.script || toolArgs.code || null;
-        const codeLang = toolArgs.script !== undefined ? 'bash' : 'python';
+        const toolName = data.tool || data.tool_name || '';
+        const args = data.args || data.tool_args || {};
+        const codeSnippet = args.script || (toolName === 'bash' && args.command) || args.code || null;
+        const codeLang = toolName === 'bash' || args.script ? 'bash' : 'python';
 
         const $card = $('<div class="approval-card timeline-entry rounded-lg mb-2">').addClass(riskBgClass).addClass('border').attr('data-approval-id', data.approval_id);
 
@@ -3417,7 +3418,7 @@ class Turn {
         const $summaryIcon = $('<span class="approval-summary-icon text-xs font-bold">');
         const $summaryTool = $('<span class="text-xs text-gray-600 dark:text-gray-300">').append(
             $('<span class="font-semibold">').text('Tool: '),
-            $('<code class="bg-white/60 dark:bg-gray-700/60 px-1 rounded">').text(data.tool || '')
+            $('<code class="bg-white/60 dark:bg-gray-700/60 px-1 rounded">').text(toolName)
         );
         const $summaryChevron = $('<span class="ml-auto text-[10px] text-gray-400 flex items-center gap-1">').html('details <svg class="approval-chevron inline w-3 h-3 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/></svg>');
         $summary.append($summaryIcon, $summaryTool, $summaryChevron);
@@ -3430,7 +3431,7 @@ class Turn {
             ),
             $('<div class="text-xs text-gray-700 dark:text-gray-200 mb-1">').append(
                 $('<span class="font-semibold">').text('Tool: '),
-                $('<code class="bg-white/60 dark:bg-gray-700/60 px-1 rounded">').text(data.tool || '')
+                $('<code class="bg-white/60 dark:bg-gray-700/60 px-1 rounded">').text(toolName)
             ),
             $('<div class="text-xs text-gray-600 dark:text-gray-300 mb-2">').text(description)
         );

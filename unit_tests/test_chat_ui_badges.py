@@ -54,7 +54,7 @@ def test_replay_forwards_safety_provenance():
 def test_cache_buster_bumped():
     for template in ('agent_detail.html', 'sessions.html'):
         src = _read('templates', template)
-        assert "filename='js/chat-ui.js') }}?v=85" in src, template
+        assert "filename='js/chat-ui.js') }}?v=86" in src, template
 
 
 def test_ask_agent_hand_off_covers_success_and_failure():
