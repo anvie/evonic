@@ -241,6 +241,16 @@ def test_poll_fires_on_exit(poll):
     assert sent[0]['tag'] == 'SYSTEM/MONITOR'
 
 
+def test_poll_notification_targets_originating_session(poll):
+    # Regression: the fired notification must carry the originating
+    # session_id so notify_agent() delivers to the session that attached
+    # the monitor. Without it, routing is re-resolved from channel/user and
+    # agents on shared channels get misrouted to the web fallback session.
+    result, sent = poll("__EVMON__\nS:DONE\nX:0\nT:\nall good\n", {'on_exit': True})
+    assert result['done']
+    assert sent[0]['session_id'] == 'sess-mon'
+
+
 def test_poll_on_failure_ignores_success(poll):
     result, sent = poll("__EVMON__\nS:DONE\nX:0\n", {'on_failure': True})
     # Process is gone and can never fail now — stop watching, but say so.

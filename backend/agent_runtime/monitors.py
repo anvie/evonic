@@ -795,6 +795,13 @@ def _notify(action_config: dict, state: str, detail: str, tail: str = "") -> Non
             # system styling instead of the indigo user bubble.
             tag="SYSTEM/MONITOR",
             message="\n".join(body),
+            # Deliver to the session that attached the monitor. Without an
+            # explicit session_id the notifier re-resolves routing from
+            # channel/user, which misroutes agents on shared channels (owner
+            # NULL) to the web fallback session (route=web_fallback,
+            # fallback_reason=inactive_channel). The explicit-session path
+            # validates ownership and tolerates shared/inactive channels.
+            session_id=action_config.get("session_id"),
             external_user_id=action_config.get("external_user_id"),
             channel_id=action_config.get("channel_id"),
             dedup=False,
