@@ -21,7 +21,8 @@
     <script src="{{ url_for('static', filename='js/ev-combobox.js') }}?v=3"></script>
     <script src="{{ url_for('static', filename='js/ai-logos.js') }}?v=1"></script>
     <script src="{{ url_for('static', filename='js/ev-model-picker.js') }}?v=1"></script>
-    <script src="{{ url_for('static', filename='js/ev-shortcuts.js') }}?v=1"></script>
+    <script src="{{ url_for('static', filename='js/ev-shortcuts.js') }}?v=4"></script>
+    <script src="{{ url_for('static', filename='js/ev-command-palette.js') }}?v=2" defer></script>
     <!-- jQuery stays synchronous: inline body scripts call $() at parse time -->
     <script src="{{ url_for('static', filename='js/jquery-3.7.1.min.js') }}?v=1"></script>
     <script src="{{ url_for('static', filename='js/lucide.min.js') }}?v=1" defer></script>
@@ -65,6 +66,7 @@
     <link rel="stylesheet" href="{{ url_for('static', filename='css/agent-sidebar.css') }}?v=25">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/agent-search.css') }}?v=3">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/katex.min.css') }}?v=1">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/ev-command-palette.css') }}?v=5">
     <script>
     // CSRF double-submit: attach X-CSRF-Token header to all mutating same-origin requests
     (function() {
@@ -172,6 +174,7 @@
                 {% endif %}
                 {% if session.get('authenticated') %}
                 <hr class="nav-divider">
+                <button type="button" data-cmd-palette class="nav-dd-btn" aria-label="Command palette" title="Command palette (Ctrl/⌘+Shift+P)">{{ nav_ic('<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>') }}<span class="nav-label">Search</span></button>
                 <a href="/logout" class="nav-logout">{{ nav_ic('<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/>') }}<span class="nav-label">Logout</span></a>
                 {% endif %}
                 <div class="nav-version" aria-label="Version">Evonic <span>v{{ evonic_version }}</span></div>
@@ -194,7 +197,7 @@
                     <svg class="ev-banner-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
                     <span id="wa-disconnect-banner-text"></span>
                 </div>
-                <button type="button" onclick="document.getElementById('wa-disconnect-banner').classList.add('hidden')" class="ev-banner-x" title="Dismiss" aria-label="Dismiss"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+                <button type="button" onclick="document.getElementById('wa-disconnect-banner').classList.add('hidden'); try { localStorage.setItem('ev-wa-banner-dismissed', Date.now()); } catch (e) {}" class="ev-banner-x" title="Dismiss" aria-label="Dismiss"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
             </div>
         </div>
         <!-- System alert banners (critical background errors) -->
@@ -300,7 +303,10 @@
                 });
                 document.getElementById('wa-disconnect-banner-text').innerHTML =
                     '<strong class="font-semibold">WhatsApp channel alert:</strong> ' + items.join(', ');
-                banner.classList.remove('hidden');
+                var dismissed = 0;
+                try { dismissed = +localStorage.getItem('ev-wa-banner-dismissed') || 0; } catch (e) {}
+                // closed by the user: stay hidden for 1 hour, even across refreshes
+                if (Date.now() - dismissed > 3600000) banner.classList.remove('hidden');
             }
         }
         function updateWABadge() {
@@ -425,5 +431,8 @@ document.addEventListener('keydown', function (e) {
     home(false);
 })();
 </script>
+    {% if session.get('authenticated') %}
+    <button type="button" class="ev-keys-fab" onclick="EvShortcuts.sheet()" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg></button>
+    {% endif %}
 </body>
 </html>
