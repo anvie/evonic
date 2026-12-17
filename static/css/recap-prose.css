@@ -66,6 +66,58 @@ html.dark .recap-prose input[type="checkbox"]:checked {
     border-color: #6366f1;
 }
 
+/* Both chat and agent detail use a fixed overlay with a flex-column viewer. */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+    :is(#chat-artifact-viewer-modal, #artifact-viewer-modal) { padding: 0; }
+    :is(#chat-artifact-viewer-modal, #artifact-viewer-modal) > div {
+        margin: 0;
+        max-width: none;
+        height: 100%;
+        max-height: none;
+        border-radius: 0;
+        padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    }
+    :is(#chat-artifact-viewer-modal, #artifact-viewer-modal) > div > .border-b {
+        flex-direction: column;
+        align-items: stretch;
+        padding: .5rem .75rem .25rem;
+    }
+    :is(#chat-artifact-viewer-modal, #artifact-viewer-modal) > div > .border-b > :first-child {
+        flex: none;
+        padding: 0;
+    }
+    :is(#chat-artifact-viewer-modal, #artifact-viewer-modal) > div > .border-b :is(p, span.flex) { display: none; }
+    :is(#chat-artifact-viewer-modal, #artifact-viewer-modal) > div > .border-b > :last-child {
+        justify-content: space-between;
+        gap: .25rem;
+    }
+    :is(#chat-artifact-viewer-modal, #artifact-viewer-modal) > div > .border-b :is(a, button) {
+        padding-inline: .375rem;
+        min-width: 44px;
+        min-height: 44px;
+    }
+    :is(#chat-artifact-viewer-modal, #artifact-viewer-modal) > div > .overflow-y-auto {
+        padding: 1rem;
+        overscroll-behavior-y: contain;
+    }
+    :is(#chat-artifact-viewer-modal, #artifact-viewer-modal) .recap-prose {
+        font-size: .9375rem;
+        line-height: 1.6;
+    }
+    :is(#chat-artifact-viewer-modal, #artifact-viewer-modal) .recap-prose table {
+        display: block;
+        overflow-x: auto;
+        table-layout: auto;
+        overscroll-behavior-x: contain;
+    }
+    :is(#chat-artifact-viewer-modal, #artifact-viewer-modal) .recap-prose :is(th, td) {
+        min-width: 6rem;
+        max-width: 16rem;
+        overflow-wrap: break-word;
+        hyphens: none;
+    }
+}
+
 /* Dark mode overrides */
 html.dark .recap-prose { color: #cbd5e1; }
 html.dark .recap-prose table { border-color: #334155; }
