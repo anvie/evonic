@@ -30,7 +30,7 @@ def test_disconnects_never_automatically_delete_credentials():
     source = _source()
     connection_handler = source[source.index("sock.ev.on('connection.update'"):source.index("sock.ev.on('messages.upsert'")]
     assert "readdirSync(AUTH_DIR)" not in connection_handler
-    assert "requestRepair('Logged out')" in connection_handler
+    assert "'Logged out (unconfirmed)'" in connection_handler
     assert "requestRepair('Bad session')" in connection_handler
     assert "Connection replaced — backing off, creds preserved" in connection_handler
 
