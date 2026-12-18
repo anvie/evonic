@@ -1813,3 +1813,19 @@ html[data-theme-preset="gruvbox-dark"] .panel-btn.btn-script .pnl-cmd { backgrou
     .rc-hlabel { width: auto; }
     .rc-dots { margin-top: 0; }
 }
+
+/* Mermaid diagrams in chat */
+.mermaid-diagram { margin: 0.75em 0; border: 1px solid rgb(229 231 235); border-radius: 0.5rem; overflow: hidden; background: #fff; }
+.mermaid-toolbar { display: flex; gap: 0.375rem; justify-content: flex-end; align-items: center; padding: 0.375rem 0.5rem; border-bottom: 1px solid rgb(229 231 235); background: rgb(249 250 251); }
+.mermaid-btn { font-size: 0.75rem; line-height: 1rem; padding: 0.2rem 0.6rem; border-radius: 0.375rem; border: 1px solid rgb(209 213 219); background: #fff; color: rgb(55 65 81); cursor: pointer; }
+.mermaid-btn:hover:not(:disabled) { background: rgb(243 244 246); }
+.mermaid-btn:disabled { opacity: 0.4; cursor: default; }
+.mermaid-canvas { padding: 0.75rem; overflow-x: auto; background: #fff; color: #111; text-align: center; }
+.mermaid-canvas svg { max-width: 100%; height: auto; }
+.mermaid-error { color: rgb(185 28 28); font-size: 0.8rem; text-align: left; }
+.mermaid-source { margin: 0 !important; border-radius: 0 !important; }
+.mermaid-source.hidden { display: none; }
+.dark .mermaid-diagram { border-color: rgb(75 85 99); }
+.dark .mermaid-toolbar { background: rgb(31 41 55); border-color: rgb(75 85 99); }
+.dark .mermaid-btn { background: rgb(55 65 81); color: rgb(229 231 235); border-color: rgb(75 85 99); }
+.dark .mermaid-btn:hover:not(:disabled) { background: rgb(75 85 99); }
