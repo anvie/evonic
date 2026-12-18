@@ -17,6 +17,7 @@ import shutil
 import types
 import zipfile
 import tempfile
+import threading
 import importlib.util
 from importlib.machinery import BYTECODE_SUFFIXES, EXTENSION_SUFFIXES
 import inspect
@@ -105,6 +106,9 @@ class PluginManager:
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix='plugin')
         self._event_bridges: Dict[str, List[tuple]] = {}  # plugin_id -> [(event_name, bridge_fn)]
         self._blueprints: Dict[str, Any] = {}  # plugin_id -> Blueprint
+        self._flask_app: Any = None  # set by bind_flask_app(); None in the CLI and most tests
+        self._flask_bp_names: Dict[str, str] = {}  # plugin_id -> blueprint name live in Flask
+        self._flask_routes_lock = threading.Lock()
         self._dashboard_cards: Dict[str, List[Tuple[str, Callable]]] = {}  # plugin_id -> [(card_id, fn)]
         self._nav_cache: Optional[List[Dict[str, Any]]] = None  # memoized get_nav_items()
         self._agent_tabs_cache: Dict[str, List[Dict]] = {}  # per-agent memoized get_agent_tabs()
@@ -374,6 +378,14 @@ class PluginManager:
         prefix = f'plugin_pkg_{plugin_id}_'
         for key in [k for k in sys.modules if k == prefix[:-1] or k.startswith(prefix)]:
             sys.modules.pop(key, None)
+        # The plugin's helper modules, imported as plugins.<id>.<name>: left cached, an updated plugin would
+        # keep running their old code behind its new handler and routes.
+        package = f'plugins.{plugin_id}'
+        for key in [k for k in sys.modules if k == package or k.startswith(package + '.')]:
+            sys.modules.pop(key, None)
+        parent = sys.modules.get('plugins')
+        if parent is not None and hasattr(parent, plugin_id):
+            delattr(parent, plugin_id)  # or "from plugins import <id>" returns the old module
         for event_name in list(self._handlers.keys()):
             self._handlers[event_name] = [
                 (pid, fn) for pid, fn in self._handlers[event_name]
@@ -463,6 +475,76 @@ class PluginManager:
         manifest = self._read_manifest(plugin_id)
         if manifest and self._is_plugin_enabled(plugin_id):
             self._load_plugin(plugin_id, manifest=manifest)
+        self._sync_flask_routes(plugin_id)
+
+    # ── Flask routes ──
+
+    def bind_flask_app(self, app):
+        """Serve every loaded plugin's blueprint from ``app`` and keep it in step with later reloads."""
+        self._flask_app = app
+        for plugin_id in list(self._blueprints):
+            self._sync_flask_routes(plugin_id)
+
+    def _sync_flask_routes(self, plugin_id: str):
+        """Make Flask serve the plugin's current blueprint: drop what it served before, add what is loaded now.
+
+        Without this a reload (install, update, enable, disable) swaps the plugin's Python modules but Flask
+        keeps calling the old route functions until the server restarts, and a restart cuts every running turn.
+        A request already running keeps the function it started with, so a streaming turn ends normally.
+        """
+        app = self._flask_app
+        if app is None:
+            return
+        bp = self._blueprints.get(plugin_id)
+        with self._flask_routes_lock:
+            # shortcut: Flask has no public unregister and refuses setup calls after its first request,
+            # so this edits its registries and lifts _got_first_request; revisit on a Flask major upgrade.
+            for attempt in range(3):
+                self._drop_flask_blueprint(app, self._flask_bp_names.pop(plugin_id, None))
+                if bp is None:
+                    return
+                self._drop_flask_blueprint(app, bp.name)  # a half-done earlier attempt
+                served = app._got_first_request
+                app._got_first_request = False
+                try:
+                    app.register_blueprint(bp)
+                    self._flask_bp_names[plugin_id] = bp.name
+                    return
+                except AssertionError as e:
+                    # a request on another thread set the flag back mid-registration: start over
+                    if attempt == 2:
+                        self.add_log(plugin_id, 'error', f'Routes not registered: {e}')
+                        _logger.error("Could not register routes of '%s': %s", plugin_id, e)
+                except Exception as e:
+                    self.add_log(plugin_id, 'error', f'Routes not registered: {e}')
+                    _logger.error("Could not register routes of '%s': %s", plugin_id, e, exc_info=True)
+                    self._drop_flask_blueprint(app, bp.name)
+                    return
+                finally:
+                    app._got_first_request = app._got_first_request or served
+
+    @staticmethod
+    def _drop_flask_blueprint(app, name: Optional[str]):
+        """Remove a blueprint (and blueprints nested in it) from a Flask app: rules, views and hooks."""
+        if not name:
+            return
+        owned = lambda key: key is not None and (key == name or key.startswith(name + '.'))
+        if any(owned(rule.endpoint.rpartition('.')[0]) for rule in app.url_map.iter_rules()):
+            old = app.url_map
+            new = copy.copy(old)  # keeps converters and matching options
+            new._rules_by_endpoint, new._matcher = {}, type(old._matcher)(old.merge_slashes)
+            new._remap, new._remap_lock = True, old.lock_class()
+            for rule in old.iter_rules():
+                if not owned(rule.endpoint.rpartition('.')[0]):
+                    new.add(rule.empty())
+            app.url_map = new
+        for endpoint in [e for e in app.view_functions if owned(e.rpartition('.')[0])]:
+            del app.view_functions[endpoint]
+        for registry in (app.blueprints, app.before_request_funcs, app.after_request_funcs,
+                         app.teardown_request_funcs, app.error_handler_spec, app.url_value_preprocessors,
+                         app.url_default_functions, app.template_context_processors):
+            for key in [k for k in registry if owned(k)]:
+                del registry[key]
 
     # ── Logging ──
 
@@ -946,6 +1028,7 @@ class PluginManager:
             return {'error': f'Plugin not found: {plugin_id}'}
 
         self._unload_plugin(plugin_id)
+        self._sync_flask_routes(plugin_id)
         shutil.rmtree(plugin_dir)
         return {'success': True}
 
