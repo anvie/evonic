@@ -1798,6 +1798,143 @@ function _copyText(text, onDone) {
     }
 }
 
+// Mermaid diagrams via Pele (vendored in static/js/vendor). Scripts are loaded
+// lazily, only when a bubble contains a ```mermaid block. Each diagram gets a
+// source toggle plus SVG/PNG download buttons; render errors keep the source.
+const _scriptPromises = {};
+function _loadScript(src) {
+    if (!_scriptPromises[src]) {
+        _scriptPromises[src] = new Promise((resolve, reject) => {
+            const s = document.createElement('script');
+            s.src = src; s.onload = resolve;
+            s.onerror = () => { delete _scriptPromises[src]; reject(new Error('Failed to load ' + src)); };
+            document.head.appendChild(s);
+        });
+    }
+    return _scriptPromises[src];
+}
+function _loadPele() {
+    const base = '/static/js/vendor/';
+    const need = [];
+    if (!window.DOMPurify) need.push(_loadScript(base + 'purify.min.js'));
+    if (!window.pele) need.push(_loadScript(base + 'pele.global.js'));
+    return Promise.all(need);
+}
+function mermaidFileName(code, ext, now) {
+    const m = /^\s*(?:title\s*:?\s*|---\s*\n\s*title\s*:\s*)(.+)$/im.exec(code || '');
+    let name = m ? m[1].trim().replace(/^["']|["']$/g, '') : '';
+    name = name.toLowerCase().replace(/[^a-z0-9\u00c0-\uffff]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+    if (!name) {
+        const d = now || new Date();
+        const pad = n => String(n).padStart(2, '0');
+        name = 'diagram-' + d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+    }
+    return name + '.' + ext;
+}
+function _downloadBlob(blob, filename) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = filename;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function _svgString(svgEl) {
+    const clone = svgEl.cloneNode(true);
+    clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+    const r = svgEl.getBoundingClientRect();
+    if (!clone.getAttribute('width') && r.width) clone.setAttribute('width', Math.ceil(r.width));
+    if (!clone.getAttribute('height') && r.height) clone.setAttribute('height', Math.ceil(r.height));
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(clone);
+}
+function _downloadPng(svgEl, filename) {
+    const src = _svgString(svgEl);
+    const r = svgEl.getBoundingClientRect();
+    const vb = svgEl.viewBox && svgEl.viewBox.baseVal;
+    const w = Math.ceil(r.width || (vb && vb.width) || 800), h = Math.ceil(r.height || (vb && vb.height) || 600);
+    const img = new Image();
+    img.onload = () => {
+        const c = document.createElement('canvas');
+        c.width = w * 2; c.height = h * 2;
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, c.width, c.height);
+        ctx.drawImage(img, 0, 0, c.width, c.height);
+        c.toBlob(b => b && _downloadBlob(b, filename), 'image/png');
+    };
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(src);
+}
+const MERMAID_MAX_CHARS = 20000;
+const _MERMAID_LANGS = ['mermaid', 'mmd', 'pele'];
+const _MERMAID_GUESS_LANGS = ['', 'text', 'plaintext', 'txt'];
+const _MERMAID_KW = /^(flowchart|graph\s+(TD|TB|BT|LR|RL)|sequenceDiagram|classDiagram|stateDiagram(-v2)?|erDiagram|gantt|pie|mindmap|timeline|journey|gitGraph|quadrantChart|requirementDiagram|C4Context|sankey-beta|xychart-beta|block-beta)\b/;
+function looksLikeMermaid(code) {
+    let t = (code || '').replace(/^\s*---\n[\s\S]*?\n---\s*\n/, '');
+    const line = t.split('\n').map(l => l.trim()).find(l => l && !l.startsWith('%%'));
+    return !!line && _MERMAID_KW.test(line);
+}
+function _codeLang(codeEl) {
+    const m = /(?:^|\s)language-(\S+)/.exec(codeEl.className || '');
+    return m ? m[1].toLowerCase() : '';
+}
+// Sanitize Pele SVG: no <style> (it would leak to the whole page) and no
+// external href (tracking / IP leak). Only #anchors and data:image are kept.
+function _sanitizeSvg(svg) {
+    const P = window.DOMPurify;
+    const hook = (node, data) => {
+        if (data.attrName === 'href' || data.attrName === 'xlink:href') {
+            const v = (data.attrValue || '').trim();
+            if (!(v.startsWith('#') || /^data:image\/(png|jpe?g|gif|webp);/i.test(v))) data.keepAttr = false;
+        }
+        if (data.attrName === 'style' && /url\s*\(|@import|expression\s*\(/i.test(data.attrValue || '')) data.keepAttr = false;
+    };
+    P.addHook('uponSanitizeAttribute', hook);
+    try {
+        return P.sanitize(svg, { USE_PROFILES: { svg: true, svgFilters: true }, FORBID_TAGS: ['style', 'foreignObject', 'script'] });
+    } finally {
+        P.removeHook('uponSanitizeAttribute');
+    }
+}
+function _renderMermaid($bubble) {
+    const blocks = $bubble.find('pre > code').toArray().map(codeEl => {
+        const lang = _codeLang(codeEl), code = codeEl.textContent;
+        if (_MERMAID_LANGS.includes(lang)) return { codeEl, code, guessed: false };
+        if (_MERMAID_GUESS_LANGS.includes(lang) && looksLikeMermaid(code)) return { codeEl, code, guessed: true };
+        return null;
+    }).filter(b => b && b.code.length <= MERMAID_MAX_CHARS);
+    if (!blocks.length) return;
+    const items = blocks.map(({ codeEl, code, guessed }) => {
+        const $pre = $(codeEl).closest('pre');
+        const $wrap = $('<div class="mermaid-diagram">');
+        const $bar = $('<div class="mermaid-toolbar">');
+        const $canvas = $('<div class="mermaid-canvas">').text('Rendering diagram...');
+        const $src = $('<pre class="mermaid-source hidden">').append($('<code>').text(code));
+        const btn = label => $('<button type="button" class="mermaid-btn">').text(label);
+        const $toggle = btn('Source').on('click', () => $src.toggleClass('hidden'));
+        const $svgBtn = btn('SVG').prop('disabled', true);
+        const $pngBtn = btn('PNG').prop('disabled', true);
+        $bar.append($toggle, $svgBtn, $pngBtn);
+        $wrap.append($bar, $canvas, $src);
+        $pre.after($wrap).detach();
+        return { code, guessed, $pre, $wrap, $canvas, $src, $svgBtn, $pngBtn };
+    });
+    const fail = (it, msg) => {
+        if (it.guessed) { it.$wrap.replaceWith(it.$pre); return; }  // guessed block: silently back to plain code
+        it.$canvas.addClass('mermaid-error').text(msg);
+        it.$src.removeClass('hidden');
+    };
+    _loadPele().then(() => {
+        items.forEach(it => {
+            Promise.resolve().then(() => window.pele.render(it.code)).then(out => {
+                const svg = typeof out === 'string' ? out : (out && out.svg) || '';
+                it.$canvas.html(_sanitizeSvg(svg));
+                const svgEl = it.$canvas.find('svg')[0];
+                if (!svgEl) throw new Error('empty render');
+                it.$svgBtn.prop('disabled', false).on('click', () =>
+                    _downloadBlob(new Blob([_svgString(svgEl)], { type: 'image/svg+xml' }), mermaidFileName(it.code, 'svg')));
+                it.$pngBtn.prop('disabled', false).on('click', () => _downloadPng(svgEl, mermaidFileName(it.code, 'png')));
+            }).catch(err => fail(it, 'Diagram error: ' + ((err && err.message) || err)));
+        });
+    }).catch(err => items.forEach(it => fail(it, 'Diagram renderer unavailable: ' + err.message)));
+}
+
 // Applies highlight.js syntax highlighting to every <pre><code> block in a
 // rendered markdown bubble. Runs on the live DOM (after sanitize), so the
 // injected token <span>s never pass through the sanitizer. No-op if hljs is
@@ -2069,6 +2206,7 @@ function buildMessageBubble(role, content, opts = {}, cfg = {}) {
             _wrapImageWithDownload($img);
             retrofitImageForLazy($img);
         });
+        _renderMermaid($bubble);
         _highlightCode($bubble);
         _addCopyButtons($bubble);
         $bubble.on('click', '.kb-wikilink', function (e) {
