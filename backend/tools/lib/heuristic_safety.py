@@ -54,7 +54,9 @@ DESTRUCTIVE_PATTERNS: list[dict[str, Any]] = [
     {"pattern": r"\bgit\s+rebase\b", "weight": 9, "category": "git_history_rewrite", "description": "Git rebase (history rewrite risk)"},
     {"pattern": r"\bgit\s+reset\s+--hard\b", "weight": 10, "category": "git_history_rewrite", "description": "Git reset --hard (data loss risk)"},
     {"pattern": r"\bgit\s+branch\s+-D\b", "weight": 8, "category": "git_branch_deletion", "description": "Git force delete branch (git branch -D)"},
-    {"pattern": r"\bgit\b.*\bpush\b.*(--force-with-lease|--force|-f)\b", "weight": 10, "category": "git_history_rewrite", "description": "Git force push (remote history rewrite)"},
+    # Keep the match inside a single shell command: a greedy `.*` crossed `;`/`&&`/`|`
+    # and matched an unrelated later token such as `rm -f` (false positive on `git push -u`).
+    {"pattern": r"\bgit\b[^;\n|&]*\bpush\b[^;\n|&]*(?<![\w-])(?:--force-with-lease|--force|-f)(?![\w-])", "weight": 10, "category": "git_history_rewrite", "description": "Git force push (remote history rewrite)"},
     {"pattern": r"\bwipe\b", "weight": 12, "category": "secure_deletion", "description": "Secure file deletion (wipe)"},
     {"pattern": r"\btruncate\s+(-s\s+0|-s\s*0\b)", "weight": 8, "category": "file_truncation", "description": "File truncation command"},
     {"pattern": r">\s*/\w+", "weight": 6, "category": "file_overwrite", "description": "File overwrite via redirection"},
@@ -186,7 +188,9 @@ BASH_DANGEROUS_PATTERNS: list[dict[str, Any]] = [
     {"pattern": r"\byum\s+(remove|uninstall)\b", "weight": 10, "category": "package_uninstall", "description": "Package removal via yum remove/uninstall"},
     {"pattern": r"\bdnf\s+remove\b", "weight": 10, "category": "package_uninstall", "description": "Package removal via dnf remove"},
     {"pattern": r"\bsnap\s+remove\b", "weight": 10, "category": "package_uninstall", "description": "Snap package removal"},
-    {"pattern": r"\bgit\b.*\bpush\b.*(--force-with-lease|--force|-f)\b", "weight": 10, "category": "git_history_rewrite", "description": "Git force push (remote history rewrite)"},
+    # Same single-command constraint as DESTRUCTIVE_PATTERNS: avoids matching flags
+    # from later commands (e.g. `rm -f`) after a plain `git push -u`.
+    {"pattern": r"\bgit\b[^;\n|&]*\bpush\b[^;\n|&]*(?<![\w-])(?:--force-with-lease|--force|-f)(?![\w-])", "weight": 10, "category": "git_history_rewrite", "description": "Git force push (remote history rewrite)"},
     # SSH directory protection
     {"pattern": r"(?:^|/|~/)\.ssh(?:/|$)", "weight": 14, "category": "ssh_access", "description": "Access to .ssh directory (SSH keys/config)"},
     {"pattern": r"/home/[^/]+/\.ssh(?:/|$)", "weight": 14, "category": "ssh_access", "description": "Access to /home/<user>/.ssh (SSH keys/config)"},

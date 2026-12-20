@@ -433,6 +433,25 @@ def test_git_push_force_multiple_flags_between():
     print("\u2705 test_git_push_force_multiple_flags_between passed")
 
 
+def test_git_push_with_unrelated_force_flag_is_safe():
+    """A plain `git push -u` followed by another command with `-f` must NOT be flagged.
+
+    Regression: the force-push regex used a greedy `.*` that crossed `;`/`&&`/`|`
+    and matched `rm -f` from a later command.
+    """
+    commands = [
+        "git push -u origin feat/signer-pattern-auto-code 2>&1 | tail -2; rm -f /tmp/fetype.log",
+        "cd /repo/frontend && git push -u origin feat/x && rm -f /tmp/log",
+        "git push origin main; ls -f",
+    ]
+    for cmd in commands:
+        result = check_safety(cmd, tool_type='bash')
+        assert result['level'] == 'safe', f"Expected safe for {cmd!r}, got {result['level']} (score={result['score']})"
+        assert result['score'] == 0, f"Expected score 0 for {cmd!r}, got {result['score']}"
+
+    print("\u2705 test_git_push_with_unrelated_force_flag_is_safe passed")
+
+
 def test_ast_detects_dangerous_calls():
 
     code = "import os; os.system('ls')"
