@@ -3584,6 +3584,20 @@ def run_tool_loop(agent: Dict[str, Any],
                 except Exception:
                     _logger.warning("Could not store images returned by %r", fn_name, exc_info=True)
 
+            # --- Secret redaction ---
+            # Credential-shaped values (passwords, tokens, API keys, PEM blocks,
+            # URL credentials, provider token prefixes) are replaced with
+            # [REDACTED] before serialization, so the LLM context, DB, chatlog,
+            # and UI timeline all receive the redacted result.  Fail-open: an
+            # unexpected error passes the original through (same style as the
+            # base64 filter below).
+            try:
+                from backend.services.secret_redaction import redact_obj
+                tool_result = redact_obj(tool_result)
+            except Exception:
+                _logger.warning("secret_redaction failed for %r — passing through",
+                                fn_name, exc_info=True)
+
             # Serialize tool result for LLM (always valid JSON when possible)
             try:
                 result_str = json.dumps(tool_result)
