@@ -26,6 +26,12 @@ def test_auth_directory_has_single_process_owner():
     assert "releaseOwner();" in source
 
 
+def test_a_reused_pid_does_not_lock_the_bridge_out():
+    source = _source()
+    assert "function ownerProcessCommand(pid)" in source
+    assert "if (ownerCmd === null || ownerIsBridge)" in source
+
+
 def test_disconnects_never_automatically_delete_credentials():
     source = _source()
     connection_handler = source[source.index("sock.ev.on('connection.update'"):source.index("sock.ev.on('messages.upsert'")]

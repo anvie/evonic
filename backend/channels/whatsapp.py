@@ -24,9 +24,33 @@ _BRIDGE_DIR = os.path.join(os.path.dirname(__file__), 'whatsapp-bridge')
 
 
 def _proc_info(pid: int):
-    """(ppid, command line) of a live process, or None. Uses ps so it works on Linux and macOS."""
+    """(ppid, command line) of a live process, or None.
+
+    Reads procfs first: the app runs in containers that may not ship ``ps`` at
+    all, and a missing/failing ps used to look exactly like a dead owner, so the
+    reaper silently did nothing while every new bridge refused the stale lock.
+    Falls back to ps where procfs is unavailable (macOS, BSD).
+    """
     try:
-        out = subprocess.run(['ps', '-p', str(int(pid)), '-o', 'ppid=,command='],
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if os.path.isdir('/proc'):
+        try:
+            with open(f'/proc/{pid}/cmdline', 'rb') as fh:
+                cmd = fh.read().replace(b'\0', b' ').decode('utf-8', 'replace').strip()
+            with open(f'/proc/{pid}/stat', 'r', encoding='utf-8') as fh:
+                stat = fh.read()
+        except OSError:
+            return None                    # no such process (or it just exited)
+        # Field 4 is ppid, right after "(comm)" which itself may contain spaces.
+        try:
+            ppid = int(stat.rpartition(')')[2].split()[1])
+        except (IndexError, ValueError):
+            return None
+        return (ppid, cmd) if cmd else None   # empty cmdline: kernel thread or zombie
+    try:
+        out = subprocess.run(['ps', '-p', str(pid), '-o', 'ppid=,command='],
                              capture_output=True, text=True, timeout=5).stdout.strip()
     except Exception:
         return None
@@ -37,6 +61,19 @@ def _proc_info(pid: int):
         return int(parts[0]), (parts[1] if len(parts) > 1 else '')
     except ValueError:
         return None
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """True when the PID exists, even if it belongs to another user (EPERM)."""
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def reap_orphan_bridge(session_dir: str, *, proc_info=_proc_info, kill=os.kill, sleep=time.sleep,
@@ -59,7 +96,16 @@ def reap_orphan_bridge(session_dir: str, *, proc_info=_proc_info, kill=os.kill, 
         return None
     info = proc_info(pid)
     if not info:
-        return None                       # already gone: the bridge clears the stale lock itself
+        # Either the owner is gone (the bridge clears the stale lock itself) or we
+        # cannot identify the process at all. Never guess: signalling an unknown
+        # PID is worse than refusing to start, so say so out loud instead of
+        # letting the channel fail silently.
+        if _pid_is_alive(pid):
+            _logger.warning(
+                "Cannot identify the process holding %s.owner (PID %s) — leaving the lock alone",
+                os.path.abspath(session_dir), pid,
+            )
+        return None
     ppid, cmd = info
     if 'whatsapp-bridge' not in cmd or 'index.js' not in cmd:
         return None                       # PID was reused by something unrelated
