@@ -80,6 +80,37 @@ def test_garbage_or_system_pids_are_ignored(tmp_path):
     assert f.kills == []
 
 
+def test_proc_info_describes_a_live_process_without_ps():
+    """Containers running the app may not ship ps at all; procfs must be enough."""
+    from backend.channels.whatsapp import _proc_info
+    info = _proc_info(os.getpid())
+    assert info is not None
+    ppid, cmd = info
+    assert ppid == os.getppid()
+    assert cmd
+
+
+def test_proc_info_of_a_dead_process_is_none():
+    import subprocess
+    import sys
+    from backend.channels.whatsapp import _proc_info
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait()
+    assert _proc_info(child.pid) is None
+
+
+def test_unidentifiable_live_owner_is_reported_and_never_killed(tmp_path, caplog, monkeypatch):
+    import logging
+    from backend.channels import whatsapp as wa
+    s = _owner(tmp_path, 4242)
+    f = Fake({})
+    monkeypatch.setattr(wa, "_pid_is_alive", lambda pid: True)
+    with caplog.at_level(logging.WARNING):
+        assert reap_orphan_bridge(s, proc_info=f.info, kill=f.kill, sleep=lambda _: None, own_pid=100) is None
+    assert f.kills == []
+    assert "Cannot identify the process holding" in caplog.text
+
+
 def test_shutdown_path_stops_channels():
     import inspect
     from backend.agent_runtime import runtime

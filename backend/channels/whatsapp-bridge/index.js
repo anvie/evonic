@@ -5,6 +5,7 @@ const pino = require('pino');
 const QRCode = require('qrcode');
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const { attachmentTransportReady, submitAttachment } = require('./attachment-message');
 const { downloadInboundDocument, extractInboundText } = require('./inbound-document');
 const { downloadInboundMedia } = require('./inbound-media');
@@ -99,6 +100,22 @@ function pidIsAlive(pid) {
     try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 }
 
+// A live PID is not proof that a bridge holds the lock: PIDs get reused, and
+// kill(pid, 0) also succeeds with EPERM for a process owned by another user.
+// Ask what the PID actually is; null means we could not find out.
+function ownerProcessCommand(pid) {
+    try {
+        const raw = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ').trim();
+        if (raw) return raw;
+    } catch (_) {}
+    try {
+        const out = execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).trim();
+        return out || null;
+    } catch (_) {
+        return null;
+    }
+}
+
 function acquireOwner() {
     fs.mkdirSync(path.dirname(AUTH_DIR), { recursive: true });
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -112,7 +129,17 @@ function acquireOwner() {
             let ownerPid = NaN;
             try { ownerPid = parseInt(fs.readFileSync(path.join(OWNER_DIR, 'pid'), 'utf8'), 10); } catch (_) {}
             if (pidIsAlive(ownerPid)) {
-                throw new Error(`auth directory is already owned by bridge PID ${ownerPid}`);
+                // Refuse only when the owner really is a bridge (or we cannot tell);
+                // a lock left by a dead bridge whose PID was reused is stale.
+                const ownerCmd = ownerProcessCommand(ownerPid);
+                const ownerIsBridge = ownerCmd !== null
+                    && ownerCmd.includes('whatsapp-bridge') && ownerCmd.includes('index.js');
+                if (ownerCmd === null || ownerIsBridge) {
+                    throw new Error(`auth directory is already owned by bridge PID ${ownerPid}`);
+                }
+                console.warn(
+                    '[whatsapp-bridge] Reclaiming stale auth-directory lock: PID %d is alive but is not a whatsapp-bridge (%s)',
+                    ownerPid, ownerCmd);
             }
             fs.rmSync(OWNER_DIR, { recursive: true, force: true });
         }
