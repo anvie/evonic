@@ -10,7 +10,7 @@ const DEFAULT_MIMETYPES = {
     audio: 'audio/ogg',
     video: 'video/mp4',
 };
-const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
+const { MIB, MAX_BYTES, readBoundedMedia } = require('./inbound-transfer');
 
 /**
  * Download an inbound image, audio or video and normalize it for the bridge callback.
@@ -19,22 +19,11 @@ const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
  * download fails or the media exceeds maxBytes, so the caller can report which
  * kind failed instead of silently dropping it.
  */
-async function downloadInboundMedia({ message, content, kind, downloadMediaMessage, logger,
-                                      maxBytes = MAX_MEDIA_BYTES }) {
+async function downloadInboundMedia(args) {
+    const { content, kind, maxBytes = kind === 'image' ? 10 * MIB : MAX_BYTES } = args;
     const media = content?.[MEDIA_MESSAGE_KEYS[kind]];
     if (!media) return null;
-
-    // fileLength is sender-declared metadata: it only lets us skip a pointless download.
-    if (Number(media.fileLength) > maxBytes) {
-        throw new RangeError(`WhatsApp ${kind} exceeds ${maxBytes} bytes`);
-    }
-    const buffer = await downloadMediaMessage(message, 'buffer', {}, { logger });
-    if (!Buffer.isBuffer(buffer)) {
-        throw new TypeError(`Baileys ${kind} download did not return a buffer`);
-    }
-    if (buffer.length > maxBytes) {
-        throw new RangeError(`WhatsApp ${kind} exceeds ${maxBytes} bytes`);
-    }
+    const buffer = await readBoundedMedia(args, media, maxBytes);
     return {
         base64: buffer.toString('base64'),
         mimetype: media.mimetype || DEFAULT_MIMETYPES[kind],

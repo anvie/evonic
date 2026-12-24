@@ -6,8 +6,8 @@ const QRCode = require('qrcode');
 const fs = require('fs');
 const path = require('path');
 const { attachmentTransportReady, submitAttachment } = require('./attachment-message');
-const { downloadInboundDocument, extractInboundText } = require('./inbound-document');
-const { downloadInboundMedia } = require('./inbound-media');
+const { extractInboundText } = require('./inbound-document');
+const { deliverInbound } = require('./inbound-delivery');
 const { extractInboundLocation } = require('./inbound-location');
 const { extractQuotedMessage, unwrapMessage } = require('./quoted-message');
 const { normalizeRecipientJid } = require('./jid');
@@ -573,38 +573,6 @@ async function startBaileys() {
                 continue;
             }
 
-            // Extract media if present. Baileys performs the decryption before
-            // bytes are forwarded to the Python channel.
-            const mediaDownloadFailed = [];
-            const downloadMedia = async (kind) => {
-                try {
-                    return await downloadInboundMedia({
-                        message: msg, content, kind, downloadMediaMessage, logger,
-                    });
-                } catch (e) {
-                    mediaDownloadFailed.push(kind);
-                    console.error('[whatsapp-bridge] Failed to download %s: %s', kind, e.message);
-                    return null;
-                }
-            };
-            const image = await downloadMedia('image');
-            const audio = await downloadMedia('audio');
-            const video = await downloadMedia('video');
-
-            let document = null;
-            let documentDownloadFailed = false;
-            if (content?.documentMessage) {
-                try {
-                    document = await downloadInboundDocument({
-                        message: msg, content, downloadMediaMessage, logger,
-                    });
-                } catch (e) {
-                    documentDownloadFailed = true;
-                    mediaDownloadFailed.push('document');
-                    console.error('[whatsapp-bridge] Failed to download document:', e.message);
-                }
-            }
-
             // Extract shared location (static or live). Coordinates are metadata,
             // so no media download is required.
             const location = extractInboundLocation(content);
@@ -621,12 +589,6 @@ async function startBaileys() {
                 || content?.videoMessage?.contextInfo
                 || content?.documentMessage?.contextInfo
                 || content?.audioMessage?.contextInfo;
-            // Log every inbound message without logging attachment contents.
-            console.log('[whatsapp-bridge] MSG id=%s from=%s jid=%s group=%s text_len=%d image=%s audio=%s video=%s document=%s media_download_failed=%s forwarded=%s location=%s',
-                messageId, sender, jid, isGroup, text.length, !!image, !!audio, !!video, !!document,
-                mediaDownloadFailed.join(',') || '-',
-                contextInfo?.isForwarded ? `true(score=${contextInfo.forwardingScore || 0})` : false,
-                location ? `${location.latitude},${location.longitude}${location.is_live ? ' (live)' : ''}` : '-');
             let quotedDetails = null;
             let quotedIsBot = false;
             let quotedSender = '';
@@ -667,10 +629,8 @@ async function startBaileys() {
 
             const groupName = isGroup ? await getGroupSubject(jid) : null;
 
-            postCallback({
-                from: sender, jid, message_id: messageId, text, image, audio, video, document, location,
-                document_download_failed: documentDownloadFailed,
-                media_download_failed: mediaDownloadFailed,
+            const payload = {
+                from: sender, jid, message_id: messageId, text, location,
                 message_timestamp: messageTimestamp,
                 content_type: contentType,
                 wrapper_types: wrapperTypes,
@@ -688,31 +648,34 @@ async function startBaileys() {
                 quoted_sender_name: quotedSenderName,
                 group_name: groupName,
                 pushName: msg.pushName || '',
+            };
+            await deliverInbound({
+                payload, content, message: msg, downloadMediaMessage, logger, postCallback,
             });
         }
     });
 }
 
-function postCallback(payload) {
-    const http = require('http');
-    const url = new URL(CALLBACK_URL);
-    const body = JSON.stringify(payload);
-    const req = http.request({
-        hostname: url.hostname,
-        port: url.port || 80,
-        path: url.pathname,
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(body),
-            'Authorization': `Bearer ${CALLBACK_SECRET}`,
-        },
-    }, (res) => {
-        res.resume(); // drain
-    });
-    req.on('error', (e) => console.error('[whatsapp-bridge] Callback error:', e.message));
-    req.write(body);
-    req.end();
+async function postCallback(payload) {
+    try {
+        const response = await fetch(CALLBACK_URL, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${CALLBACK_SECRET}`,
+            },
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(30000),
+        });
+        if (!response.ok) {
+            await response.body?.cancel();
+            throw new Error(`HTTP ${response.status}`);
+        }
+        return await response.json();
+    } catch (error) {
+        console.error('[whatsapp-bridge] Callback error:', error.message);
+        return null;
+    }
 }
 
 // ---- REST API ----

@@ -10,6 +10,7 @@ from flask import Blueprint, render_template, jsonify, request, Response, stream
 
 from backend.audit_logger import audit
 from backend.channels.whatsapp import GROUP_REQUIRE_MENTION_OR_REPLY
+from backend.channels.whatsapp_limits import MEDIA_LIMITS, media_limits
 from backend import default_model_chain as _default_chain
 import config
 from models.boolean import FALSE_VALUES, TRUE_VALUES
@@ -71,7 +72,7 @@ def _decim_settings_public(settings) -> Dict[str, Any]:
 @settings_bp.route('/system')
 def settings():
     """System page - manage tests"""
-    return render_template('settings.html')
+    return render_template('settings.html', whatsapp_media_limits=MEDIA_LIMITS)
 
 
 @settings_bp.route('/system/safety')
@@ -1093,6 +1094,7 @@ def api_get_general_settings():
             os.getenv('EVOMEM_KB_ORGANIZER_NIGHTLY_TIME', '03:00'),
         ),
         # ── WhatsApp Safe Delivery (global) ──
+        **media_limits(db),
         'whatsapp_safe_delivery_enabled': db.get_setting('whatsapp_safe_delivery_enabled',
                                                          '1' if config.WHATSAPP_SAFE_DELIVERY_ENABLED else '0') == '1',
         'whatsapp_pool_window_seconds': float(db.get_setting('whatsapp_pool_window_seconds',
@@ -1285,6 +1287,18 @@ def api_batch_save():
             errors.append(f'message_wrapper_enabled: {e}')
 
     # ── WhatsApp Safe Delivery (global) ──
+    for key, spec in MEDIA_LIMITS.items():
+        if key in settings:
+            try:
+                value = spec.parse(settings[key])
+            except ValueError as exc:
+                errors.append(f'{key}: {exc}')
+                continue
+            old = db.get_setting(key, str(spec.default))
+            db.set_setting(key, str(value))
+            _audit_setting_change(key, old, value)
+            results[key] = value
+
     _whatsapp_bool_keys = ('whatsapp_safe_delivery_enabled', 'whatsapp_natural_formatting_enabled')
     for key in _whatsapp_bool_keys:
         if key in settings:

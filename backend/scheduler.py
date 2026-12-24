@@ -161,7 +161,7 @@ class Scheduler:
                                      EVENT_JOB_EXECUTED | EVENT_JOB_MISSED)
         self._scheduler.start()
         self._load_from_db()
-        # Built-in: nightly attachment cleanup (rows + files older than 7 days).
+        # Built-in: nightly attachment cleanup (default 7 days).
         try:
             self._scheduler.add_job(
                 self._cleanup_expired_attachments,
@@ -201,10 +201,12 @@ class Scheduler:
         log.info("Started with %d jobs", len(self._scheduler.get_jobs()))
 
     def _cleanup_expired_attachments(self):
-        """Daily housekeeping: delete attachment rows + files older than 7 days."""
+        """Use the WhatsApp retention setting only for WhatsApp files."""
         try:
+            from backend.channels.whatsapp_limits import media_limits
             from models.db import db
-            deleted, freed = db.cleanup_expired_attachments(max_age_days=7)
+            days = media_limits(db)['whatsapp_media_retention_days']
+            deleted, freed = db.cleanup_expired_attachments(max_age_days=7, whatsapp_days=days)
             if deleted:
                 log.info(
                     "Attachments cleanup: deleted %d rows, freed %d bytes",
