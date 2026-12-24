@@ -760,7 +760,7 @@ html.dark .test-tips-success li {
     .settings-nav {
         position: sticky;
         top: 57px; /* under the 56px sticky header + border */
-        z-index: 40;
+        z-index: 45;
         flex-direction: row;
         align-items: center;
         gap: 6px;
@@ -939,7 +939,7 @@ html:not(.dark) .settings-pane thead th { background: #eef1f6; }
 .settings-console { max-width: none; }
 .settings-console-header { flex-direction: row; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .75rem 1.5rem; }
 .settings-console-title { display: flex; flex-direction: column; gap: .25rem; min-width: 0; }
-.settings-console-header .settings-search { position: relative; flex: 1 1 22rem; max-width: 36rem; margin: 0; }
+.settings-console-header .settings-search { position: relative; z-index: 47; flex: 1 1 22rem; max-width: 36rem; margin: 0; }
 .settings-console-header .settings-search input { height: 2.75rem; padding: 0 2.75rem 0 2.5rem; border-radius: 9999px; font-size: .9rem; }
 .settings-console-header .settings-search > svg { left: 1rem; width: 1rem; height: 1rem; }
 .settings-console-header .settings-search .ev-kbd-field { z-index: 2; right: 1rem; }
@@ -1286,10 +1286,12 @@ html.dark .us-callout-warn { color: #fcd34d; background: rgb(245 158 11 / .12); 
 .mcd-pill { display: inline-flex; align-items: center; gap: .4rem; font-size: .75rem; font-weight: 600; padding: .15rem .6rem; border-radius: 9999px; }
 .mcd-pill.ok { background: rgb(16 185 129 / .14); color: #0f9d6b; }
 .mcd-pill.warn { background: rgb(245 158 11 / .16); color: #b97809; }
+.mcd-pill.checking { background: rgb(148 163 184 / .16); color: var(--text-muted); }
 html.dark .mcd-pill.ok { color: #4fd49a; }
 html.dark .mcd-pill.warn { color: #f2b84b; }
 .mcd-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--st-ok); flex: none; }
-.mcd-pill.warn .mcd-dot { background: currentColor; }
+.mcd-pill.warn .mcd-dot, .mcd-pill.checking .mcd-dot { background: currentColor; }
+.mcd-pill.checking .mcd-dot { animation: mcd-pulse 1s ease-in-out infinite; }
 .mcd-dot.off { background: var(--text-muted); opacity: .6; }
 .mcd-btn { display: inline-flex; align-items: center; gap: .35rem; font: inherit; font-size: .8rem; font-weight: 600; padding: .4rem .8rem; border-radius: .6rem; border: 1px solid var(--st-field-line); background: var(--st-surface); color: var(--text-primary); cursor: pointer; transition: border-color .15s; }
 .mcd-btn:hover { border-color: var(--st-accent); }
@@ -1355,6 +1357,41 @@ html.dark .mcd-chip.think { color: #f2b84b; }
 html.dark .mcd-pingres.ok { color: #4fd49a; }
 .mcd-pingres.bad { color: var(--st-err); }
 .mcd-pingres.busy { color: var(--text-muted); font-weight: 500; }
+
+/* Skeleton loading for /system#models & Fetch Models modal */
+@keyframes mcd-shimmer {
+    0% { background-position: 200% 0; }
+    100% { background-position: -200% 0; }
+}
+.mcd-skel {
+    display: block;
+    border-radius: .5rem;
+    background: linear-gradient(90deg, rgb(148 163 184 / .12) 25%, rgb(148 163 184 / .24) 50%, rgb(148 163 184 / .12) 75%);
+    background-size: 200% 100%;
+    animation: mcd-shimmer 1.35s ease-in-out infinite;
+}
+html.dark .mcd-skel {
+    background: linear-gradient(90deg, rgb(148 163 184 / .09) 25%, rgb(148 163 184 / .20) 50%, rgb(148 163 184 / .09) 75%);
+    background-size: 200% 100%;
+}
+.mcd-skel-card {
+    display: flex;
+    flex-direction: column;
+    gap: .75rem;
+    padding: .875rem .875rem .75rem;
+    border: 1px solid var(--st-line);
+    border-radius: 1rem;
+    background: var(--st-surface);
+    pointer-events: none;
+}
+.mcd-skel-head { display: flex; align-items: center; gap: .75rem; }
+.mcd-skel-lines { flex: 1; display: flex; flex-direction: column; gap: .4rem; min-width: 0; }
+.mcd-skel-chips { display: flex; gap: .375rem; flex-wrap: wrap; }
+.mcd-skel-foot { display: flex; align-items: center; justify-content: space-between; padding-top: .625rem; border-top: 1px dashed var(--st-line); }
+.mcd-skel-row { display: flex; align-items: center; gap: .75rem; padding: .625rem .75rem; border-radius: .625rem; }
+@media (prefers-reduced-motion: reduce) {
+    .mcd-skel, .mcd-pill.checking .mcd-dot { animation: none; }
+}
 
 /* ============================================================
    General > Models & Routing: text above its control, every select the same width,

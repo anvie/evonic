@@ -1,5 +1,7 @@
 'use strict';
 
+const { MAX_BYTES, readBoundedMedia } = require('./inbound-transfer');
+
 /** Return the text content carried by a supported inbound WhatsApp message. */
 function extractInboundText(content) {
     return content?.conversation
@@ -16,15 +18,12 @@ function extractInboundText(content) {
  * The raw media URL/key are intentionally not forwarded. Baileys owns media
  * decryption, and the Python channel receives only bytes plus bounded metadata.
  */
-async function downloadInboundDocument({ message, content, downloadMediaMessage, logger }) {
+async function downloadInboundDocument(args) {
+    const { content, maxBytes = MAX_BYTES } = args;
     const documentMessage = content?.documentMessage;
     if (!documentMessage) return null;
 
-    const buffer = await downloadMediaMessage(message, 'buffer', {}, { logger });
-    if (!Buffer.isBuffer(buffer)) {
-        throw new TypeError('Baileys document download did not return a buffer');
-    }
-
+    const buffer = await readBoundedMedia(args, documentMessage, maxBytes);
     return {
         base64: buffer.toString('base64'),
         mimetype: documentMessage.mimetype || 'application/octet-stream',

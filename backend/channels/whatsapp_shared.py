@@ -32,8 +32,12 @@ class SharedWhatsAppChannel(WhatsAppChannel):
     def get_channel_type() -> str:
         return 'whatsapp_shared'
 
+    def _media_agent(self, sender, is_group, jid, alt_sender):
+        return self._resolve_agent(sender, is_group, jid, alt_sender, record_unmatched=False)
+
     def _resolve_agent(self, sender: str, is_group: bool, jid: str,
-                       alt_sender: str = '', payload: Optional[dict] = None) -> Optional[str]:
+                       alt_sender: str = '', payload: Optional[dict] = None, *,
+                       record_unmatched: bool = True) -> Optional[str]:
         from models.db import db
         # Read routes fresh from the DB so admin edits apply without restart
         # (config PUTs do not restart running channels).
@@ -47,7 +51,7 @@ class SharedWhatsAppChannel(WhatsAppChannel):
             agent_id = _lookup_route(routes, sender, alt_sender)
         if not agent_id:
             # Unrestricted mode accepts only unmatched direct messages. Groups
-            # remain route-only so their mention/reply security is unchanged.
+            # still require a route regardless of the mention/reply setting.
             if not is_group and config.get('access_mode', 'assigned_only') == 'unrestricted':
                 agent_id = config.get('default_agent_id') or None
                 # A malformed runtime config fails closed and must not fall
@@ -69,6 +73,8 @@ class SharedWhatsAppChannel(WhatsAppChannel):
                         agent_id, self.channel_id)
                     return None
                 return agent_id
+            if not record_unmatched:
+                return None
             # DIAGNOSTIC: show the active channel_id and its actual route keys
             # so a route-on-the-wrong-channel (or unsaved route) is obvious.
             _logger.info(

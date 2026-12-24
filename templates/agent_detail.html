@@ -141,8 +141,8 @@ html.dark .chat-composer#chat-composer.is-bash .chat-icon-btn { border-color: rg
     body[data-agent-tab]:not([data-agent-tab="chat"]) #agent-page-root { padding-top: .5rem; }
     #agent-tab-area { position: relative; }
     #agent-tab-area > .mfb-blur { display: none; }
-    body[data-agent-tab]:not([data-agent-tab="chat"]) #agent-tab-area > .mfb-blur { display: block; top: -.5rem; left: -.5rem; right: -.5rem; bottom: auto; height: calc(3.25rem + 2rem); z-index: 19; }
-    body[data-agent-tab]:not([data-agent-tab="chat"]) #mobile-floating-bar { display: flex; position: absolute; top: 0; left: 0; right: 0; z-index: 20; gap: .5rem; align-items: stretch; margin: 0; }
+    body[data-agent-tab]:not([data-agent-tab="chat"]) #agent-tab-area > .mfb-blur { display: block; top: -.5rem; left: -.5rem; right: -.5rem; bottom: auto; height: calc(3.25rem + 2rem); z-index: 46; }
+    body[data-agent-tab]:not([data-agent-tab="chat"]) #mobile-floating-bar { display: flex; position: absolute; top: 0; left: 0; right: 0; z-index: 48; gap: .5rem; align-items: stretch; margin: 0; }
     /* reserve room so the first card starts below the bar, then scrolls under it */
     body[data-agent-tab]:not([data-agent-tab="chat"]) #agent-tab-area > .tab-content { padding-top: calc(3.25rem + .75rem); }
     /* Knowledge graph fills the whole tab (so it can pass under the glass bar), but its search / filters / buttons are absolutely
@@ -772,11 +772,11 @@ html.dark .wp-notice { border-color: rgb(245 158 11 / .35); background: rgb(66 4
     -webkit-mask-image: linear-gradient(var(--dir), #000 0%, transparent 40%); mask-image: linear-gradient(var(--dir), #000 0%, transparent 40%); }
 /* Pure blur (no tint): only extent/position of each variant */
 /* full-width blur zone behind the floating header card */
-#chat-panel > .pblur-top { top: 0; bottom: auto; height: calc(var(--chat-header-h) + 2.5rem); z-index: 19; }
+#chat-panel > .pblur-top { top: 0; bottom: auto; height: calc(var(--chat-header-h) + 2.5rem); z-index: 34; }
 .pblur-bottom { top: -1.75rem; bottom: 0; }
 /* Floating header: no bar of its own — only the progressive blur behind its content */
 /* inset (1rem) and radius (1.75rem -> pill) match the compact composer so both floating cards line up */
-#chat-panel-header { position: absolute; top: 1rem; left: 1rem; right: 1rem; z-index: 20; display: flex; align-items: stretch; gap: .5rem; pointer-events: none; }
+#chat-panel-header { position: absolute; top: 1rem; left: 1rem; right: 1rem; z-index: 35; display: flex; align-items: stretch; gap: .5rem; pointer-events: none; }
 #chat-panel-header > * { pointer-events: auto; }
 /* Shared glass look for the header pill and its detached circle buttons (same as the composer card) */
 .chat-header-pill, .chat-header-circle { box-sizing: border-box; border: 1px solid #e5e7eb;
@@ -971,6 +971,141 @@ html.dark .wp-pop-foot a { color: #818cf8; }
 #editor-tip > span { flex: 1 1 auto; min-width: 0; }
 #editor-tip button { cursor: pointer; }
 html.dark #editor-tip { background: rgb(129 140 248 / .14); border-bottom-color: rgb(129 140 248 / .28); color: #c7d2fe; }
+/* Mobile: refined docked bottom-sheet composer with pill input & circular actions */
+@media (max-width: 1023.98px) {
+    body[data-agent-tab="chat"] #agent-page-root { height: calc(var(--vvh, 100dvh) - var(--header-h, 56px)); }
+    #chat-composer-wrap { padding: 0; }
+    #chat-composer-wrap > .pblur-bottom { display: none; }
+    #chat-composer-wrap .wp-notice { margin: 0 .75rem .5rem; }
+    #chat-composer.chat-composer,
+    html:not(.dark) #chat-composer.chat-composer {
+        border-radius: 1.25rem 1.25rem 0 0;
+        border-left: 0;
+        border-right: 0;
+        border-bottom: 0;
+        border-top: 1px solid rgb(15 23 42 / .09);
+        background: rgb(255 255 255 / .94);
+        -webkit-backdrop-filter: blur(18px) saturate(1.35);
+        backdrop-filter: blur(18px) saturate(1.35);
+        box-shadow: 0 -8px 24px -14px rgb(15 23 42 / .14), inset 0 1px 0 rgb(255 255 255 / .8);
+        padding: .625rem .875rem max(1.375rem, calc(.75rem + env(safe-area-inset-bottom)));
+        column-gap: .5rem;
+    }
+    html.dark #chat-composer.chat-composer {
+        border-radius: 1.25rem 1.25rem 0 0;
+        border-left: 0;
+        border-right: 0;
+        border-bottom: 0;
+        border-top: 1px solid rgb(148 163 184 / .16);
+        background: rgb(15 20 36 / .92);
+        -webkit-backdrop-filter: blur(18px) saturate(1.35);
+        backdrop-filter: blur(18px) saturate(1.35);
+        box-shadow: 0 -10px 28px -14px rgb(0 0 0 / .5), inset 0 1px 0 rgb(255 255 255 / .05);
+        padding: .625rem .875rem max(1.375rem, calc(.75rem + env(safe-area-inset-bottom)));
+        column-gap: .5rem;
+    }
+    #chat-composer.chat-composer.is-expanded,
+    html:not(.dark) #chat-composer.chat-composer.is-expanded,
+    html.dark #chat-composer.chat-composer.is-expanded {
+        border-radius: 1.25rem 1.25rem 0 0;
+        padding: .75rem .875rem max(1.375rem, calc(.75rem + env(safe-area-inset-bottom)));
+    }
+    body.keyboard-open #chat-composer.chat-composer,
+    body.keyboard-open #chat-composer.chat-composer.is-expanded {
+        padding-bottom: .625rem;
+    }
+    html:not(.dark) #chat-composer.chat-composer:focus-within {
+        background: rgb(255 255 255 / .98);
+        border-top-color: rgb(99 102 241 / .28);
+        box-shadow: 0 -8px 24px -14px rgb(79 70 229 / .16), inset 0 1px 0 rgb(255 255 255 / .9);
+    }
+    html.dark #chat-composer.chat-composer:focus-within {
+        border-top-color: rgb(129 140 248 / .32);
+        box-shadow: 0 -10px 28px -14px rgb(0 0 0 / .55), inset 0 1px 0 rgb(255 255 255 / .06);
+    }
+    html:not(.dark) #chat-composer.chat-composer.is-bash {
+        border-top-color: rgb(217 97 122 / .38);
+        box-shadow: 0 -8px 24px -14px rgb(217 97 122 / .18);
+    }
+    html.dark #chat-composer.chat-composer.is-bash {
+        border-top-color: rgb(251 113 133 / .35);
+        box-shadow: 0 -10px 28px -14px rgb(0 0 0 / .55);
+    }
+    /* Pill input well inside the docked bar */
+    #chat-composer.chat-composer #chat-input {
+        min-height: 2.5rem;
+        padding: .5rem .95rem;
+        border-radius: 1.25rem;
+        font-size: .9375rem;
+        line-height: 1.45rem;
+        transition: border-color .16s ease, background-color .16s ease, box-shadow .16s ease, height .14s ease;
+    }
+    html:not(.dark) #chat-composer.chat-composer #chat-input {
+        background-color: #f1f4f9 !important;
+        border: 1px solid #d5dbe6 !important;
+    }
+    html:not(.dark) #chat-composer.chat-composer #chat-input:focus {
+        background-color: #fff !important;
+        border-color: #818cf8 !important;
+        box-shadow: 0 0 0 3px rgb(99 102 241 / .14) !important;
+    }
+    html.dark #chat-composer.chat-composer #chat-input {
+        background-color: rgb(255 255 255 / .06) !important;
+        border: 1px solid rgb(148 163 184 / .18) !important;
+    }
+    html.dark #chat-composer.chat-composer #chat-input:focus {
+        background-color: rgb(255 255 255 / .085) !important;
+        border-color: rgb(129 140 248 / .62) !important;
+        box-shadow: 0 0 0 3px rgb(99 102 241 / .18) !important;
+    }
+    html:not(.dark) #chat-composer.chat-composer.is-bash #chat-input {
+        background-color: rgb(251 113 133 / .08) !important;
+        border-color: rgb(217 97 122 / .35) !important;
+    }
+    html.dark #chat-composer.chat-composer.is-bash #chat-input {
+        background-color: rgb(251 113 133 / .10) !important;
+        border-color: rgb(251 113 133 / .32) !important;
+    }
+    #chat-composer.chat-composer.is-expanded #chat-input {
+        border-radius: 1rem;
+        padding: .625rem .875rem;
+        margin-bottom: .5rem;
+    }
+    /* Circular attach / bash button matching the header circle aesthetic */
+    #chat-composer.chat-composer .chat-icon-btn {
+        width: 2.5rem;
+        height: 2.5rem;
+        border-radius: 9999px;
+    }
+    html:not(.dark) #chat-composer.chat-composer .chat-icon-btn {
+        background: #f1f4f9;
+        border-color: #d5dbe6;
+        color: #4b5563;
+    }
+    html.dark #chat-composer.chat-composer .chat-icon-btn {
+        background: rgb(255 255 255 / .06);
+        border-color: rgb(148 163 184 / .18);
+        color: #cbd5e1;
+    }
+    /* Circular send button with refined elevation */
+    #chat-composer.chat-composer .chat-send-pill {
+        width: 2.5rem;
+        min-width: 2.5rem;
+        height: 2.5rem;
+        padding: 0;
+        border-radius: 9999px;
+        box-shadow: 0 4px 12px -4px rgb(79 70 229 / .48);
+    }
+    #chat-composer.chat-composer .chat-send-pill svg {
+        width: 18px;
+        height: 18px;
+    }
+    #chat-composer #editor-tip {
+        margin: -.75rem -.875rem .5rem -.875rem;
+        padding: .5rem .875rem;
+        border-radius: 1.125rem 1.125rem 0 0;
+    }
+}
 /* Soft entrance for things that pop in above/inside the composer (no abrupt jumps) */
 @keyframes chatPopIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 .chat-anim-in:not(.hidden) { animation: chatPopIn .18s ease-out; }
@@ -1365,9 +1500,14 @@ html.dark #tab-general { --gs-line: rgb(148 163 184 / .22); --gs-surface: rgb(14
 #tab-general .gcard label.flex.items-center.gap-3.cursor-pointer > div > span { display: block; font-size: 1rem; font-weight: 600; color: var(--gs-title); }
 #tab-general .gcard label.flex.items-center.gap-3.cursor-pointer > div > p { margin: .25rem 0 0; font-size: .875rem; line-height: 1.6; color: var(--gs-text); }
 
-/* Settings search (only inside the Settings tab) + keep the page above the tab-area blur band */
-#tab-general > * { position: relative; z-index: 20; }
-#tab-general .gs-search { position: sticky; top: 0; z-index: 40; width: 100%; max-width: none; margin: 0 0 .75rem; padding: .5rem 0 .75rem; background: var(--bg-page, #0a0f1c); }
+/* Settings search (only inside the Settings tab) */
+#tab-general > * { position: relative; z-index: 1; }
+#tab-general .gs-search { position: sticky; top: 0; z-index: 47; width: 100%; max-width: none; margin: 0 0 .75rem; padding: .5rem 0 .75rem; background: var(--bg-page, #0a0f1c); }
+@media (max-width: 1023.98px) {
+    /* On mobile, stick right beneath #mobile-floating-bar (z-index 48) and mask the strip above it so scrolled cards never peek through */
+    #tab-general .gs-search { top: calc(3.25rem + .25rem); z-index: 47; }
+    #tab-general .gs-search::before { content: ""; position: absolute; left: 0; right: 0; bottom: 100%; height: 5rem; background: var(--bg-page, #0a0f1c); pointer-events: none; }
+}
 /* the tinted blur strip that sits behind the old floating tab header is not needed on Settings and showed up as a stray band behind the page title */
 #agent-tab-area:has(#tab-general:not(.hidden)) > .mfb-blur { display: none !important; }
 #tab-general .gs-search-ico { position: absolute; left: 1rem; top: 1.75rem; width: 1rem; height: 1rem; transform: translateY(-50%); color: #94a3b8; pointer-events: none; }
@@ -1679,7 +1819,7 @@ html.dark #tab-general { --gs-line: rgb(148 163 184 / .22); --gs-surface: rgb(14
                     {{ toggle_widget(id='agent-attachments', checked=agent.attachments_enabled) }}
                     <div>
                         <span class="text-gray-600 dark:text-gray-300 text-sm font-medium">Attachments (Files)</span>
-                        <p class="text-xs text-gray-400 mt-0.5">Allow agent to receive non-image files (PDF, audio, video, etc.) from channels. Files are stored for 7 days and read on demand via the <code>read_attachment</code> tool.</p>
+                        <p class="text-xs text-gray-400 mt-0.5">Allow the agent to receive files from channels and read them with <code>read_attachment</code>. Retention defaults to 7 days. Configure WhatsApp limits in WhatsApp Safe Delivery.</p>
                     </div>
                 </label>
                 <div class="mt-2 flex items-center gap-2">
@@ -3238,6 +3378,15 @@ html.dark #tab-general { --gs-line: rgb(148 163 184 / .22); --gs-surface: rgb(14
                 <div class="flex items-center gap-1.5">
                     <span id="cd-channel-status-dot" class="inline-block w-2 h-2 rounded-full"></span>
                     <span id="cd-channel-status-text" class="text-xs text-gray-400"></span>
+                </div>
+                <div id="cd-group-rule" class="hidden mt-3 pt-3 border-t border-gray-200 dark:border-gray-600">
+                    <label class="flex items-center justify-between gap-3 cursor-pointer text-sm font-medium text-gray-800 dark:text-gray-100">
+                        Require a mention or reply to the bot in groups
+                        {{ toggle_widget(id='cd-group-mention', checked=True, onchange='toggleGroupMention(this)') }}
+                    </label>
+                    <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                        When off, conversations between members <span id="cd-group-scope"></span> can trigger replies and increase token usage.
+                    </p>
                 </div>
             </div>
 
@@ -6922,6 +7071,7 @@ function _cdGetChannelConfig() {
 
 async function showChannelDetail(channelId) {
     _cdChannelId = channelId;
+    document.getElementById('cd-group-rule').classList.add('hidden');
     document.getElementById('channel-detail-modal').classList.remove('hidden');
     await _cdRefresh();
     // Auto-refresh pending approvals every 30s
@@ -6952,6 +7102,10 @@ async function _cdRefresh() {
     document.getElementById('cd-channel-type-badge').textContent = ch.type;
     document.getElementById('cd-channel-type-badge').className = `text-xs px-2 py-0.5 rounded font-medium ${badge}`;
     document.getElementById('cd-mode-toggle').checked = (mode === 'restricted');
+    document.getElementById('cd-group-rule').classList.toggle('hidden', ch.type !== 'whatsapp');
+    document.getElementById('cd-group-mention').checked = config.group_require_mention_or_reply !== false;
+    document.getElementById('cd-group-scope').textContent = mode === 'restricted'
+        ? 'in approved groups' : 'in every group this number belongs to';
     const running = ch.running;
     document.getElementById('cd-channel-status-dot').className = `inline-block w-2 h-2 rounded-full ${running ? 'bg-green-500' : 'bg-gray-300'}`;
     document.getElementById('cd-channel-status-text').textContent = running ? 'Running' : 'Stopped';
@@ -7106,6 +7260,29 @@ function copyPairCode() {
     }).catch(() => {
         showToast('Failed to copy code.', 'error');
     });
+}
+
+async function toggleGroupMention(input) {
+    const channelId = _cdChannelId;
+    const required = input.checked;
+    input.disabled = true;
+    try {
+        const res = await fetch(`/api/agents/${AGENT_ID}/channels/${channelId}`, {
+            method: 'PUT',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({config: {group_require_mention_or_reply: required}})
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) throw new Error(data.error || 'Could not save group settings.');
+        if (_cdChannelId === channelId) showToast('Group settings saved.', 'success');
+    } catch (err) {
+        if (_cdChannelId === channelId) {
+            input.checked = !required;
+            showToast(err.message, 'error');
+        }
+    } finally {
+        input.disabled = false;
+    }
 }
 
 async function toggleChannelMode(enabled) {
@@ -7733,24 +7910,80 @@ function setComposerExpanded(expanded) {
 })();
 
 // Keep the conversation pinned to the bottom when the composer grows/shrinks
-// (multi-line input, attachment previews, editor tip).
+// (multi-line input, attachment previews, editor tip) and when the mobile keyboard opens.
 (function initComposerStickToBottom() {
     const wrap = document.getElementById('chat-composer-wrap');
     const msgs = document.getElementById('chat-messages');
     const panel = document.getElementById('chat-panel');
     const header = document.getElementById('chat-panel-header');
+    const input = document.getElementById('chat-input');
     if (!wrap || !msgs || !panel || typeof ResizeObserver === 'undefined') return;
     if (header) new ResizeObserver(() => panel.style.setProperty('--chat-header-h', header.offsetHeight + 'px')).observe(header);
     let atBottom = true;
     msgs.addEventListener('scroll', () => {
         atBottom = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 48;
     }, { passive: true });
-    // The composer floats over the chat: expose its height so the message list can
+    // The composer sits over the bottom of the chat: expose its height so the message list can
     // reserve matching bottom space, and stay pinned to the bottom while it resizes.
     new ResizeObserver(() => {
         panel.style.setProperty('--composer-h', wrap.offsetHeight + 'px');
         if (atBottom) msgs.scrollTop = msgs.scrollHeight;
     }).observe(wrap);
+
+    // When the message viewport shrinks (e.g. mobile keyboard opens), push messages up to stay at bottom
+    let prevMsgsH = msgs.clientHeight;
+    new ResizeObserver(() => {
+        const h = msgs.clientHeight;
+        if (h < prevMsgsH && (atBottom || document.activeElement === input)) {
+            msgs.scrollTop = msgs.scrollHeight;
+        }
+        prevMsgsH = h;
+    }).observe(msgs);
+
+    // Mobile keyboard focus + visualViewport tracking: fit chat height & scroll messages up
+    const scrollToBottomNow = (smooth) => {
+        if (smooth && typeof msgs.scrollTo === 'function') {
+            msgs.scrollTo({ top: msgs.scrollHeight, behavior: 'smooth' });
+        } else {
+            msgs.scrollTop = msgs.scrollHeight;
+        }
+    };
+
+    const syncMobileViewport = () => {
+        const vv = window.visualViewport;
+        if (!vv || window.innerWidth >= 1024) {
+            document.documentElement.style.removeProperty('--vvh');
+            document.body.classList.remove('keyboard-open');
+            return;
+        }
+        const kbOpen = (window.innerHeight - vv.height) > 120;
+        document.body.classList.toggle('keyboard-open', kbOpen);
+        if (kbOpen) {
+            document.documentElement.style.setProperty('--vvh', vv.height + 'px');
+            if (document.activeElement === input || atBottom) {
+                requestAnimationFrame(() => scrollToBottomNow(false));
+            }
+        } else {
+            document.documentElement.style.removeProperty('--vvh');
+        }
+    };
+
+    if (window.visualViewport) {
+        window.visualViewport.addEventListener('resize', syncMobileViewport, { passive: true });
+    }
+    window.addEventListener('resize', syncMobileViewport, { passive: true });
+
+    if (input) {
+        input.addEventListener('focus', () => {
+            if (window.innerWidth >= 1024) return;
+            scrollToBottomNow(true);
+            setTimeout(() => { if (document.activeElement === input) { syncMobileViewport(); scrollToBottomNow(false); } }, 120);
+            setTimeout(() => { if (document.activeElement === input) { syncMobileViewport(); scrollToBottomNow(false); } }, 320);
+        });
+        input.addEventListener('blur', () => {
+            setTimeout(syncMobileViewport, 150);
+        });
+    }
 })();
 
 function loadChatCommands() {
