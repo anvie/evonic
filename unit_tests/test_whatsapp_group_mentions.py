@@ -258,6 +258,25 @@ def test_runtime_failure_warns_and_recovers(client, channel, decision, monkeypat
     channel.handle.assert_called_once()
 
 
+def test_credential_gate_warning_blames_the_group_message_not_the_provider(client, channel, decision, monkeypatch):
+    from backend.channels.registry import channel_manager
+    from backend.tools.lib.decision_runtime import DecisionRuntimeError, DecisionRuntimeErrorCode
+    monkeypatch.setattr(channel_manager, 'get_channel_instance', lambda cid: channel)
+    channel.save_rule(False)
+    decision.side_effect = DecisionRuntimeError(
+        DecisionRuntimeErrorCode.SECRET_DETECTED, 'Decision request contains a secret-like value.')
+    channel.handle_callback(MESSAGE)
+    warning = _warning(client, channel)
+    assert 'secret_detected' in warning and 'looks like a credential' in warning
+    assert 'provider connectivity' not in warning
+    assert 'stored silently' in warning
+    channel.handle.assert_not_called()
+    decision.side_effect = None
+    channel.handle_callback(MESSAGE)
+    assert not _warning(client, channel)
+    channel.handle.assert_called_once()
+
+
 def test_live_runtime_timeout_and_recovery(channel, decision_model, monkeypatch):
     from backend.tools.lib.decision_models import (
         DecisionFieldResult, DecisionResult, ProviderMetadata, TimingMetadata,

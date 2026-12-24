@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from backend.agent_decisions import BUILTIN_DECISION_SPECS, PROFILE_VERSION, WHATSAPP_GROUP_REPLY
 from backend.tools.lib.decision_models import DecisionCancellation, parse_schema
 from backend.tools.lib.decision_runtime import (
-    MAX_PAYLOAD_BYTES, DecisionRuntime, DecisionRuntimeError, RuntimeRequest,
+    MAX_PAYLOAD_BYTES, DecisionRuntime, DecisionRuntimeError, DecisionRuntimeErrorCode, RuntimeRequest,
 )
 
 GROUP_REQUIRE_MENTION_OR_REPLY = 'group_require_mention_or_reply'
@@ -58,6 +58,15 @@ def add_group_reply_warning(channel, db, manager):
             channel['group_reply_warning'] = (
                 warning + ' Messages without a mention or direct reply are stored silently.'
             )
+
+
+def _failure_warning(reason):
+    # The credential gate refuses the request before any provider is contacted, so
+    # pointing at Decision Models and provider connectivity would misdirect the fix.
+    if reason == DecisionRuntimeErrorCode.SECRET_DETECTED.value:
+        return ('WhatsApp Group Reply skipped a recent group message that looks like a credential '
+                f'({reason}); no decision model was asked. A mention or a direct reply still reaches the agent.')
+    return f'WhatsApp Group Reply failed ({reason}). Check Decision Models and provider connectivity.'
 
 
 def _message(role, content):
@@ -125,7 +134,4 @@ def decide_group_reply(db, agent, session_id, current, *, before_id=None) -> Gro
         reason = exc.code.value
     except Exception:
         reason = 'runtime_error'
-    return GroupReplyDecision(
-        False, f'WhatsApp Group Reply failed ({reason}). Check Decision Models and provider connectivity.',
-        runtime_failure=True,
-    )
+    return GroupReplyDecision(False, _failure_warning(reason), runtime_failure=True)
