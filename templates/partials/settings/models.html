@@ -34,9 +34,47 @@
         </div>
     </div>
 
-    <!-- Provider-grouped models -->
-    <div id="models-list" class="mcd-list">
-        <p class="text-gray-500 text-center py-4">Loading models…</p>
+    <!-- Provider-grouped models (skeleton on initial paint, hydrated by settingsModels.load) -->
+    <div id="models-list" class="mcd-list" aria-busy="true" aria-label="Loading models">
+        {% for cards in (3, 2) %}
+        <section class="mcd-prov" aria-hidden="true">
+            <div class="mcd-prov-head">
+                <div class="mcd-prov-id">
+                    <span class="mcd-skel" style="width:2.125rem;height:2.125rem;border-radius:.6rem;"></span>
+                    <div class="mcd-skel-lines" style="width:9.5rem;">
+                        <span class="mcd-skel" style="height:.95rem;width:72%;"></span>
+                        <span class="mcd-skel" style="height:.7rem;width:54%;"></span>
+                    </div>
+                </div>
+                <div class="mcd-prov-actions">
+                    <span class="mcd-skel" style="width:6.75rem;height:2rem;border-radius:.6rem;"></span>
+                    <span class="mcd-skel" style="width:4.5rem;height:2rem;border-radius:.6rem;"></span>
+                </div>
+            </div>
+            <div class="mcd-grid">
+                {% for _ in range(cards) %}
+                <div class="mcd-skel-card">
+                    <div class="mcd-skel-head">
+                        <span class="mcd-skel" style="width:2.75rem;height:2.75rem;border-radius:.75rem;flex:none;"></span>
+                        <div class="mcd-skel-lines">
+                            <span class="mcd-skel" style="height:.95rem;width:62%;"></span>
+                            <span class="mcd-skel" style="height:.72rem;width:82%;"></span>
+                        </div>
+                    </div>
+                    <div class="mcd-skel-chips">
+                        <span class="mcd-skel" style="width:4.25rem;height:1.25rem;border-radius:9999px;"></span>
+                        <span class="mcd-skel" style="width:5.5rem;height:1.25rem;border-radius:9999px;"></span>
+                        <span class="mcd-skel" style="width:3.5rem;height:1.25rem;border-radius:9999px;"></span>
+                    </div>
+                    <div class="mcd-skel-foot">
+                        <span class="mcd-skel" style="width:4.5rem;height:.75rem;"></span>
+                        <span class="mcd-skel" style="width:3.5rem;height:.75rem;"></span>
+                    </div>
+                </div>
+                {% endfor %}
+            </div>
+        </section>
+        {% endfor %}
     </div>
 </div>
 
