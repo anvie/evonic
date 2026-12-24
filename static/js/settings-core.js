@@ -289,6 +289,7 @@ const SettingsNav = {
         "general-models-routing": { pane: "general", group: "general", label: "Models & Routing" },
         "general-agent-behavior": { pane: "general", group: "general", label: "Agent Behavior" },
         "general-reliability": { pane: "general", group: "general", label: "Reliability & Concurrency" },
+        "general-attachment-protection": { pane: "general", group: "general", label: "Attachment Protection" },
         "general-whatsapp-safe-delivery": { pane: "general", group: "general", label: "WhatsApp Safe Delivery" },
         "general-privacy": { pane: "general", group: "general", label: "Privacy & Access" },
         "decision-profiles": { pane: "decision-models", group: "decision-models", label: "Profiles" },

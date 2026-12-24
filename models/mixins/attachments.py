@@ -97,7 +97,7 @@ class AttachmentsMixin:
             ).fetchone()[0]
 
     def cleanup_expired_attachments(self, max_age_days: int = 7, *,
-                                    whatsapp_days: Optional[int] = None) -> Tuple[int, int]:
+                                    channel_days: Optional[int] = None) -> Tuple[int, int]:
         """Bulk delete attachments older than max_age_days.
 
         Returns a (deleted_count, freed_bytes) tuple. File-removal failures are
@@ -106,8 +106,8 @@ class AttachmentsMixin:
         """
         if max_age_days is None or max_age_days < 0:
             max_age_days = 7
-        if whatsapp_days is None:
-            whatsapp_days = max_age_days
+        if channel_days is None:
+            channel_days = max_age_days
         deleted = 0
         freed = 0
         with self._connect() as conn:
@@ -115,9 +115,9 @@ class AttachmentsMixin:
             cursor = conn.cursor()
             cursor.execute(
                 "SELECT id, file_path, size_bytes FROM attachments "
-                "WHERE created_at < CASE WHEN channel_type IN ('whatsapp', 'whatsapp_shared') "
+                "WHERE created_at < CASE WHEN channel_type IN ('whatsapp', 'whatsapp_shared', 'telegram', 'discord') "
                 "THEN datetime('now', ?) ELSE datetime('now', ?) END",
-                (f"-{int(whatsapp_days)} days", f"-{int(max_age_days)} days"),
+                (f"-{int(channel_days)} days", f"-{int(max_age_days)} days"),
             )
             rows = [dict(r) for r in cursor.fetchall()]
         for row in rows:

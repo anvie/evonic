@@ -9,7 +9,7 @@ import pytest
 
 from app import app
 from backend.channels.whatsapp import WhatsAppChannel, _decode_media_bytes
-from backend.channels.whatsapp_limits import MEDIA_LIMITS, MIB, media_limits
+from backend.channels.attachment_protection import MEDIA_LIMITS, MIB, media_limits
 from backend.channels.whatsapp_shared import SharedWhatsAppChannel
 from models.db import db
 
@@ -45,10 +45,11 @@ def shared(channel):
 def test_settings_defaults_validation_and_rendering(client):
     settings = client.get('/api/settings/general').get_json()
     assert {k: settings[k] for k in MEDIA_LIMITS} == {
-        'whatsapp_media_document_mb': 20, 'whatsapp_media_audio_mb': 20,
-        'whatsapp_media_video_mb': 20, 'whatsapp_media_image_mb': 10,
-        'whatsapp_media_quota_mb': 1024, 'whatsapp_media_reserve_mb': 2048,
-        'whatsapp_media_retention_days': 7, 'whatsapp_media_concurrency': 2,
+        'attachment_document_mb': 20, 'attachment_audio_mb': 20,
+        'attachment_video_mb': 20, 'attachment_image_mb': 10,
+        'attachment_quota_mb': 1024, 'attachment_reserve_mb': 2048,
+        'attachment_retention_days': 7, 'attachment_concurrency': 2,
+        'attachment_message_mb': 40, 'attachment_global_concurrency': 4,
     }
     html = client.get('/system').get_data(as_text=True)
     for key in MEDIA_LIMITS:
@@ -58,13 +59,13 @@ def test_settings_defaults_validation_and_rendering(client):
     result = client.post('/api/settings/batch', json={'settings': values}).get_json()
     assert result['results'] == values
     invalid = {k: spec.maximum + 1 for k, spec in MEDIA_LIMITS.items()}
-    invalid.update(whatsapp_media_concurrency=True, whatsapp_media_audio_mb=1.5,
-                   whatsapp_media_document_mb=-1, whatsapp_media_quota_mb=0)
+    invalid.update(attachment_concurrency=True, attachment_audio_mb=1.5,
+                   attachment_document_mb=-1, attachment_quota_mb=0)
     result = client.post('/api/settings/batch', json={'settings': invalid}).get_json()
     assert len(result['errors']) == len(values)
     assert media_limits(db) == values
-    db.set_setting('whatsapp_media_concurrency', 'broken')
-    assert media_limits(db)['whatsapp_media_concurrency'] == 2
+    db.set_setting('attachment_concurrency', 'broken')
+    assert media_limits(db)['attachment_concurrency'] == 2
 
 
 def test_preflight_is_authenticated_and_picks_up_live_settings(channel, monkeypatch):
@@ -76,8 +77,8 @@ def test_preflight_is_authenticated_and_picks_up_live_settings(channel, monkeypa
     headers = {'Authorization': 'Bearer ' + channel._callback_secret}
     assert client.post(url, headers=headers, json=CHECK).get_json() == {
         'max_bytes': 20 * MIB, 'concurrency': 2}
-    db.set_setting('whatsapp_media_document_mb', '9')
-    db.set_setting('whatsapp_media_concurrency', '1')
+    db.set_setting('attachment_document_mb', '9')
+    db.set_setting('attachment_concurrency', '1')
     assert client.post(url, headers=headers, json=CHECK).get_json() == {
         'max_bytes': 9 * MIB, 'concurrency': 1}
     db.update_agent(AGENT, {'attachment_max_size_mb': 3})
@@ -108,7 +109,7 @@ def test_preflight_does_not_pair_or_capture_unknown_senders(channel, shared):
 
 def test_concurrent_channels_share_agent_quota(channel, shared):
     # Account for existing files using metadata only. Exactly four bytes remain.
-    db.set_setting('whatsapp_media_quota_mb', '1')
+    db.set_setting('attachment_quota_mb', '1')
     db.save_attachment(AGENT, 'older', 'x', 'unused', channel_type='telegram', size_bytes=MIB - 4)
     assert shared.media_preflight(CHECK)['max_bytes'] == 4
 
@@ -127,8 +128,8 @@ def test_concurrent_channels_share_agent_quota(channel, shared):
 
 
 def test_reserve_rechecked_at_write_for_all_media(channel, monkeypatch):
-    import backend.channels.whatsapp_limits as limits
-    db.set_setting('whatsapp_media_reserve_mb', '128')
+    import backend.channels.attachment_protection as limits
+    db.set_setting('attachment_reserve_mb', '128')
     usage = SimpleNamespace(free=128 * MIB + 4)
     monkeypatch.setattr(limits.shutil, 'disk_usage', lambda _: usage)
     assert channel.media_preflight(CHECK)['max_bytes'] == 4
@@ -168,11 +169,13 @@ def test_rejected_media_delivers_caption_once(channel, monkeypatch):
     assert db.attachment_usage_bytes(AGENT) == 0
 
 
-@pytest.mark.parametrize('days,age,remaining', [(2, 4, ['telegram']), (14, 9, ['whatsapp', 'whatsapp_shared'])])
-def test_nightly_retention_is_whatsapp_only(channel, days, age, remaining):
+@pytest.mark.parametrize('days,age,remaining', [
+    (2, 4, ['web']), (14, 9, ['discord', 'telegram', 'whatsapp', 'whatsapp_shared'])
+])
+def test_nightly_retention_only_applies_to_managed_channels(channel, days, age, remaining):
     from backend.scheduler import Scheduler
-    db.set_setting('whatsapp_media_retention_days', str(days))
-    kinds = ('whatsapp', 'whatsapp_shared', 'telegram')
+    db.set_setting('attachment_retention_days', str(days))
+    kinds = ('whatsapp', 'whatsapp_shared', 'telegram', 'discord', 'web')
     for kind in kinds:
         Path(kind).write_bytes(b'abc')
         db.save_attachment(AGENT, 'old', kind, kind, channel_type=kind, size_bytes=3)

@@ -12,9 +12,11 @@ import threading
 import uuid
 import requests
 from typing import Dict, Any, Optional
-from backend.channels.base import BaseChannel, strip_system_tags, unique_attachment_path
+from backend.channels.base import BaseChannel, strip_system_tags
 from backend.channels.whatsapp_dispatcher import WhatsAppOutboundDispatcher
-from backend.channels.whatsapp_limits import MIB, file_limit, media_limits, storage_available
+from backend.channels.attachment_protection import (
+    MIB, download_limit, downloads, file_limit, media_limits, save_attachment, vision_image_url,
+)
 from backend.channels.text_utils import split_message as _split_message
 
 _logger = logging.getLogger(__name__)
@@ -23,8 +25,6 @@ _bridge_logger = logging.getLogger('baileys')
 
 _BRIDGE_DIR = os.path.join(os.path.dirname(__file__), 'whatsapp-bridge')
 GROUP_REQUIRE_MENTION_OR_REPLY = 'group_require_mention_or_reply'
-# All dedicated and shared channels write on callback threads in the same app.
-_attachment_write_lock = threading.Lock()
 
 
 def _proc_info(pid: int):
@@ -245,25 +245,6 @@ def _decode_media_bytes(media: Any, max_bytes: int) -> Optional[bytes]:
             return None
 
     return data
-
-
-def _vision_image_url(image_bytes):
-    """Avoid retaining decoded image buffers during agent execution."""
-    from io import BytesIO
-    try:
-        from PIL import Image
-        with Image.open(BytesIO(image_bytes)) as image:
-            if image.width * image.height > 25_000_000:
-                _logger.warning("WhatsApp image too large for inline vision")
-                return None
-            if image.mode in ('RGBA', 'LA', 'P'):
-                image = image.convert('RGB')
-            buf = BytesIO()
-            image.save(buf, format='JPEG', quality=85)
-            return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode('ascii')
-    except Exception as exc:
-        _logger.error("WhatsApp image conversion failed: %s", exc)
-        return None
 
 
 def _human_size(size_bytes: int) -> str:
@@ -524,14 +505,17 @@ class WhatsAppChannel(BaseChannel):
             channel = db.get_channel(self.channel_id) or {}
             if (channel.get('config') or {}).get(GROUP_REQUIRE_MENTION_OR_REPLY) is not False:
                 return denied
-        cfg = db.get_agent_attachment_config(agent_id)
         limits = media_limits(db)
-        size = file_limit(limits, kind, cfg)
-        if cfg['enabled']:
-            size = min(size, storage_available(db, agent_id, limits))
-        elif kind != 'image' or not agent.get('vision_enabled'):
+        size = download_limit(db, agent_id, kind, limits, vision=agent.get('vision_enabled'))
+        if size <= 0:
             return denied
-        return {'max_bytes': max(0, size), 'concurrency': limits['whatsapp_media_concurrency']}
+        policy = {'max_bytes': size, 'concurrency': limits['attachment_concurrency']}
+        if payload.get('reserve') is True:
+            token = downloads.acquire(self.channel_id, limits, bridge=True)
+            if not token:
+                return {'max_bytes': 0, 'busy': True}
+            policy['slot'] = token
+        return policy
 
     def _request_group_approval(self, group_id: str, group_name: str) -> None:
         """Create a pending approval for an unapproved group (idempotent).
@@ -1113,7 +1097,7 @@ class WhatsAppChannel(BaseChannel):
             if image_data:
                 image_bytes = _decode_media_bytes(image_data, file_limit(limits, 'image', cfg))
                 if image_bytes and agent and agent.get('vision_enabled'):
-                    image_url = _vision_image_url(image_bytes)
+                    image_url = vision_image_url(image_bytes)
                 text = text or ('[Image]' if image_bytes else '[Image skipped]')
             elif audio_data:
                 audio_bytes = _decode_media_bytes(audio_data, file_limit(limits, 'audio', cfg))
@@ -1293,46 +1277,16 @@ class WhatsAppChannel(BaseChannel):
                                   original_filename: str,
                                   agent_id: Optional[str] = None,
                                   file_type: str = 'document') -> Optional[Dict[str, Any]]:
-        """Serialize the final budget check, file write and accounting across all WA channels."""
+        """Use the same atomic quota check as Telegram and Discord."""
         from models.db import db
         agent_id = agent_id or self.agent_id
         kind = {'photo': 'image', 'voice': 'audio'}.get(file_type, file_type)
-        size = len(document_bytes)
         try:
-            with _attachment_write_lock:
-                cfg = db.get_agent_attachment_config(agent_id)
-                limits = media_limits(db)
-                if not cfg['enabled'] or not size or size > file_limit(limits, kind, cfg):
-                    return None
-                if size > storage_available(db, agent_id, limits):
-                    _logger.warning("WhatsApp attachment skipped: storage limit for %s", agent_id)
-                    return None
-
-                safe_name = _sanitize_attachment_filename(original_filename)
-                target_dir = os.path.join('data', 'attachments', agent_id, session_id)
-                path = unique_attachment_path(target_dir, safe_name)
-                filename = os.path.basename(path)
-                original = filename if file_type in ('photo', 'voice') else safe_name
-                handle = open(path, 'xb')
-                try:
-                    with handle:
-                        handle.write(document_bytes)
-                    attachment_id = db.save_attachment(
-                        agent_id=agent_id, session_id=session_id, filename=filename,
-                        file_path=path, external_user_id=external_user_id,
-                        channel_id=self.channel_id, channel_type='whatsapp',
-                        original_filename=original, mime_type=mime_type,
-                        file_type=file_type, size_bytes=size,
-                    )
-                except Exception:
-                    os.unlink(path)
-                    raise
-            return {
-                'attachment_id': attachment_id, 'filename': filename,
-                'original_filename': original, 'mime_type': mime_type,
-                'size_bytes': size, 'is_image': mime_type.startswith('image/'),
-                'file_path': path,
-            }
+            return save_attachment(
+                db, data=document_bytes, agent_id=agent_id, session_id=session_id,
+                user_id=external_user_id, channel_id=self.channel_id, channel_type='whatsapp',
+                kind=kind, file_type=file_type, mime_type=mime_type,
+                name=_sanitize_attachment_filename(original_filename))
         except Exception:
             _logger.exception("Failed to persist WhatsApp attachment for %s", agent_id)
             return None

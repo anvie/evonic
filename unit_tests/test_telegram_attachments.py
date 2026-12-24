@@ -1,18 +1,17 @@
 """Tests for the Telegram channel attachment-ingestion path.
 
-These tests exercise helper functions directly and a slim handler harness that
-mirrors the production attachment branch without spinning up the full
+These tests call the production ingestion helpers without spinning up the full
 python-telegram-bot Application.
 """
 import os
-import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from backend.channels.telegram import (
     _detect_non_photo_attachment,
+    _ingest_non_photo_attachment,
     _human_size,
     _ingest_photo,
     _sanitize_filename,
@@ -37,20 +36,6 @@ def _make_jpeg_bytes(size=(4, 4), color=(255, 0, 0)) -> bytes:
     buf = BytesIO()
     Image.new('RGB', size, color).save(buf, format='JPEG')
     return buf.getvalue()
-
-
-class _FakePhotoTgFile:
-    """Mimics the subset of Telegram's File used by `_ingest_photo`."""
-
-    def __init__(self, body: bytes):
-        self._body = body
-
-    async def download_as_bytearray(self):
-        return bytearray(self._body)
-
-    async def download_to_drive(self, path):
-        with open(path, 'wb') as f:
-            f.write(self._body)
 
 
 def _msg_with_photo(file_id='tg_photo_1', file_size=2048):
@@ -173,83 +158,24 @@ def test_detect_non_photo_attachment_none_for_text_only():
 # Handler-branch behaviour (DB + filesystem + reply path)
 # ---------------------------------------------------------------------------
 
-class _FakeTgFile:
-    def __init__(self, body: bytes):
-        self._body = body
-
-    async def download_to_drive(self, path):
-        with open(path, 'wb') as f:
-            f.write(self._body)
-
-
 def _make_context_bot(body: bytes = b'PDF-DATA'):
-    bot = MagicMock()
-    bot.get_file = AsyncMock(return_value=_FakeTgFile(body))
-    return SimpleNamespace(bot=bot)
+    tg_file = SimpleNamespace(file_size=len(body), file_path='https://api.telegram.org/file/test')
+    return SimpleNamespace(bot=SimpleNamespace(get_file=AsyncMock(return_value=tg_file)), body=body)
 
 
 async def _run_attachment_branch(message, agent_id, session_id, user_id,
                                  channel_id, context, text=''):
-    """Mirror the inline attachment-handling branch from telegram.handle_message.
-
-    Returns a dict with side-effect observations.
-    """
-    from backend.channels.telegram import (
-        _detect_non_photo_attachment, _sanitize_filename, _human_size,
-    )
-    replied = []
-    reply_mock = AsyncMock(side_effect=lambda s: replied.append(s))
-    message.reply_text = reply_mock
-
-    IMAGE_MIMES = {'image/jpeg', 'image/png', 'image/webp'}
-    has_photo = bool(getattr(message, 'photo', None))
-    has_image_doc = (
-        getattr(message, 'document', None)
-        and getattr(message.document, 'mime_type', None) in IMAGE_MIMES
-    )
-    non_photo = None
-    if not has_image_doc:
-        non_photo = _detect_non_photo_attachment(message)
-
-    if non_photo:
-        file_id, original_filename, mime_type, size_bytes, file_type = non_photo
-        cfg = db.get_agent_attachment_config(agent_id)
-        if not cfg['enabled']:
-            await message.reply_text("Attachments are not enabled for this assistant.")
-            return {'rejected': 'gated', 'replies': replied, 'text': text}
-        max_bytes = cfg['max_size_mb'] * 1024 * 1024
-        if size_bytes and size_bytes > max_bytes:
-            await message.reply_text(f"File too large (max {cfg['max_size_mb']}MB).")
-            return {'rejected': 'oversize', 'replies': replied, 'text': text}
-        safe = _sanitize_filename(original_filename)
-        target_dir = os.path.join('data', 'attachments', agent_id, session_id)
-        os.makedirs(target_dir, exist_ok=True)
-        target_path = os.path.join(target_dir, f"{int(time.time())}_{safe}")
-        tg_file = await context.bot.get_file(file_id)
-        await tg_file.download_to_drive(target_path)
-        real_size = size_bytes or os.path.getsize(target_path)
-        attachment_id = db.save_attachment(
-            agent_id=agent_id, session_id=session_id,
-            filename=os.path.basename(target_path), file_path=target_path,
-            external_user_id=user_id, channel_id=channel_id,
-            channel_type='telegram', original_filename=original_filename,
-            mime_type=mime_type, file_type=file_type, size_bytes=real_size,
-            telegram_file_id=file_id,
-        )
-        info_line = (
-            f"[Attached: {original_filename} "
-            f"({mime_type or 'application/octet-stream'}, "
-            f"{_human_size(real_size)}) id={attachment_id} path={target_path}]"
-        )
-        text = info_line + (f"\n{text}" if text else '')
-        return {
-            'accepted': True,
-            'attachment_id': attachment_id,
-            'target_path': target_path,
-            'text': text,
-            'replies': replied,
-        }
-    return {'no_attachment': True, 'text': text, 'replies': replied}
+    message.reply_text = AsyncMock()
+    message.caption = text
+    with patch('backend.channels.attachment_protection.stream_file', return_value=context.body):
+        line, rejected = await _ingest_non_photo_attachment(
+            message, context, agent_id, session_id, user_id, channel_id, db)
+    replies = [call.args[0] for call in message.reply_text.await_args_list]
+    if rejected:
+        return {'rejected': True, 'replies': replies}
+    rows = db.list_session_attachments(session_id, agent_id)
+    return {'accepted': bool(line), 'attachment_id': rows[0]['id'],
+            'target_path': rows[0]['file_path'], 'text': line + '\n' + text}
 
 
 def _aio_run(coro):
@@ -260,7 +186,7 @@ def _aio_run(coro):
 def test_handler_branch_accepts_document(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _make_agent('tg_doc_ok', enabled=1, max_mb=5)
-    msg = _msg_with_document(file_size=1024)
+    msg = _msg_with_document(file_size=4)
     ctx = _make_context_bot(b'BODY')
     out = _aio_run(_run_attachment_branch(
         msg, agent_id='tg_doc_ok', session_id='s1',
@@ -285,7 +211,7 @@ def test_handler_branch_rejects_when_disabled(tmp_path, monkeypatch):
         msg, agent_id='tg_doc_off', session_id='s1',
         user_id='1', channel_id='tg', context=ctx, text='',
     ))
-    assert out.get('rejected') == 'gated'
+    assert out.get('rejected') is True
     assert any('not enabled' in r for r in out['replies'])
     ctx.bot.get_file.assert_not_awaited()
     # No attachment row should be persisted.
@@ -301,7 +227,7 @@ def test_handler_branch_rejects_oversize(tmp_path, monkeypatch):
         msg, agent_id='tg_doc_big', session_id='s1',
         user_id='1', channel_id='tg', context=ctx, text='',
     ))
-    assert out.get('rejected') == 'oversize'
+    assert out.get('rejected') is True
     assert any('File too large' in r for r in out['replies'])
     ctx.bot.get_file.assert_not_awaited()
     assert db.list_session_attachments('s1', 'tg_doc_big') == []
@@ -316,7 +242,7 @@ def test_handler_branch_rejects_when_disabled_alt(tmp_path, monkeypatch):
         msg, agent_id='tg_doc_nosup', session_id='s1',
         user_id='1', channel_id='tg', context=ctx, text='',
     ))
-    assert out.get('rejected') == 'gated'
+    assert out.get('rejected') is True
     ctx.bot.get_file.assert_not_awaited()
 
 
@@ -325,10 +251,9 @@ def test_handler_branch_rejects_when_disabled_alt(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _make_photo_context(body: bytes):
-    bot = MagicMock()
-    bot.get_file = AsyncMock(return_value=_FakePhotoTgFile(body))
-    return SimpleNamespace(bot=bot)
+def _make_photo_context(body, monkeypatch):
+    monkeypatch.setattr('backend.channels.attachment_protection.stream_file', AsyncMock(return_value=body))
+    return _make_context_bot(body)
 
 
 def test_photo_with_vision_and_attachments_emits_single_attached_line(
@@ -341,7 +266,7 @@ def test_photo_with_vision_and_attachments_emits_single_attached_line(
     _set_agent_vision('tg_photo_dual', 1)
     body = _make_jpeg_bytes()
     msg = _msg_with_photo(file_size=len(body))
-    ctx = _make_photo_context(body)
+    ctx = _make_photo_context(body, monkeypatch)
 
     image_url, info_line = _aio_run(_ingest_photo(
         msg, ctx, agent_id='tg_photo_dual', session_id='sP',
@@ -374,7 +299,7 @@ def test_photo_with_vision_only_emits_no_attached_line(tmp_path, monkeypatch):
     _set_agent_vision('tg_photo_vision_only', 1)
     body = _make_jpeg_bytes()
     msg = _msg_with_photo(file_size=len(body))
-    ctx = _make_photo_context(body)
+    ctx = _make_photo_context(body, monkeypatch)
 
     image_url, info_line = _aio_run(_ingest_photo(
         msg, ctx, agent_id='tg_photo_vision_only', session_id='sV',
@@ -399,7 +324,7 @@ def test_photo_with_attachments_only_emits_single_attached_line(
     _set_agent_vision('tg_photo_att_only', 0)
     body = _make_jpeg_bytes()
     msg = _msg_with_photo(file_size=len(body))
-    ctx = _make_photo_context(body)
+    ctx = _make_photo_context(body, monkeypatch)
 
     image_url, info_line = _aio_run(_ingest_photo(
         msg, ctx, agent_id='tg_photo_att_only', session_id='sA',
@@ -424,7 +349,7 @@ def test_ingest_photo_short_circuits_for_text_only_message(monkeypatch, tmp_path
         document=None, audio=None, voice=None, video=None,
         video_note=None, animation=None, sticker=None, photo=[],
     )
-    ctx = _make_photo_context(b'')
+    ctx = _make_photo_context(b'', monkeypatch)
 
     image_url, info_line = _aio_run(_ingest_photo(
         text_only_msg, ctx, agent_id='tg_text_only', session_id='sT',
