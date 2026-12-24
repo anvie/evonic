@@ -370,6 +370,7 @@ def test_bash_gate_refuses_without_executing(spy_backend):
     from backend.tools import bash
 
     res = _attach_log_monitor()
+    spy_backend.scripts.clear()  # attach-time probe, not the call under test
 
     result = bash.execute(AGENT, {'script': f'tail -5 {LOG}'})
 
@@ -382,6 +383,7 @@ def test_bash_gate_runs_unrelated_work(spy_backend):
     from backend.tools import bash
 
     _attach_log_monitor()
+    spy_backend.scripts.clear()  # attach-time probe, not the call under test
 
     result = bash.execute(AGENT, {'script': 'echo still working'})
 
@@ -394,6 +396,7 @@ def test_bash_gate_honours_the_env_kill_switch(monkeypatch, spy_backend):
 
     monkeypatch.setattr(bash, '_monitor_read_guard_enabled', lambda: False)
     _attach_log_monitor()
+    spy_backend.scripts.clear()  # attach-time probe, not the call under test
 
     result = bash.execute(AGENT, {'script': f'tail -5 {LOG}'})
 

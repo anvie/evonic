@@ -18,6 +18,7 @@ from backend import agent_factory
 from backend.agent_portability import AgentPortabilityError, export_agent, import_agent, preflight_import
 from backend.reasoning_effort import InvalidReasoningEffort, normalize_reasoning_effort
 from backend.audit_logger import audit
+from backend.channels.whatsapp_group_reply import GROUP_REQUIRE_MENTION_OR_REPLY, add_group_reply_warning
 from backend.tools import tool_registry
 from backend.tools.agent_messaging import get_agent_messaging_tool_defs
 from backend.tools.super_agent_tools import _sync_skill_tools
@@ -1425,6 +1426,7 @@ def api_list_channels(agent_id):
     for ch in channels:
         ch['running'] = channel_manager.is_running(ch['id'])
         ch['is_primary'] = ch['id'] == primary_cid
+        add_group_reply_warning(ch, db, channel_manager)
         if ch.get('type') in ('whatsapp', 'whatsapp_shared') and ch['running']:
             instance = channel_manager.get_channel_instance(ch['id'])
             if instance:
@@ -1489,6 +1491,13 @@ def api_channel_debug_listen(agent_id, channel_id):
     )
 
 
+def _whatsapp_config_error(config):
+    if not isinstance(config, dict):
+        return jsonify({'error': 'config must be an object'}), 400
+    if not isinstance(config.get(GROUP_REQUIRE_MENTION_OR_REPLY, True), bool):
+        return jsonify({'error': f'config.{GROUP_REQUIRE_MENTION_OR_REPLY} must be a boolean'}), 400
+
+
 @agents_bp.route('/api/agents/<agent_id>/channels', methods=['POST'])
 def api_create_channel(agent_id):
     if not db.get_agent(agent_id):
@@ -1497,6 +1506,12 @@ def api_create_channel(agent_id):
     data['agent_id'] = agent_id
     if not data.get('type'):
         return jsonify({'error': 'Channel type is required'}), 400
+    if data['type'] == 'whatsapp':
+        config = data.setdefault('config', {})
+        error = _whatsapp_config_error(config)
+        if error:
+            return error
+        config.setdefault(GROUP_REQUIRE_MENTION_OR_REPLY, True)
     try:
         chan_id = db.create_channel(data)
     except ValueError as e:
@@ -1515,6 +1530,17 @@ def api_create_channel(agent_id):
 @agents_bp.route('/api/agents/<agent_id>/channels/<channel_id>', methods=['PUT'])
 def api_update_channel(agent_id, channel_id):
     data = request.get_json()
+    if 'config' in data:
+        channel = db.get_channel(channel_id)
+        if not channel or channel['agent_id'] != agent_id:
+            return jsonify({'error': 'Channel not found'}), 404
+        if channel['type'] == 'whatsapp':
+            config = data['config']
+            error = _whatsapp_config_error(config)
+            if error:
+                return error
+            # The group toggle sends only its own field. Keep routes and approvals.
+            data['config'] = {**(channel.get('config') or {}), **config}
     try:
         db.update_channel(channel_id, data)
     except ValueError as e:
@@ -1759,6 +1785,15 @@ def api_whatsapp_callback(channel_id):
     if not hmac.compare_digest(auth_header, expected):
         return jsonify({'error': 'Unauthorized'}), 401
     payload = request.get_json(silent=True) or {}
+    if payload.get('event') == 'media_preflight':
+        return jsonify(instance.media_preflight(payload))
+    if payload.get('event') == 'media_release':
+        from backend.channels.attachment_protection import downloads
+        token = payload.get('slot')
+        if not isinstance(token, str):
+            return jsonify({'error': 'Invalid slot'}), 400
+        downloads.release(channel_id, token)
+        return jsonify({'ok': True})
 
     def _run_callback():
         # handle_callback runs in a daemon thread — without this wrapper any

@@ -780,6 +780,14 @@ class SchemaMixin:
                 )
             """)
 
+            # Carry forward inbound WhatsApp limits without overwriting later
+            # shared settings. Keep legacy keys for rollback to an older build.
+            cursor.execute("""
+                INSERT OR IGNORE INTO app_settings (key, value)
+                SELECT 'attachment_' || substr(key, length('whatsapp_media_') + 1), value
+                FROM app_settings WHERE key GLOB 'whatsapp_media_*'
+            """)
+
             # ==================== Decim Safety telemetry ====================
             # Sanitized comparison evidence only: never raw command text,
             # agent context (beyond the agent id), environment values, or
@@ -1631,7 +1639,22 @@ class SchemaMixin:
                     }]}, sort_keys=True, separators=(",", ":")),
                 ),
             )
-            from backend.agent_decisions import BUILTIN_DECISION_SPECS
+            from backend.agent_decisions import BUILTIN_DECISION_SPECS, WHATSAPP_GROUP_REPLY
+            group_reply = BUILTIN_DECISION_SPECS[WHATSAPP_GROUP_REPLY]
+            cursor.execute(
+                """INSERT OR IGNORE INTO decision_profiles (
+                    profile_key, display_name, description, enabled, mode,
+                    schema_version, policy_version, schema_json, primary_model_id,
+                    timeout_ms, retry_limit, minimum_confidence, sample_input_json
+                ) VALUES (?, ?, ?, 1, 'enforce', 'decision-schema/v1', '1', ?, '', 3000, 0, 0.0, ?)""",
+                (
+                    WHATSAPP_GROUP_REPLY, "WhatsApp Group Reply",
+                    "Checks the last five messages when groups accept messages without a mention or reply. "
+                    "Without a valid decision only explicit mentions and replies reach the agent.",
+                    json.dumps(group_reply.schema, sort_keys=True, separators=(",", ":")),
+                    json.dumps(group_reply.playground_preset, ensure_ascii=False),
+                ),
+            )
             # SSH guard (DMSS complement for bash/runpy): enabled from the start
             # but names no model, so it runs on the default decision models and
             # does nothing until one is available. minimum_confidence stays 0.0 on

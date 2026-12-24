@@ -483,6 +483,21 @@ class SessionContext:
     trigger_metadata: Dict[str, Any] = field(default_factory=dict)
 
 
+# A channel may defer starting a turn until it has inspected the saved burst.
+BufferGate = Callable[[SessionContext, int, int], bool]
+
+
+class _MessageTimer(threading.Timer):
+    """Debounce one session, carrying only the saved message range across resets."""
+
+    def __init__(self, delay, callback, task, gate, message_id):
+        super().__init__(delay, callback, args=(self,))
+        self.daemon = True
+        self.task = task
+        self.gate = gate
+        self.first_id = self.last_id = message_id
+
+
 class _QueueTask:
     """A unit of work for the message processing queue."""
     __slots__ = ('agent', 'ctx', 'send_via_channel', 'result', 'event')
@@ -949,7 +964,8 @@ class AgentRuntime:
         # Guarded by _buffer_lock — handle_message and request_stop may
         # concurrently create or cancel timers for the same session.
         self._buffer_timers: Dict[str, threading.Timer] = {}
-        self._buffer_lock = threading.Lock()
+        # Buffer expiry atomically checks timer ownership and marks the task queued.
+        self._buffer_lock = threading.RLock()
         self._workers: list[threading.Thread] = []
         # (agent_id, session_id) of turns cut off by the previous process; the
         # startup unreplied-chat scan resumes these even when the chat tail is
@@ -1476,7 +1492,8 @@ class AgentRuntime:
                        video_url: Optional[str] = None,
                        metadata: Optional[Dict[str, Any]] = None,
                        skip_buffer: bool = False,
-                       session_id: Optional[str] = None) -> Dict[str, Any]:
+                       session_id: Optional[str] = None,
+                       buffer_gate: Optional[BufferGate] = None) -> Dict[str, Any]:
         """Process an incoming user message. Always queued for processing.
 
         - With buffer: debounce rapid messages, queue when timer fires.
@@ -1490,6 +1507,8 @@ class AgentRuntime:
             skip_buffer: If True, bypass message buffering even if the agent has
                 message_buffer_seconds set. Used by API routes that need a synchronous
                 response (e.g. /chat/completions).
+            buffer_gate: Inspect saved messages once at buffer expiry before starting
+                a channel turn. A rejected burst stays in history without an ack.
             session_id: Existing owned session to use instead of resolving one from
                 external_user_id and channel_id.
         """
@@ -1795,6 +1814,15 @@ class AgentRuntime:
             'role': 'user',
         })
 
+        buffer_seconds = agent.get('message_buffer_seconds', DEFAULT_BUFFER_SECONDS) or 0
+        if buffer_gate is not None:
+            # Passive channel traffic must not inject into an active loop, consume
+            # an escalation or emit a busy acknowledgement before classification.
+            task = _QueueTask(agent, SessionContext(session_id, external_user_id, channel_id,
+                                                    trigger_metadata=meta), send_via_channel=True)
+            self._schedule_buffer(task, buffer_seconds, message_id, buffer_gate)
+            return {"response": None, "buffered": True, "message_id": message_id}
+
         # A plain human reply in the exact originating session resumes the
         # delegated agent that requested it. Save and emit it above for complete
         # history, then stop the originating agent from processing it as a new turn.
@@ -1951,7 +1979,6 @@ class AgentRuntime:
 
         # Message buffering: debounce rapid messages, then queue
         # Skip when skip_buffer=True (e.g. API routes need synchronous response)
-        buffer_seconds = agent.get('message_buffer_seconds', DEFAULT_BUFFER_SECONDS) or 0
         if buffer_seconds > 0 and not skip_buffer:
             _logger.info(
                 "[handle_message] agent=%s session=%s — buffering for %ss.",
@@ -1961,21 +1988,7 @@ class AgentRuntime:
                                                     session_db_agent_id=db_agent_id if is_subagent else None,
                                                     trigger_metadata=meta),
                               send_via_channel=True)
-            self._mark_task_queued(task)
-            timer = threading.Timer(buffer_seconds, self._enqueue_buffered, args=(task,))
-            timer.daemon = True
-            with self._buffer_lock:
-                if session_id in self._buffer_timers:
-                    self._buffer_timers[session_id].cancel()
-                self._buffer_timers[session_id] = timer
-            try:
-                timer.start()
-            except Exception:
-                # If start() fails, cancel the timer and remove it from the dict
-                with self._buffer_lock:
-                    self._buffer_timers.pop(session_id, None)
-                self._fail_queued_task(task, 'buffer_timer_failed')
-                raise
+            self._schedule_buffer(task, buffer_seconds, message_id)
             return {
                 "response": None, "buffered": True, "tool_trace": [], "timeline": [],
                 "message_id": message_id,
@@ -2018,18 +2031,55 @@ class AgentRuntime:
         })
         return result
 
-    def _enqueue_buffered(self, task: '_QueueTask') -> None:
-        """Queue a buffered task, cleaning up its timer even on failure."""
+    def _schedule_buffer(self, task: _QueueTask, seconds: float, message_id: int,
+                         gate: Optional[BufferGate] = None) -> None:
+        sid = task.ctx.session_id
+        with self._buffer_lock:
+            previous = self._buffer_timers.get(sid)
+            if previous:
+                previous.cancel()
+            same_channel = (isinstance(previous, _MessageTimer)
+                            and previous.task.ctx.channel_id == task.ctx.channel_id)
+            if same_channel and previous.gate is None:
+                # A live settings change must not gate an already accepted turn.
+                gate = None
+            timer = _MessageTimer(seconds, self._enqueue_buffered, task, gate, message_id)
+            if same_channel and gate is not None and previous.gate == gate:
+                # Concurrent callbacks can finish saving out of order.
+                timer.first_id = min(previous.first_id, message_id)
+                timer.last_id = max(previous.last_id, message_id)
+            if gate is None:
+                self._mark_task_queued(task)
+            self._buffer_timers[sid] = timer
+            try:
+                timer.start()
+            except Exception:
+                self._buffer_timers.pop(sid, None)
+                if gate is None:
+                    self._fail_queued_task(task, 'buffer_timer_failed')
+                raise
+
+    def _enqueue_buffered(self, timer: _MessageTimer) -> None:
+        task = timer.task
+        sid = task.ctx.session_id
+        with self._buffer_lock:
+            if self._buffer_timers.get(sid) is not timer:
+                return
         try:
+            # Never hold the runtime lock during model I/O. A reset or stop
+            # during inference supersedes this result, including a positive one.
+            accepted = timer.gate is None or timer.gate(task.ctx, timer.first_id, timer.last_id)
             with self._buffer_lock:
-                self._buffer_timers.pop(task.ctx.session_id, None)
+                if self._buffer_timers.get(sid) is not timer:
+                    return
+                self._buffer_timers.pop(sid)
+                if accepted:
+                    self._put_task(task, already_queued=timer.gate is None)
         except Exception:
-            pass  # Timer may already be gone; the context manager handles cleanup
-        try:
-            self._put_task(task, already_queued=True)
-        except Exception:
-            _logger.error("Failed to enqueue buffered task for session %s: %s",
-                          task.ctx.session_id, traceback.format_exc())
+            with self._buffer_lock:
+                if self._buffer_timers.get(sid) is timer:
+                    self._buffer_timers.pop(sid)
+            _logger.exception("Failed to enqueue buffered task for session %s", sid)
 
     def _process_and_respond(self, agent: dict, ctx: SessionContext) -> dict:
         """Build messages from DB, call LLM, trigger summarization, return response.

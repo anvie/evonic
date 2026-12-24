@@ -88,7 +88,16 @@ class AttachmentsMixin:
             conn.commit()
             return cursor.rowcount > 0
 
-    def cleanup_expired_attachments(self, max_age_days: int = 7) -> Tuple[int, int]:
+    def attachment_usage_bytes(self, agent_id: str) -> int:
+        """Total recorded storage across this agent's channels and sessions."""
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT COALESCE(SUM(size_bytes), 0) FROM attachments WHERE agent_id = ?",
+                (agent_id,),
+            ).fetchone()[0]
+
+    def cleanup_expired_attachments(self, max_age_days: int = 7, *,
+                                    channel_days: Optional[int] = None) -> Tuple[int, int]:
         """Bulk delete attachments older than max_age_days.
 
         Returns a (deleted_count, freed_bytes) tuple. File-removal failures are
@@ -97,6 +106,8 @@ class AttachmentsMixin:
         """
         if max_age_days is None or max_age_days < 0:
             max_age_days = 7
+        if channel_days is None:
+            channel_days = max_age_days
         deleted = 0
         freed = 0
         with self._connect() as conn:
@@ -104,8 +115,9 @@ class AttachmentsMixin:
             cursor = conn.cursor()
             cursor.execute(
                 "SELECT id, file_path, size_bytes FROM attachments "
-                "WHERE created_at < datetime('now', ?)",
-                (f"-{int(max_age_days)} days",),
+                "WHERE created_at < CASE WHEN channel_type IN ('whatsapp', 'whatsapp_shared', 'telegram', 'discord') "
+                "THEN datetime('now', ?) ELSE datetime('now', ?) END",
+                (f"-{int(channel_days)} days", f"-{int(max_age_days)} days"),
             )
             rows = [dict(r) for r in cursor.fetchall()]
         for row in rows:
@@ -117,6 +129,8 @@ class AttachmentsMixin:
                         freed += int(row.get('size_bytes') or 0)
                 except OSError as e:
                     logger.warning("Failed to remove expired attachment file %s: %s", path, e)
+                    # Keep the file accounted for and retry on the next cleanup.
+                    continue
             with self._connect() as conn:
                 cursor = conn.cursor()
                 cursor.execute("DELETE FROM attachments WHERE id = ?", (row['id'],))

@@ -229,7 +229,7 @@ def test_conversion_failure_is_reported(tmp_path, monkeypatch):
 # Telegram: voice info line carries the transcribe_audio hint
 # ---------------------------------------------------------------------------
 
-def _msg_with_voice(file_size=2048, file_id='tg_voice_hint'):
+def _msg_with_voice(file_size=3, file_id='tg_voice_hint'):
     voice = SimpleNamespace(file_id=file_id, file_size=file_size,
                             mime_type=None, file_name=None)
     return SimpleNamespace(
@@ -240,9 +240,8 @@ def _msg_with_voice(file_size=2048, file_id='tg_voice_hint'):
 
 
 class _FakeTgFile:
-    async def download_to_drive(self, path):
-        with open(path, 'wb') as f:
-            f.write(b'OGG')
+    file_size = 3
+    file_path = 'https://api.telegram.org/file/test'
 
 
 def _run(coro):
@@ -254,6 +253,7 @@ def test_telegram_voice_info_line_includes_hint(tmp_path, monkeypatch):
     from backend.channels.telegram import _ingest_non_photo_attachment
     agent_id = _make_agent('tg_voice_hint_on', audio_enabled=1)
     bot = MagicMock()
+    monkeypatch.setattr('backend.channels.attachment_protection.stream_file', AsyncMock(return_value=b'OGG'))
     bot.get_file = AsyncMock(return_value=_FakeTgFile())
     ctx = SimpleNamespace(bot=bot)
     info_line, rejected = _run(_ingest_non_photo_attachment(
@@ -268,6 +268,7 @@ def test_telegram_voice_info_line_no_hint_when_audio_disabled(tmp_path, monkeypa
     from backend.channels.telegram import _ingest_non_photo_attachment
     agent_id = _make_agent('tg_voice_hint_off', audio_enabled=0)
     bot = MagicMock()
+    monkeypatch.setattr('backend.channels.attachment_protection.stream_file', AsyncMock(return_value=b'OGG'))
     bot.get_file = AsyncMock(return_value=_FakeTgFile())
     ctx = SimpleNamespace(bot=bot)
     info_line, rejected = _run(_ingest_non_photo_attachment(
