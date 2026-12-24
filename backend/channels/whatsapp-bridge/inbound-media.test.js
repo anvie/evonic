@@ -1,5 +1,7 @@
 'use strict';
 
+const { Readable } = require('node:stream');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { downloadInboundMedia } = require('./inbound-media');
@@ -17,7 +19,7 @@ test('downloads audio and keeps its mimetype', async () => {
         message: { id: 1 },
         content: { audioMessage: { mimetype: 'audio/ogg; codecs=opus' } },
         kind: 'audio',
-        downloadMediaMessage: async () => Buffer.from('voice'),
+        downloadMediaMessage: async () => Readable.from([Buffer.from('voice')]),
     });
     assert.deepEqual(result, {
         base64: Buffer.from('voice').toString('base64'),
@@ -28,7 +30,7 @@ test('downloads audio and keeps its mimetype', async () => {
 test('falls back to a default mimetype', async () => {
     const result = await downloadInboundMedia({
         message: {}, content: { imageMessage: {} }, kind: 'image',
-        downloadMediaMessage: async () => Buffer.from('img'),
+        downloadMediaMessage: async () => Readable.from([Buffer.from('img')]),
     });
     assert.equal(result.mimetype, 'image/jpeg');
 });
@@ -44,7 +46,7 @@ test('rejects declared-oversize media without downloading', async () => {
 test('rejects oversize downloaded media', async () => {
     await assert.rejects(downloadInboundMedia({
         message: {}, content: { videoMessage: {} }, kind: 'video', maxBytes: 3,
-        downloadMediaMessage: async () => Buffer.from('toolong'),
+        downloadMediaMessage: async () => Readable.from([Buffer.from('toolong')]),
     }), RangeError);
 });
 
@@ -55,7 +57,7 @@ test('propagates download errors so the caller can flag the failure', async () =
     }), /410 gone/);
 });
 
-test('rejects a non-buffer result', async () => {
+test('rejects a non-stream result', async () => {
     await assert.rejects(downloadInboundMedia({
         message: {}, content: { imageMessage: {} }, kind: 'image',
         downloadMediaMessage: async () => 'nope',

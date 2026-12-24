@@ -1,3 +1,4 @@
+{% from 'partials/toggle.html' import toggle_widget %}
 <div>
     <div class="sc-page-head">
         <div class="min-w-0">
@@ -416,11 +417,16 @@
             var el = document.getElementById('sc-channels');
             var ch = sharedChannel.active();
             var st = ch ? sharedChannel.statusOf(ch) : null;
+            var config = (ch && ch.config) || {};
             var sig = ch ? [ch.id, ch.name, ch.running, st.status,
-                (ch.config || {}).access_mode, (ch.config || {}).default_agent_id].join('|') : 'empty';
+                config.access_mode, config.default_agent_id].join('|') : 'empty';
             if (sig === sharedChannel._chanSig) {
-                // Nothing changed — leave the DOM (and any typing) alone,
-                // but keep the QR poller alive while waiting for a scan.
+                // Refresh the independent toggle without discarding unsaved DM edits.
+                var groupToggle = document.getElementById('sc-group-mention');
+                if (groupToggle && !groupToggle.disabled) {
+                    document.getElementById('sc-group-warning').textContent = ch.group_reply_warning || '';
+                    groupToggle.checked = config.group_require_mention_or_reply !== false;
+                }
                 if (ch && st.connecting) { sharedChannel.pollQr(); }
                 return;
             }
@@ -459,7 +465,6 @@
             var trashIcon =
                 '<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24">' +
                 '<path d="M19 7l-.867 12.142A2 2 0 0 1 16.138 21H7.862a2 2 0 0 1-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v3M4 7h16"/></svg>';
-            var config = ch.config || {};
             var accessMode = config.access_mode || 'assigned_only';
             var agentOptions = '<option value="">Select an agent</option>';
             Object.keys(sharedChannel.agentsById).forEach(function(id) {
@@ -484,6 +489,12 @@
                 '<div class="flex items-center gap-2 flex-shrink-0">' + toggleBtn +
                 '<button onclick="sharedChannel.remove()" title="Delete channel" class="inline-flex items-center justify-center w-8 h-8 rounded-md border border-gray-200 dark:border-gray-600 text-gray-400 hover:text-red-600 hover:border-red-300 dark:hover:text-red-400 dark:hover:border-red-700 transition-colors">' + trashIcon + '</button>' +
                 '</div></div>' +
+                '<div class="sc-field border-t border-gray-200 dark:border-gray-700">' +
+                '<label class="sc-field-title flex items-center justify-between gap-3 cursor-pointer">' +
+                'Require a mention or reply to the bot in groups' +
+                `{{ toggle_widget(id='sc-group-mention', checked=True, onchange='sharedChannel.toggleGroupMention(this)') }}` +
+                '</label><p class="sc-field-desc">When off, WhatsApp Group Reply checks each buffered batch once, using up to five recent messages in assigned groups as context. Mentions and replies to the bot skip this check.</p>' +
+                '<p id="sc-group-warning" role="alert" class="text-xs text-amber-700 dark:text-amber-400"></p></div>' +
                 '<div class="sc-access">' +
                 '<div class="sc-field">' +
                 '<label for="sc-access-mode" class="sc-field-title">Direct message access</label>' +
@@ -504,8 +515,32 @@
                 '<p id="sc-qr-hint" class="text-xs text-gray-400 mt-3">Preparing QR code...</p>' +
                 '</div></div>';
             el.innerHTML = html;
+            document.getElementById('sc-group-warning').textContent = ch.group_reply_warning || '';
+            document.getElementById('sc-group-mention').checked = config.group_require_mention_or_reply !== false;
             if (connecting) { sharedChannel.pollQr(); }
             else if (sharedChannel._qrTimer) { clearInterval(sharedChannel._qrTimer); sharedChannel._qrTimer = null; }
+        },
+
+        toggleGroupMention: async function(input) {
+            var ch = sharedChannel.active();
+            var required = input.checked;
+            input.disabled = true;
+            try {
+                var res = await fetch('/api/shared-channels/' + ch.id, {
+                    method: 'PUT',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({group_require_mention_or_reply: required})
+                });
+                var data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.error || 'Could not save group settings.');
+                sharedChannel.showToast('Group settings saved.', 'success');
+                sharedChannel.load();
+            } catch (err) {
+                input.checked = !required;
+                sharedChannel.showToast(err.message, 'error');
+            } finally {
+                input.disabled = false;
+            }
         },
 
         saveAccess: function() {

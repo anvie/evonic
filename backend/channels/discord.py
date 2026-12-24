@@ -12,7 +12,6 @@ its own event loop on a daemon thread). Notable Discord-specific differences:
   must be enabled in the Discord Developer Portal for the bot to work.
 """
 
-import base64
 import logging
 import os
 import re
@@ -20,8 +19,8 @@ import time
 import threading
 from typing import Dict, Any, Optional, List, Tuple
 
-from backend.channels.base import BaseChannel, strip_system_tags, unique_attachment_path
-from backend.channels.text_utils import sanitize_filename as _sanitize_filename, human_size as _human_size
+from backend.channels.base import BaseChannel, strip_system_tags
+from backend.channels.attachment_protection import AttachmentSkipped, MessageBudget, ingest_file, media_limits
 
 _logger = logging.getLogger(__name__)
 
@@ -29,7 +28,6 @@ _logger = logging.getLogger(__name__)
 _DISCORD_MAX_LEN = 1900
 # Non-boosted guild upload limit. Files larger than this are rejected.
 _DISCORD_MAX_FILE_BYTES = 8 * 1024 * 1024
-# Multimodal size guards (mirror Telegram channel).
 
 # Matches a bot mention (<@id> or <@!id>) so it can be stripped from guild text.
 _MENTION_RE = re.compile(r'<@!?(\d+)>')
@@ -433,108 +431,40 @@ class DiscordChannel(BaseChannel):
         })
 
     async def _ingest_attachments(self, message, agent_id, session_id, user_id,
-                                  channel_id, db) -> Tuple[Optional[str], Optional[str],
-                                                           List[str]]:
-        """Download Discord attachments: build multimodal data URLs and persist rows.
-
-        Audio and video are attachment-only — agents use the transcribe_audio
-        and describe_video tools instead of inline multimodal input.
-
-        Returns ``(image_url, info_lines)``.
-        """
-        attachments = list(getattr(message, 'attachments', []) or [])
+                                  channel_id, db) -> Tuple[Optional[str], List[str]]:
+        """Share one byte allowance across files and keep text if any are rejected."""
+        attachments = getattr(message, 'attachments', None)
         if not attachments:
             return None, []
-
-        image_url = None
-        info_lines: List[str] = []
-
-        agent = db.get_agent(agent_id)
-        cfg = db.get_agent_attachment_config(agent_id)
-        max_bytes = cfg['max_size_mb'] * 1024 * 1024
-
+        vision = (db.get_agent(agent_id) or {}).get('vision_enabled')
+        budget = MessageBudget(media_limits(db))
+        image_url, lines = None, []
         for att in attachments:
-            content_type = (getattr(att, 'content_type', None) or '').split(';')[0].strip()
-            original_filename = getattr(att, 'filename', None) or 'file'
-            size_bytes = getattr(att, 'size', None)
-            is_image = content_type.startswith('image/')
-            is_audio = content_type.startswith('audio/')
-            is_video = content_type.startswith('video/')
+            if budget.remaining <= 0:
+                break
+            mime = (getattr(att, 'content_type', None) or 'application/octet-stream').split(';')[0].strip().lower()
+            category = mime.partition('/')[0]
+            kind = category if category in ('image', 'video', 'audio') else 'document'
 
-            # Multimodal conversion (first matching attachment of each kind wins).
+            async def resolve(item=att):
+                return item.url, None  # Discord supplies size only on the original attachment.
+
             try:
-                if is_image and agent and agent.get('vision_enabled') and image_url is None:
-                    data = await att.read()
-                    image_url = self._to_jpeg_data_url(data)
-            except Exception as e:
-                _logger.error(
-                    "Discord channel %s: failed to read attachment %s: %s",
-                    channel_id, original_filename, e, exc_info=True,
-                )
-
-            # Persist the attachment row when attachments are enabled and within size.
-            if not cfg['enabled']:
-                continue
-            if size_bytes and size_bytes > max_bytes:
-                _logger.info(
-                    "Discord channel %s: skipping attachment %s (size %s exceeds %s bytes)",
-                    channel_id, original_filename, size_bytes, max_bytes,
-                )
-                continue
-            try:
-                safe = _sanitize_filename(original_filename)
-                target_dir = os.path.join('data', 'attachments', agent_id, session_id)
-                target_path = unique_attachment_path(target_dir, safe)
-                await att.save(target_path)
-                real_size = size_bytes or (
-                    os.path.getsize(target_path) if os.path.isfile(target_path) else 0
-                )
-                file_type = (
-                    'photo' if is_image else
-                    'audio' if is_audio else
-                    'video' if is_video else 'document'
-                )
-                attachment_id = db.save_attachment(
-                    agent_id=agent_id,
-                    session_id=session_id,
-                    filename=os.path.basename(target_path),
-                    file_path=target_path,
-                    external_user_id=user_id,
-                    channel_id=channel_id,
-                    channel_type='discord',
-                    original_filename=original_filename,
-                    mime_type=content_type or 'application/octet-stream',
-                    file_type=file_type,
-                    size_bytes=real_size,
-                )
-                info_line = (
-                    f"[Attached: {original_filename} "
-                    f"({content_type or 'application/octet-stream'}, "
-                    f"{_human_size(real_size)}) id={attachment_id} path={target_path}]"
-                )
-                if is_audio and agent and agent.get('audio_enabled'):
-                    info_line += "\nUse the `transcribe_audio` tool to listen to this audio."
-                info_lines.append(info_line)
-            except Exception as e:
-                _logger.error(
-                    "Discord channel %s: failed to persist attachment %s: %s",
-                    channel_id, original_filename, e, exc_info=True,
-                )
-
-        return image_url, info_lines
-
-    @staticmethod
-    def _to_jpeg_data_url(data: bytes) -> str:
-        """Convert image bytes to a JPEG base64 data URL for vision input."""
-        from io import BytesIO
-        from PIL import Image
-        img = Image.open(BytesIO(data))
-        if img.mode in ('RGBA', 'LA', 'P'):
-            img = img.convert('RGB')
-        buf = BytesIO()
-        img.save(buf, format='JPEG', quality=85)
-        b64 = base64.b64encode(buf.getvalue()).decode('utf-8')
-        return f"data:image/jpeg;base64,{b64}"
+                image, line = await ingest_file(
+                    db, agent_id=agent_id, session_id=session_id, user_id=user_id,
+                    channel_id=channel_id, channel_type='discord', name=att.filename or 'file',
+                    mime_type=mime, kind=kind, file_type='photo' if kind == 'image' else kind,
+                    declared=getattr(att, 'size', None), resolve=resolve, budget=budget,
+                    vision=bool(vision and kind == 'image' and not image_url))
+                if image:
+                    image_url = image
+                if line:
+                    lines.append(line)
+            except AttachmentSkipped as exc:
+                _logger.info("Discord attachment skipped on %s: %s", channel_id, exc)
+            except Exception as exc:
+                _logger.warning("Discord attachment failed on %s (%s)", channel_id, type(exc).__name__)
+        return image_url, lines
 
     # ------------------------------------------------------------------- outbound
 

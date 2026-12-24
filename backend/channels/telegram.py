@@ -1,13 +1,13 @@
 """Telegram channel implementation using python-telegram-bot."""
 
-import base64
 import logging
 import os
 import re
 import time
 import threading
 from typing import Dict, Any, Optional, Tuple
-from backend.channels.base import BaseChannel, strip_system_tags, unique_attachment_path
+from backend.channels.base import BaseChannel, strip_system_tags
+from backend.channels.attachment_protection import AttachmentSkipped, ingest_file
 from backend.channels.text_utils import sanitize_filename as _sanitize_filename, human_size as _human_size
 
 _logger = logging.getLogger(__name__)
@@ -43,12 +43,13 @@ def _detect_non_photo_attachment(message) -> Optional[Tuple[str, Optional[str], 
     Returns (file_id, original_filename, mime_type, size_bytes, file_type) or None.
     """
     candidates = [
+        # Telegram also exposes animations as backward-compatible documents.
+        ('animation', getattr(message, 'animation', None)),
         ('document', getattr(message, 'document', None)),
         ('audio', getattr(message, 'audio', None)),
         ('voice', getattr(message, 'voice', None)),
         ('video', getattr(message, 'video', None)),
         ('video_note', getattr(message, 'video_note', None)),
-        ('animation', getattr(message, 'animation', None)),
         ('sticker', getattr(message, 'sticker', None)),
     ]
     for file_type, obj in candidates:
@@ -71,200 +72,69 @@ def _detect_non_photo_attachment(message) -> Optional[Tuple[str, Optional[str], 
     return None
 
 
+async def _telegram_file(context, db, agent_id, session_id, user_id, channel_id,
+                         file_id, name, mime, size, file_type, kind, vision=False):
+    async def resolve():
+        telegram_file = await context.bot.get_file(file_id)
+        return telegram_file.file_path, telegram_file.file_size
+
+    return await ingest_file(
+        db, agent_id=agent_id, session_id=session_id, user_id=user_id,
+        channel_id=channel_id, channel_type='telegram', telegram_file_id=file_id,
+        name=name, mime_type=mime or 'application/octet-stream', kind=kind,
+        file_type=file_type, declared=size, resolve=resolve, vision=vision)
+
+
 async def _ingest_non_photo_attachment(message, context, agent_id, session_id,
                                        user_id, channel_id, db):
-    """Detect, gate, download and persist a non-photo Telegram attachment.
-
-    The helper is the single owner of the non-photo branch: it inspects the
-    message exactly once, resolves the agent attachment config exactly once,
-    and on rejection it sends its own reply (mirroring legacy behaviour).
-
-    Returns a tuple ``(info_line, rejected)`` where:
-      * ``(None, False)``  — no non-photo attachment present (or it is an
-                              image-mime document routed to the photo branch);
-                              the caller continues with the photo / text flow.
-      * ``(info_line, False)`` — attachment persisted; ``info_line`` should be
-                                  prepended to the user's text.
-      * ``(None, True)`` — the message was rejected (gating, oversize, or
-                            download failure). A user-facing reply has already
-                            been sent and the caller must ``return`` early.
-    """
-    # Image-mime documents are owned by the photo / vision branch.
+    """Return the attachment marker and whether to stop handling the message."""
     if _has_image_document(message):
         return None, False
-    non_photo = _detect_non_photo_attachment(message)
-    if not non_photo:
+    attachment = _detect_non_photo_attachment(message)
+    if not attachment:
         return None, False
-
-    file_id, original_filename, mime_type, size_bytes, file_type = non_photo
-    cfg = db.get_agent_attachment_config(agent_id)
-    if not cfg['enabled']:
-        await message.reply_text(
-            "Attachments are not enabled for this assistant."
-        )
-        return None, True
-    max_bytes = cfg['max_size_mb'] * 1024 * 1024
-    if size_bytes and size_bytes > max_bytes:
-        await message.reply_text(
-            f"File too large (max {cfg['max_size_mb']}MB)."
-        )
-        return None, True
-    safe = _sanitize_filename(original_filename)
-    target_dir = os.path.join('data', 'attachments', agent_id, session_id)
+    file_id, name, mime, size, file_type = attachment
+    kind = {'voice': 'audio', 'video_note': 'video', 'animation': 'video',
+            'sticker': 'image'}.get(file_type, file_type)
     try:
-        target_path = unique_attachment_path(target_dir, safe)
-        tg_file = await context.bot.get_file(file_id)
-        await tg_file.download_to_drive(target_path)
-    except Exception as e:
-        _logger.error(
-            "Failed to download attachment %s for agent %s: %s",
-            file_id, agent_id, e, exc_info=True,
-        )
-        try:
-            await message.reply_text(
-                "Failed to download attachment. Please try again."
-            )
-        except Exception:
-            pass
-        return None, True
-    real_size = size_bytes or (
-        os.path.getsize(target_path) if os.path.isfile(target_path) else 0
-    )
-    attachment_id = db.save_attachment(
-        agent_id=agent_id,
-        session_id=session_id,
-        filename=os.path.basename(target_path),
-        file_path=target_path,
-        external_user_id=user_id,
-        channel_id=channel_id,
-        channel_type='telegram',
-        original_filename=original_filename,
-        mime_type=mime_type,
-        file_type=file_type,
-        size_bytes=real_size,
-        telegram_file_id=file_id,
-    )
-    info_line = (
-        f"[Attached: {original_filename} "
-        f"({mime_type or 'application/octet-stream'}, "
-        f"{_human_size(real_size)}) "
-        f"id={attachment_id} path={target_path}]"
-    )
-    if file_type in ('voice', 'audio'):
-        agent = db.get_agent(agent_id)
-        if agent and agent.get('audio_enabled'):
-            info_line += "\nUse the `transcribe_audio` tool to listen to this audio."
-    return info_line, False
+        _, line = await _telegram_file(context, db, agent_id, session_id, user_id,
+                                       channel_id, file_id, name, mime, size, file_type, kind)
+        return line, False
+    except AttachmentSkipped as exc:
+        reason = str(exc)
+    except Exception as exc:
+        # Transport exceptions can include the bot token in the file URL.
+        _logger.warning("Telegram attachment failed for %s (%s)", agent_id, type(exc).__name__)
+        reason = 'Failed to download attachment. Please try again.'
+    if getattr(message, 'caption', None):
+        return None, False
+    await message.reply_text(reason)
+    return None, True
 
 
-async def _ingest_photo(message, context, agent_id, session_id, user_id,
-                        channel_id, db):
-    """Handle photo / image-document messages: vision conversion + optional persist.
-
-    The helper is the single owner of the photo branch: it derives
-    ``photo_file_id`` / ``photo_size`` / ``photo_bytes_for_attachment`` exactly
-    once and never relies on state set by another branch.
-
-    Returns ``(image_url, info_line)``: either or both may be ``None``.
-      * ``image_url`` is a ``data:`` URL when the agent has vision enabled and
-        the photo was successfully decoded; ``None`` otherwise.
-      * ``info_line`` is the ``[Attached: …]`` line emitted exactly when the
-        photo was also persisted as an attachment row. This is the single
-        composition point for the photo info-line.
-    """
-    has_photo = bool(getattr(message, 'photo', None))
-    has_image_doc = _has_image_document(message)
-    if not (has_photo or has_image_doc):
-        return None, None
-
-    # Derive photo identifiers exactly once.
-    if has_photo:
-        photo = message.photo[-1]
-        photo_file_id = photo.file_id
-        photo_size = getattr(photo, 'file_size', None)
-        photo_mime = 'image/jpeg'
-        photo_orig_name = 'photo.jpg'
-        photo_file_type = 'photo'
+async def _ingest_photo(message, context, agent_id, session_id, user_id, channel_id, db):
+    """Fetch images only once, including documents sent as photos."""
+    if getattr(message, 'photo', None):
+        item = message.photo[-1]
+        name, mime, file_type = 'photo.jpg', 'image/jpeg', 'photo'
+    elif _has_image_document(message):
+        item = message.document
+        name, mime, file_type = item.file_name or 'image.jpg', item.mime_type, 'document'
     else:
-        doc = message.document
-        photo_file_id = doc.file_id
-        photo_size = getattr(doc, 'file_size', None)
-        photo_mime = doc.mime_type or 'image/jpeg'
-        photo_orig_name = doc.file_name or 'image.jpg'
-        photo_file_type = 'document'
-
-    image_url = None
-    photo_bytes_for_attachment = None
-
-    agent = db.get_agent(agent_id)
-    if agent and agent.get('vision_enabled'):
-        file = await context.bot.get_file(photo_file_id)
-        img_bytes = await file.download_as_bytearray()
-        photo_bytes_for_attachment = bytes(img_bytes)
-        # Convert to JPEG for consistent LLM input.
-        from io import BytesIO
-        from PIL import Image
-        img = Image.open(BytesIO(photo_bytes_for_attachment))
-        if img.mode in ('RGBA', 'LA', 'P'):
-            img = img.convert('RGB')
-        buf = BytesIO()
-        img.save(buf, format='JPEG', quality=85)
-        b64 = base64.b64encode(buf.getvalue()).decode('utf-8')
-        image_url = f"data:image/jpeg;base64,{b64}"
-
-    info_line = None
-    cfg = db.get_agent_attachment_config(agent_id)
-    if cfg['enabled']:
-        try:
-            max_bytes = cfg['max_size_mb'] * 1024 * 1024
-            if photo_size and photo_size > max_bytes:
-                _logger.info(
-                    "Skipping photo attachment row for agent %s: "
-                    "size %s exceeds %s bytes",
-                    agent_id, photo_size, max_bytes,
-                )
-            else:
-                safe = _sanitize_filename(photo_orig_name)
-                target_dir = os.path.join(
-                    'data', 'attachments', agent_id, session_id
-                )
-                target_path = unique_attachment_path(target_dir, safe)
-                if photo_bytes_for_attachment is not None:
-                    with open(target_path, 'wb') as f:
-                        f.write(photo_bytes_for_attachment)
-                else:
-                    tg_file = await context.bot.get_file(photo_file_id)
-                    await tg_file.download_to_drive(target_path)
-                real_size = (
-                    photo_size
-                    or (os.path.getsize(target_path) if os.path.isfile(target_path) else 0)
-                )
-                attachment_id = db.save_attachment(
-                    agent_id=agent_id,
-                    session_id=session_id,
-                    filename=os.path.basename(target_path),
-                    file_path=target_path,
-                    external_user_id=user_id,
-                    channel_id=channel_id,
-                    channel_type='telegram',
-                    original_filename=photo_orig_name,
-                    mime_type=photo_mime,
-                    file_type=photo_file_type,
-                    size_bytes=real_size,
-                    telegram_file_id=photo_file_id,
-                )
-                info_line = (
-                    f"[Attached: {photo_orig_name} "
-                    f"({photo_mime}, {_human_size(real_size)}) "
-                    f"id={attachment_id} path={target_path}]"
-                )
-        except Exception as e:
-            _logger.error(
-                "Failed to persist photo attachment for agent %s: %s",
-                agent_id, e, exc_info=True,
-            )
-
-    return image_url, info_line
+        return None, None
+    vision = bool((db.get_agent(agent_id) or {}).get('vision_enabled'))
+    try:
+        return await _telegram_file(
+            context, db, agent_id, session_id, user_id, channel_id,
+            item.file_id, name, mime, getattr(item, 'file_size', None), file_type, 'image', vision)
+    except AttachmentSkipped as exc:
+        reason = str(exc)
+    except Exception as exc:
+        _logger.warning("Telegram photo failed for %s (%s)", agent_id, type(exc).__name__)
+        reason = 'Failed to download photo. Please try again.'
+    if not getattr(message, 'caption', None):
+        await message.reply_text(reason)
+    return None, None
 
 
 def _extract_name(text: str) -> str:
