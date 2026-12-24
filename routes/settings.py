@@ -9,6 +9,8 @@ from typing import Dict, Any
 from flask import Blueprint, render_template, jsonify, request, Response, stream_with_context
 
 from backend.audit_logger import audit
+from backend.channels.whatsapp import GROUP_REQUIRE_MENTION_OR_REPLY
+from backend.channels.whatsapp_limits import MEDIA_LIMITS, media_limits
 from backend import default_model_chain as _default_chain
 import config
 from models.boolean import FALSE_VALUES, TRUE_VALUES
@@ -70,7 +72,7 @@ def _decim_settings_public(settings) -> Dict[str, Any]:
 @settings_bp.route('/system')
 def settings():
     """System page - manage tests"""
-    return render_template('settings.html')
+    return render_template('settings.html', whatsapp_media_limits=MEDIA_LIMITS)
 
 
 @settings_bp.route('/system/safety')
@@ -1092,6 +1094,7 @@ def api_get_general_settings():
             os.getenv('EVOMEM_KB_ORGANIZER_NIGHTLY_TIME', '03:00'),
         ),
         # ── WhatsApp Safe Delivery (global) ──
+        **media_limits(db),
         'whatsapp_safe_delivery_enabled': db.get_setting('whatsapp_safe_delivery_enabled',
                                                          '1' if config.WHATSAPP_SAFE_DELIVERY_ENABLED else '0') == '1',
         'whatsapp_pool_window_seconds': float(db.get_setting('whatsapp_pool_window_seconds',
@@ -1284,6 +1287,18 @@ def api_batch_save():
             errors.append(f'message_wrapper_enabled: {e}')
 
     # ── WhatsApp Safe Delivery (global) ──
+    for key, spec in MEDIA_LIMITS.items():
+        if key in settings:
+            try:
+                value = spec.parse(settings[key])
+            except ValueError as exc:
+                errors.append(f'{key}: {exc}')
+                continue
+            old = db.get_setting(key, str(spec.default))
+            db.set_setting(key, str(value))
+            _audit_setting_change(key, old, value)
+            results[key] = value
+
     _whatsapp_bool_keys = ('whatsapp_safe_delivery_enabled', 'whatsapp_natural_formatting_enabled')
     for key in _whatsapp_bool_keys:
         if key in settings:
@@ -1851,6 +1866,9 @@ def api_create_shared_channel():
     from backend.channels.registry import channel_manager
     data = request.get_json() or {}
     name = (data.get('name') or 'Shared WhatsApp').strip()
+    require_mention = data.get(GROUP_REQUIRE_MENTION_OR_REPLY, True)
+    if not isinstance(require_mention, bool):
+        return jsonify({'error': f'{GROUP_REQUIRE_MENTION_OR_REPLY} must be a boolean'}), 400
     # UNIQUE(agent_id, name) treats NULLs as distinct — enforce app-side
     if any(c.get('name') == name for c in db.get_shared_channels()):
         return jsonify({'error': f"Shared channel '{name}' already exists"}), 409
@@ -1859,7 +1877,8 @@ def api_create_shared_channel():
         'type': 'whatsapp_shared',
         'name': name,
         'config': {'mode': 'open', 'access_mode': 'assigned_only',
-                   'default_agent_id': '', 'routes': {}},
+                   'default_agent_id': '', 'routes': {},
+                   GROUP_REQUIRE_MENTION_OR_REPLY: require_mention},
     })
     try:
         channel_manager.start_channel(chan_id)
@@ -1879,14 +1898,18 @@ def api_update_shared_channel(channel_id):
     if not channel:
         return jsonify({'error': 'Shared channel not found'}), 404
     data = request.get_json() or {}
-    access, error = _validate_shared_access_config(channel, data)
-    if error:
-        return error
     updates = {k: v for k, v in data.items() if k in ('name', 'enabled')}
+    changes = {}
     if 'access_mode' in data or 'default_agent_id' in data:
-        config = dict(channel.get('config') or {})
-        config.update(access)
-        updates['config'] = config
+        changes, error = _validate_shared_access_config(channel, data)
+        if error:
+            return error
+    if GROUP_REQUIRE_MENTION_OR_REPLY in data:
+        if not isinstance(data[GROUP_REQUIRE_MENTION_OR_REPLY], bool):
+            return jsonify({'error': f'{GROUP_REQUIRE_MENTION_OR_REPLY} must be a boolean'}), 400
+        changes[GROUP_REQUIRE_MENTION_OR_REPLY] = data[GROUP_REQUIRE_MENTION_OR_REPLY]
+    if changes:
+        updates['config'] = {**(channel.get('config') or {}), **changes}
     if updates:
         db.update_channel(channel_id, updates)
     if 'enabled' in data:

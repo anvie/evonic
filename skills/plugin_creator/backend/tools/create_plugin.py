@@ -121,16 +121,6 @@ def execute(agent: dict, args: dict) -> dict:
         from backend.plugin_manager import plugin_manager
         plugin_manager.reload_plugin(plugin_id)
 
-        # Register blueprint with Flask if routes were created
-        if needs_routes:
-            try:
-                from flask import current_app
-                bp = plugin_manager.get_blueprints().get(plugin_id)
-                if bp:
-                    current_app.register_blueprint(bp)
-            except RuntimeError:
-                pass  # Outside app context — routes will be active on next request after reload
-
         return {
             'status': 'success',
             'plugin_id': plugin_id,

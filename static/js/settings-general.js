@@ -128,6 +128,9 @@ window.settingsGeneral = {
         set("whatsapp-typing-speed-input", s.whatsapp_typing_chars_per_second);
         set("whatsapp-max-typing-delay-input", s.whatsapp_max_typing_delay_seconds);
         set("whatsapp-outbound-limit-input", s.whatsapp_max_outbound_per_minute);
+        document.querySelectorAll('[data-setting-key^="whatsapp_media_"]').forEach(el => {
+            set(el.id, s[el.dataset.settingKey]);
+        });
     },
 
     async _loadTwoFactorAuth() {

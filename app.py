@@ -394,8 +394,7 @@ def redirect_settings_to_system(subpath=None):
 
 # Register plugin blueprints (routes from plugins)
 from backend.plugin_manager import plugin_manager
-for plugin_id, bp in plugin_manager.get_blueprints().items():
-    app.register_blueprint(bp)
+plugin_manager.bind_flask_app(app)  # also re-registers a plugin's routes when it is reloaded
 
 # Register injection guard for tool-level prompt injection detection
 from backend.tools.injection_guard import injection_tool_guard
