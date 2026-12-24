@@ -266,9 +266,9 @@ html.dark .sess-rail-settings.active { background: rgba(129, 140, 248, 0.14); co
 .sess-panel { position: relative; flex: 1 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
     background: #fff; border: 1px solid #e5e7eb; border-radius: 1.5rem; --sess-hdr-h: 3.25rem; }
 html.dark .sess-panel { background: var(--bg-card); border-color: var(--color-gray-700, #364153); }
-.sess-panel > .pblur-top { top: 0; bottom: auto; height: calc(var(--sess-hdr-h) + 2.5rem); z-index: 19; }
+.sess-panel > .pblur-top { top: 0; bottom: auto; height: calc(var(--sess-hdr-h) + 2.5rem); z-index: 34; }
 .sess-panel:has(#chat-header.hidden) > .pblur-top { display: none; }
-.sess-hdr { position: absolute; top: 1rem; left: 1rem; right: 1rem; z-index: 20; display: flex; }
+.sess-hdr { position: absolute; top: 1rem; left: 1rem; right: 1rem; z-index: 35; display: flex; }
 .sess-hdr.hidden { display: none; }
 .sess-hdr .chat-header-pill { flex: 1 1 auto; min-width: 0; height: 3.25rem; display: flex; align-items: center; justify-content: space-between; gap: .75rem; padding: 0 1.25rem; border-radius: 1.25rem;
     box-sizing: border-box; border: 1px solid #e5e7eb; background: rgb(255 255 255 / .78); -webkit-backdrop-filter: blur(6px) saturate(1.1); backdrop-filter: blur(6px) saturate(1.1);
@@ -327,8 +327,122 @@ html.dark #tab-settings .hdr-icon-btn:hover { background: rgb(148 163 184 / .2);
 #tab-chat.chat-fullscreen { padding: 1rem; gap: 1rem; }
 
 @media (max-width: 767.98px) {
-    .sessions-page { padding: 0; }
+    .sessions-page { padding: 0; height: calc(var(--vvh, 100dvh) - var(--header-h, 56px)); }
     .sess-panel { border-radius: 0; border-width: 0; }
+}
+/* Mobile: refined docked bottom-sheet composer with pill input & circular actions */
+@media (max-width: 1023.98px) {
+    #reply-bar { padding: 0; }
+    #reply-bar > .pblur-bottom { display: none; }
+    #chat-composer.chat-composer,
+    html:not(.dark) #chat-composer.chat-composer {
+        border-radius: 1.25rem 1.25rem 0 0;
+        border-left: 0;
+        border-right: 0;
+        border-bottom: 0;
+        border-top: 1px solid rgb(15 23 42 / .09);
+        background: rgb(255 255 255 / .94);
+        -webkit-backdrop-filter: blur(18px) saturate(1.35);
+        backdrop-filter: blur(18px) saturate(1.35);
+        box-shadow: 0 -8px 24px -14px rgb(15 23 42 / .14), inset 0 1px 0 rgb(255 255 255 / .8);
+        padding: .625rem .875rem max(1.375rem, calc(.75rem + env(safe-area-inset-bottom)));
+        column-gap: .5rem;
+    }
+    html.dark #chat-composer.chat-composer {
+        border-radius: 1.25rem 1.25rem 0 0;
+        border-left: 0;
+        border-right: 0;
+        border-bottom: 0;
+        border-top: 1px solid rgb(148 163 184 / .16);
+        background: rgb(15 20 36 / .92);
+        -webkit-backdrop-filter: blur(18px) saturate(1.35);
+        backdrop-filter: blur(18px) saturate(1.35);
+        box-shadow: 0 -10px 28px -14px rgb(0 0 0 / .5), inset 0 1px 0 rgb(255 255 255 / .05);
+        padding: .625rem .875rem max(1.375rem, calc(.75rem + env(safe-area-inset-bottom)));
+        column-gap: .5rem;
+    }
+    #chat-composer.chat-composer.is-expanded,
+    html:not(.dark) #chat-composer.chat-composer.is-expanded,
+    html.dark #chat-composer.chat-composer.is-expanded {
+        border-radius: 1.25rem 1.25rem 0 0;
+        padding: .75rem .875rem max(1.375rem, calc(.75rem + env(safe-area-inset-bottom)));
+    }
+    body.keyboard-open #chat-composer.chat-composer,
+    body.keyboard-open #chat-composer.chat-composer.is-expanded {
+        padding-bottom: .625rem;
+    }
+    html:not(.dark) #chat-composer.chat-composer:focus-within {
+        background: rgb(255 255 255 / .98);
+        border-top-color: rgb(99 102 241 / .28);
+        box-shadow: 0 -8px 24px -14px rgb(79 70 229 / .16), inset 0 1px 0 rgb(255 255 255 / .9);
+    }
+    html.dark #chat-composer.chat-composer:focus-within {
+        border-top-color: rgb(129 140 248 / .32);
+        box-shadow: 0 -10px 28px -14px rgb(0 0 0 / .55), inset 0 1px 0 rgb(255 255 255 / .06);
+    }
+    #chat-composer.chat-composer #reply-input {
+        min-height: 2.5rem;
+        padding: .5rem .95rem;
+        border-radius: 1.25rem;
+        font-size: .9375rem;
+        line-height: 1.45rem;
+        transition: border-color .16s ease, background-color .16s ease, box-shadow .16s ease, height .14s ease;
+    }
+    html:not(.dark) #chat-composer.chat-composer #reply-input {
+        background-color: #f1f4f9 !important;
+        border: 1px solid #d5dbe6 !important;
+    }
+    html:not(.dark) #chat-composer.chat-composer #reply-input:focus {
+        background-color: #fff !important;
+        border-color: #818cf8 !important;
+        box-shadow: 0 0 0 3px rgb(99 102 241 / .14) !important;
+    }
+    html.dark #chat-composer.chat-composer #reply-input {
+        background-color: rgb(255 255 255 / .06) !important;
+        border: 1px solid rgb(148 163 184 / .18) !important;
+    }
+    html.dark #chat-composer.chat-composer #reply-input:focus {
+        background-color: rgb(255 255 255 / .085) !important;
+        border-color: rgb(129 140 248 / .62) !important;
+        box-shadow: 0 0 0 3px rgb(99 102 241 / .18) !important;
+    }
+    #chat-composer.chat-composer.is-expanded #reply-input {
+        border-radius: 1rem;
+        padding: .625rem .875rem;
+        margin-bottom: .5rem;
+    }
+    #chat-composer.chat-composer .chat-icon-btn {
+        width: 2.5rem;
+        height: 2.5rem;
+        border-radius: 9999px;
+    }
+    html:not(.dark) #chat-composer.chat-composer .chat-icon-btn {
+        background: #f1f4f9;
+        border-color: #d5dbe6;
+        color: #4b5563;
+    }
+    html.dark #chat-composer.chat-composer .chat-icon-btn {
+        background: rgb(255 255 255 / .06);
+        border-color: rgb(148 163 184 / .18);
+        color: #cbd5e1;
+    }
+    #chat-composer.chat-composer .chat-send-pill {
+        width: 2.5rem;
+        min-width: 2.5rem;
+        height: 2.5rem;
+        padding: 0;
+        border-radius: 9999px;
+        box-shadow: 0 4px 12px -4px rgb(79 70 229 / .48);
+    }
+    #chat-composer.chat-composer .chat-send-pill svg {
+        width: 18px;
+        height: 18px;
+    }
+    #chat-composer #editor-tip {
+        margin: -.75rem -.875rem .5rem -.875rem;
+        padding: .5rem .875rem;
+        border-radius: 1.125rem 1.125rem 0 0;
+    }
 }
 
 /* ══════════ Agent State / Session State revamp ══════════
@@ -503,8 +617,8 @@ html.dark .st-done-toggle:hover { color: #e2e8f0; }
   .sess-back svg { width: 18px; height: 18px; }
   html.dark .sess-back { background: rgb(148 163 184 / .14); color: #e2e8f0; }
 }
-/* z-index 30: the open results must cover the chat's floating header pill and composer (both z-index 20), but stay under the navbar (50) */
-#mobile-search-bar { position: relative; z-index: 30; padding: .5rem .25rem .625rem; }
+/* z-index 48: the open results must cover the chat's floating header pill and composer, while staying under the navbar (50) */
+#mobile-search-bar { position: relative; z-index: 48; padding: .5rem .25rem .625rem; }
 .msb-row { display: flex; align-items: center; gap: .5rem; }
 /* Search field: pill with a leading icon (mobile bar + desktop rail) */
 .msb-field { position: relative; display: block; flex: 1 1 auto; min-width: 0; }
@@ -2037,12 +2151,13 @@ function setComposerExpanded(expanded) {
     }).observe(card);
 })();
 
-// The composer floats over the messages: expose its height so the list reserves matching space,
-// and keep the conversation pinned to the bottom while the composer grows or shrinks.
+// The composer sits over the messages: expose its height so the list reserves matching space,
+// and keep the conversation pinned to the bottom while the composer resizes or the mobile keyboard opens.
 (function initComposerStickToBottom() {
     const bar = document.getElementById('reply-bar');
     const msgs = document.getElementById('chat-messages');
     const zone = document.getElementById('chat-drop-zone');
+    const input = document.getElementById('reply-input');
     if (!bar || !msgs || !zone || typeof ResizeObserver === 'undefined') return;
     let atBottom = true;
     msgs.addEventListener('scroll', () => {
@@ -2054,6 +2169,60 @@ function setComposerExpanded(expanded) {
     }).observe(bar);
     const hdr = document.getElementById('chat-header'), panel = document.getElementById('sess-panel');
     if (hdr && panel) new ResizeObserver(() => { if (hdr.offsetHeight) panel.style.setProperty('--sess-hdr-h', hdr.offsetHeight + 'px'); }).observe(hdr);
+
+    // Keep messages scrolled to bottom when the scroll viewport shrinks (e.g. mobile keyboard)
+    let prevMsgsH = msgs.clientHeight;
+    new ResizeObserver(() => {
+        const h = msgs.clientHeight;
+        if (h < prevMsgsH && (atBottom || document.activeElement === input)) {
+            msgs.scrollTop = msgs.scrollHeight;
+        }
+        prevMsgsH = h;
+    }).observe(msgs);
+
+    const scrollToBottomNow = (smooth) => {
+        if (smooth && typeof msgs.scrollTo === 'function') {
+            msgs.scrollTo({ top: msgs.scrollHeight, behavior: 'smooth' });
+        } else {
+            msgs.scrollTop = msgs.scrollHeight;
+        }
+    };
+
+    const syncMobileViewport = () => {
+        const vv = window.visualViewport;
+        if (!vv || window.innerWidth >= 1024) {
+            document.documentElement.style.removeProperty('--vvh');
+            document.body.classList.remove('keyboard-open');
+            return;
+        }
+        const kbOpen = (window.innerHeight - vv.height) > 120;
+        document.body.classList.toggle('keyboard-open', kbOpen);
+        if (kbOpen) {
+            document.documentElement.style.setProperty('--vvh', vv.height + 'px');
+            if (document.activeElement === input || atBottom) {
+                requestAnimationFrame(() => scrollToBottomNow(false));
+            }
+        } else {
+            document.documentElement.style.removeProperty('--vvh');
+        }
+    };
+
+    if (window.visualViewport) {
+        window.visualViewport.addEventListener('resize', syncMobileViewport, { passive: true });
+    }
+    window.addEventListener('resize', syncMobileViewport, { passive: true });
+
+    if (input) {
+        input.addEventListener('focus', () => {
+            if (window.innerWidth >= 1024) return;
+            scrollToBottomNow(true);
+            setTimeout(() => { if (document.activeElement === input) { syncMobileViewport(); scrollToBottomNow(false); } }, 120);
+            setTimeout(() => { if (document.activeElement === input) { syncMobileViewport(); scrollToBottomNow(false); } }, 320);
+        });
+        input.addEventListener('blur', () => {
+            setTimeout(syncMobileViewport, 150);
+        });
+    }
 })();
 
 // ==================== Send Reply ====================

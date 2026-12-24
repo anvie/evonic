@@ -14,6 +14,73 @@ window.settingsModels = {
     _authProviderId: null,
     _authKind: null,
     _authPollTimer: null,
+    _pendingPollTimer: null,
+    _pendingPollAttempts: 0,
+    _prefetch: null,
+
+    _startPrefetch() {
+        if (this._prefetch) return this._prefetch;
+        this._prefetch = {
+            models: ModelsCache.get(),
+            providers: apiGet("/api/providers").then((d) => d.providers || []),
+            agents: apiGet("/api/agents").then((d) => d.agents || []).catch(() => []),
+        };
+        return this._prefetch;
+    },
+
+    renderSkeleton() {
+        const modelsList = document.getElementById("models-list");
+        if (!modelsList) return;
+        modelsList.setAttribute("aria-busy", "true");
+        const card = () => `
+            <div class="mcd-skel-card">
+                <div class="mcd-skel-head">
+                    <span class="mcd-skel" style="width:2.75rem;height:2.75rem;border-radius:.75rem;flex:none;"></span>
+                    <div class="mcd-skel-lines">
+                        <span class="mcd-skel" style="height:.95rem;width:62%;"></span>
+                        <span class="mcd-skel" style="height:.72rem;width:82%;"></span>
+                    </div>
+                </div>
+                <div class="mcd-skel-chips">
+                    <span class="mcd-skel" style="width:4.25rem;height:1.25rem;border-radius:9999px;"></span>
+                    <span class="mcd-skel" style="width:5.5rem;height:1.25rem;border-radius:9999px;"></span>
+                    <span class="mcd-skel" style="width:3.5rem;height:1.25rem;border-radius:9999px;"></span>
+                </div>
+                <div class="mcd-skel-foot">
+                    <span class="mcd-skel" style="width:4.5rem;height:.75rem;"></span>
+                    <span class="mcd-skel" style="width:3.5rem;height:.75rem;"></span>
+                </div>
+            </div>`;
+        modelsList.innerHTML = [3, 2].map((n) => `
+            <section class="mcd-prov" aria-hidden="true">
+                <div class="mcd-prov-head">
+                    <div class="mcd-prov-id">
+                        <span class="mcd-skel" style="width:2.125rem;height:2.125rem;border-radius:.6rem;"></span>
+                        <div class="mcd-skel-lines" style="width:9.5rem;">
+                            <span class="mcd-skel" style="height:.95rem;width:72%;"></span>
+                            <span class="mcd-skel" style="height:.7rem;width:54%;"></span>
+                        </div>
+                    </div>
+                    <div class="mcd-prov-actions">
+                        <span class="mcd-skel" style="width:6.75rem;height:2rem;border-radius:.6rem;"></span>
+                        <span class="mcd-skel" style="width:4.5rem;height:2rem;border-radius:.6rem;"></span>
+                    </div>
+                </div>
+                <div class="mcd-grid">${Array.from({ length: n }, card).join("")}</div>
+            </section>`).join("");
+    },
+
+    _renderFetchSkeleton() {
+        const widths = ["62%", "48%", "74%", "56%", "68%", "44%"];
+        return (
+            '<div class="mcd-skel mb-3" style="height:2.375rem;border-radius:.5rem;"></div>' +
+            '<div class="space-y-1.5" aria-busy="true" aria-label="Fetching models from provider">' +
+            widths.map((w) =>
+                `<div class="mcd-skel-row"><span class="mcd-skel" style="width:1rem;height:1rem;border-radius:.25rem;flex:none;"></span><span class="mcd-skel" style="height:.875rem;width:${w};"></span></div>`
+            ).join("") +
+            "</div>"
+        );
+    },
 
     async init() {
         if (!this._menuHandlersBound) {
@@ -25,29 +92,70 @@ window.settingsModels = {
     },
 
     async load() {
+        if (!this.models.length && !this.providers.length) {
+            this.renderSkeleton();
+        }
+        const req = this._prefetch || this._startPrefetch();
+        this._prefetch = null;
         try {
-            const [modelsData, providersData, agents] = await Promise.all([
-                ModelsCache.get(),
-                apiGet("/api/providers").then((d) => d.providers || []),
-                apiGet("/api/agents").then((d) => d.agents || []).catch(() => []),
-            ]);
+            // Render as soon as models + providers arrive; don't block first paint on /api/agents
+            const [modelsData, providersData] = await Promise.all([req.models, req.providers]);
             this.models = modelsData;
-            // Usage = number of agents wired to a model (primary, fallback or vision)
-            this.usage = {};
-            for (const a of agents) {
-                for (const id of [a.model_id, a.fallback_model_id, a.vision_model_id]) {
-                    if (id) this.usage[id] = (this.usage[id] || 0) + 1;
-                }
-            }
             this.providers = providersData;
             this.render();
             this._populateProviderSelect();
+            this._schedulePendingProviderPoll();
+
+            // Hydrate agent usage counts asynchronously
+            req.agents.then((agents) => {
+                const nextUsage = {};
+                for (const a of agents) {
+                    for (const id of [a.model_id, a.fallback_model_id, a.vision_model_id]) {
+                        if (id) nextUsage[id] = (nextUsage[id] || 0) + 1;
+                    }
+                }
+                const prevKeys = Object.keys(this.usage);
+                const nextKeys = Object.keys(nextUsage);
+                const changed = prevKeys.length !== nextKeys.length ||
+                    nextKeys.some((k) => this.usage[k] !== nextUsage[k]);
+                this.usage = nextUsage;
+                if (changed) this.render();
+            }).catch(() => {});
         } catch (error) {
             console.error("Failed to load models:", error);
+            const modelsList = document.getElementById("models-list");
+            if (modelsList) {
+                modelsList.removeAttribute("aria-busy");
+                modelsList.innerHTML = '<p class="text-red-500 text-center py-4">Failed to load models.</p>';
+            }
         }
     },
 
+    _schedulePendingProviderPoll() {
+        clearTimeout(this._pendingPollTimer);
+        const hasPending = this.providers.some((p) => p.credential_pending);
+        if (!hasPending) {
+            this._pendingPollAttempts = 0;
+            return;
+        }
+        if (this._pendingPollAttempts >= 10) return;
+        this._pendingPollAttempts += 1;
+        this._pendingPollTimer = setTimeout(async () => {
+            try {
+                const d = await apiGet("/api/providers");
+                if (Array.isArray(d.providers)) {
+                    this.providers = d.providers;
+                    this.render();
+                    this._populateProviderSelect();
+                    this._schedulePendingProviderPoll();
+                }
+            } catch (_) {}
+        }, 1200);
+    },
+
     async reload() {
+        this._prefetch = null;
+        this._pendingPollAttempts = 0;
         ModelsCache.invalidate();
         await this.load();
     },
@@ -155,6 +263,7 @@ window.settingsModels = {
 
     render() {
         const modelsList = document.getElementById("models-list");
+        if (modelsList) modelsList.removeAttribute("aria-busy");
         const q = this.searchQuery.toLowerCase().trim();
 
         const byStatus = (m) =>
@@ -261,15 +370,18 @@ window.settingsModels = {
         const apiFormat = prov.api_format;
         const hasCredentialSetup = ["codex", "anthropic", "claude_cli", "agy_cli"].includes(apiFormat);
         const connected = Boolean(prov.credential_configured);
+        const pending = Boolean(prov.credential_pending);
         const kind = prov.type === "local" ? "Local" : "Remote";
 
         let status = "";
         let primary = "";
         if (hasCredentialSetup) {
-            status = connected
+            status = pending
+                ? '<span class="mcd-pill checking"><span class="mcd-dot"></span>Checking…</span>'
+                : connected
                 ? '<span class="mcd-pill ok"><span class="mcd-dot"></span>Ready</span>'
                 : '<span class="mcd-pill warn"><span class="mcd-dot"></span>Setup needed</span>';
-            if (!connected) {
+            if (!connected && !pending) {
                 primary = `<button type="button" class="mcd-btn primary" onclick="settingsModels.openCredentialSetup('${pid}')">${I.key}Set up</button>`;
             } else {
                 primary = `<button type="button" class="mcd-btn" onclick="settingsModels.fetchModels('${pid}')" title="Discover models from this provider">${I.refresh}Fetch models</button>`;
@@ -659,8 +771,7 @@ window.settingsModels = {
         const content = document.getElementById("fetch-models-content");
         document.getElementById("fetch-models-title").textContent =
             "Available Models — " + (prov ? prov.name : providerId);
-        content.innerHTML =
-            '<div class="text-center py-8"><div class="spinner" style="width:32px;height:32px;border-width:3px;"></div><p class="mt-4 text-gray-500">Fetching models from provider…</p></div>';
+        content.innerHTML = this._renderFetchSkeleton();
         openModal("fetch-models-modal");
 
         try {
@@ -1390,3 +1501,8 @@ window.settingsModels = {
         }
     },
 };
+
+// Kick off /api/models + /api/providers immediately when landing on /system#models
+if (window.location && window.location.hash.split("?", 1)[0] === "#models") {
+    window.settingsModels._startPrefetch();
+}
