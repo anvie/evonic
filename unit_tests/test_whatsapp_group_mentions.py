@@ -183,28 +183,29 @@ def test_create_default_and_validation(client, shared):
     assert create('Invalid', **{KEY: 'false'}).status_code == 400
 
 
-def test_silent_messages_remain_in_five_message_window(channel, decision):
+def test_unnamed_follow_up_keeps_assistant_in_ten_message_window(channel, decision):
     channel.save_rule(False)
     sid = db.get_or_create_session(AGENT, GROUP, channel.channel_id)
     db.add_chat_message(sid, 'user', 'too old', agent_id=AGENT)
-    db.add_chat_message(sid, 'assistant', 'How can I help?', agent_id=AGENT)
+    db.add_chat_message(sid, 'assistant', 'Laporan bulan apa?', agent_id=AGENT)
     db.add_chat_message(sid, 'system', 'internal', agent_id=AGENT)
     decision.return_value.fields[0].value = False
-    for text in ('one', 'two', 'three'):
+    skipped = [f'pesan {i}' for i in range(8)]
+    for text in skipped:
         channel.handle_callback({**MESSAGE, 'text': text})
     channel.handle.assert_not_called()
     channel.send_message.assert_not_called()
     assert not channel.last_group_decision.warning
     decision.return_value.fields[0].value = True
-    channel.handle_callback({**MESSAGE, 'text': 'Support, please help'})
+    channel.handle_callback({**MESSAGE, 'text': 'Maret saja'})
     channel.handle.assert_called_once()
     request = decision.call_args.args[0]
     assert request.profile_key == 'whatsapp.group_reply'
     assert request.input_context == {
         'agent_name': 'Support',
-        'messages': [{'role': 'assistant', 'content': 'How can I help?'}] + [
+        'messages': [{'role': 'assistant', 'content': 'Laporan bulan apa?'}] + [
             {'role': 'user', 'content': 'Budi: ' + text}
-            for text in ('one', 'two', 'three', 'Support, please help')
+            for text in [*skipped, 'Maret saja']
         ],
     }
 
@@ -296,7 +297,7 @@ def test_disabled_model_warning_clears_on_enable(client, channel, decision, monk
 
 
 @pytest.mark.parametrize('mention', ['@123', '@123 tolong cek yang tadi'])
-def test_mention_reaches_agent_with_five_skipped_messages(channel, decision, monkeypatch, mention):
+def test_mention_reaches_agent_with_ten_skipped_messages(channel, decision, monkeypatch, mention):
     from backend.agent_runtime import agent_runtime, context, llm_loop
     from models.chatlog import chatlog_manager
 
@@ -304,7 +305,7 @@ def test_mention_reaches_agent_with_five_skipped_messages(channel, decision, mon
     sid = db.get_or_create_session(AGENT, GROUP, channel.channel_id)
     chatlog_manager.evict(AGENT, sid)
     decision.return_value.fields[0].value = False
-    previous = [f'permintaan nomor {n}' for n in range(5)]
+    previous = [f'permintaan nomor {n}' for n in range(10)]
     for text in previous:
         channel.handle_callback({**MESSAGE, 'text': text})
     channel.handle.assert_not_called()
@@ -318,7 +319,7 @@ def test_mention_reaches_agent_with_five_skipped_messages(channel, decision, mon
     monkeypatch.setattr(context, 'build_tools', Mock(return_value=[]))
     channel.send_typing = Mock()
     channel.handle_callback({**MESSAGE, 'bot_mentioned': True, 'text': mention})
-    assert decision.call_count == 5
+    assert decision.call_count == 10
     queue.assert_called_once()
     task = queue.call_args.args[0]
     assert task.ctx.session_id == sid
@@ -331,7 +332,7 @@ def test_mention_reaches_agent_with_five_skipped_messages(channel, decision, mon
     with pytest.raises(ContextReady):
         agent_runtime._do_process_inner(task.agent, task.ctx)
     users = [m['content'] for m in loop.call_args.kwargs['messages'] if m['role'] == 'user']
-    assert len(users) == 6
+    assert len(users) == 11
     for content, text in zip(users, previous):
         assert 'Budi' in content and text in content
     assert ('Mentioned you' if mention == '@123' else 'tolong cek yang tadi') in users[-1]
@@ -357,7 +358,7 @@ def buffered(channel, decision, monkeypatch):
 
 def test_buffered_burst_one_decision_and_one_turn(channel, buffered):
     sid = db.get_or_create_session(AGENT, GROUP, channel.channel_id)
-    for n in range(6):
+    for n in range(11):
         db.add_chat_message(sid, 'user', f'earlier {n}', agent_id=AGENT)
     timers = []
     for i in range(10):
@@ -373,13 +374,13 @@ def test_buffered_burst_one_decision_and_one_turn(channel, buffered):
     timers[-1].function(*timers[-1].args)
     buffered.decision.assert_called_once()
     messages = buffered.decision.call_args.args[0].input_context['messages']
-    assert [m['content'] for m in messages[:-1]] == [f'earlier {i}' for i in range(1, 6)]
+    assert [m['content'] for m in messages[:-1]] == [f'earlier {i}' for i in range(1, 11)]
     assert messages[-1]['content'].splitlines() == [f'Budi: fragment {i}' for i in range(10)]
     buffered.queue.assert_called_once()
     assert buffered.queue.call_args.args[0].ctx.external_user_id == GROUP
     assert buffered.queue.call_args.args[0].send_via_channel
     assert not buffered.timers
-    assert db.get_message_count(sid, agent_id=AGENT) == 16
+    assert db.get_message_count(sid, agent_id=AGENT) == 21
     channel.send_message.assert_not_called()
 
 
@@ -490,3 +491,42 @@ def test_enabling_all_messages_keeps_an_already_buffered_mention(channel, buffer
     buffered.decision.assert_not_called()
     buffered.queue.assert_called_once()
     assert buffered.queue.call_args.kwargs['already_queued']
+
+
+@pytest.mark.parametrize('direct', ['bot_mentioned', 'quoted_is_bot'])
+def test_follow_up_sees_previous_explicit_address_without_requiring_name(channel, buffered, direct):
+    channel.handle_callback({**MESSAGE, 'text': '@123 buat ringkasan' if direct == 'bot_mentioned'
+                             else 'buat ringkasan', direct: True})
+    timer, = buffered.timers.values()
+    timer.function(*timer.args)
+    buffered.decision.assert_not_called()
+    sid = timer.task.ctx.session_id
+    db.add_chat_message(sid, 'assistant', 'Mau versi panjang atau pendek?', agent_id=AGENT)
+    channel.handle_callback({**MESSAGE, 'text': 'yang pendek saja'})
+    timer, = buffered.timers.values()
+    timer.function(*timer.args)
+    buffered.decision.assert_called_once()
+    assert buffered.decision.call_args.args[0].input_context['messages'] == [
+        {'role': 'user', 'content': 'Budi: buat ringkasan', 'addressed_to_assistant': True},
+        {'role': 'assistant', 'content': 'Mau versi panjang atau pendek?'},
+        {'role': 'user', 'content': 'Budi: yang pendek saja'},
+    ]
+
+
+def test_long_unicode_burst_preserves_ten_context_entries_under_runtime_limit(channel, buffered):
+    from backend.tools.lib.decision_runtime import DecisionRuntime
+
+    sid = db.get_or_create_session(AGENT, GROUP, channel.channel_id)
+    for i in range(10):
+        db.add_chat_message(sid, 'user', f'{i} ' + '📦' * 1200, agent_id=AGENT)
+    for _ in range(8):
+        channel.handle_callback({**MESSAGE, 'text': '📦' * 1200})
+    timer, = buffered.timers.values()
+    timer.function(*timer.args)
+    request = buffered.decision.call_args.args[0]
+    profile = db.get_decision_profile(request.profile_key)
+    invocation = DecisionRuntime(db)._invocation(request, profile)
+    messages = invocation.input_context['messages']
+    assert len(messages) == 11
+    assert all(entry['content'].startswith(str(i)) for i, entry in enumerate(messages[:-1]))
+    assert messages[-1]['content'].startswith('Budi:')

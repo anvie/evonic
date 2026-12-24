@@ -3385,7 +3385,7 @@ html.dark #tab-general { --gs-line: rgb(148 163 184 / .22); --gs-surface: rgb(14
                         {{ toggle_widget(id='cd-group-mention', checked=True, onchange='toggleGroupMention(this)') }}
                     </label>
                     <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                        When off, WhatsApp Group Reply checks each buffered batch once, using up to five recent messages <span id="cd-group-scope"></span> as context. Mentions and replies to the bot skip this check.
+                        When off, WhatsApp Group Reply checks each buffered batch once, using up to ten recent messages <span id="cd-group-scope"></span> to recognize follow-ups even without the bot’s name. Mentions and replies to the bot skip this check.
                     </p>
                     <p id="cd-group-warning" role="alert" class="mt-1 text-xs text-amber-700 dark:text-amber-400"></p>
                 </div>
