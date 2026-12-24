@@ -9,7 +9,7 @@ from typing import Dict, Any
 from flask import Blueprint, render_template, jsonify, request, Response, stream_with_context
 
 from backend.audit_logger import audit
-from backend.channels.whatsapp import GROUP_REQUIRE_MENTION_OR_REPLY
+from backend.channels.whatsapp_group_reply import GROUP_REQUIRE_MENTION_OR_REPLY, add_group_reply_warning
 from backend.channels.attachment_protection import MEDIA_LIMITS, media_limits
 from backend import default_model_chain as _default_chain
 import config
@@ -1851,6 +1851,7 @@ def api_list_shared_channels():
         ch['running'] = channel_manager.is_running(ch['id'])
         ch['bridge_status'] = None
         ch['inbox_count'] = len(db.get_inbox(ch['id']))
+        add_group_reply_warning(ch, db, channel_manager)
         if ch['running']:
             instance = channel_manager.get_channel_instance(ch['id'])
             if instance:
