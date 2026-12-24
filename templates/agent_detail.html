@@ -1679,7 +1679,7 @@ html.dark #tab-general { --gs-line: rgb(148 163 184 / .22); --gs-surface: rgb(14
                     {{ toggle_widget(id='agent-attachments', checked=agent.attachments_enabled) }}
                     <div>
                         <span class="text-gray-600 dark:text-gray-300 text-sm font-medium">Attachments (Files)</span>
-                        <p class="text-xs text-gray-400 mt-0.5">Allow agent to receive non-image files (PDF, audio, video, etc.) from channels. Files are stored for 7 days and read on demand via the <code>read_attachment</code> tool.</p>
+                        <p class="text-xs text-gray-400 mt-0.5">Allow the agent to receive files from channels and read them with <code>read_attachment</code>. Retention defaults to 7 days. Configure WhatsApp limits in WhatsApp Safe Delivery.</p>
                     </div>
                 </label>
                 <div class="mt-2 flex items-center gap-2">

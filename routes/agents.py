@@ -1784,6 +1784,8 @@ def api_whatsapp_callback(channel_id):
     if not hmac.compare_digest(auth_header, expected):
         return jsonify({'error': 'Unauthorized'}), 401
     payload = request.get_json(silent=True) or {}
+    if payload.get('event') == 'media_preflight':
+        return jsonify(instance.media_preflight(payload))
 
     def _run_callback():
         # handle_callback runs in a daemon thread — without this wrapper any
