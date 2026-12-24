@@ -434,7 +434,7 @@
         <i data-lucide="shield-check"></i>
         <h3>WhatsApp Safe Delivery</h3>
     </div>
-    <p class="setting-group-desc">Outbound pacing and incoming file limits for dedicated and shared WhatsApp numbers.</p>
+    <p class="setting-group-desc">Outbound pacing for dedicated and shared WhatsApp numbers.</p>
     <div class="setting-group-body">
         <div class="setting-row" data-search="whatsapp safe delivery outbound queue pacing suspension protection">
             <div class="setting-row-text">
@@ -539,14 +539,17 @@
             </div>
         </div>
     </div>
-    <div class="setting-group-head mt-6">
+</section>
+
+<section class="setting-group subpage" id="group-attachment-protection" data-page="general-attachment-protection">
+    <div class="setting-group-head">
         <i data-lucide="hard-drive"></i>
-        <h3>Incoming WhatsApp files</h3>
+        <h3>Attachment Protection</h3>
     </div>
-    <p class="setting-group-desc">These limits apply even when outbound pacing is off. The lower of the agent and file limits applies. Skipped files keep their captions.</p>
+    <p class="setting-group-desc">These limits apply to incoming WhatsApp, Telegram and Discord files. A lower limit on the agent still applies. Captions are kept when a file is skipped.</p>
     <div class="setting-group-body">
-        {% for key, spec in whatsapp_media_limits.items() %}
-        <div class="setting-row" data-search="whatsapp inbound media download attachment storage {{ spec.label }}">
+        {% for key, spec in attachment_limits.items() %}
+        <div class="setting-row" data-search="whatsapp telegram discord inbound media download attachment storage {{ spec.label }}">
             <div class="setting-row-text">
                 <label class="setting-row-title" for="{{ key }}">{{ spec.label }}</label>
                 <div class="setting-row-desc">{{ spec.description }} Default {{ spec.default }}. Range {{ spec.minimum }}&ndash;{{ spec.maximum }}.</div>

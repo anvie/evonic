@@ -201,12 +201,12 @@ class Scheduler:
         log.info("Started with %d jobs", len(self._scheduler.get_jobs()))
 
     def _cleanup_expired_attachments(self):
-        """Use the WhatsApp retention setting only for WhatsApp files."""
+        """Apply the channel policy without changing retention for other uploads."""
         try:
-            from backend.channels.whatsapp_limits import media_limits
+            from backend.channels.attachment_protection import media_limits
             from models.db import db
-            days = media_limits(db)['whatsapp_media_retention_days']
-            deleted, freed = db.cleanup_expired_attachments(max_age_days=7, whatsapp_days=days)
+            days = media_limits(db)['attachment_retention_days']
+            deleted, freed = db.cleanup_expired_attachments(max_age_days=7, channel_days=days)
             if deleted:
                 log.info(
                     "Attachments cleanup: deleted %d rows, freed %d bytes",

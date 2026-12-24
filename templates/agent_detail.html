@@ -1819,13 +1819,13 @@ html.dark #tab-general { --gs-line: rgb(148 163 184 / .22); --gs-surface: rgb(14
                     {{ toggle_widget(id='agent-attachments', checked=agent.attachments_enabled) }}
                     <div>
                         <span class="text-gray-600 dark:text-gray-300 text-sm font-medium">Attachments (Files)</span>
-                        <p class="text-xs text-gray-400 mt-0.5">Allow the agent to receive files from channels and read them with <code>read_attachment</code>. Retention defaults to 7 days. Configure WhatsApp limits in WhatsApp Safe Delivery.</p>
+                        <p class="text-xs text-gray-400 mt-0.5">Allow the agent to receive files from channels and read them with <code>read_attachment</code>. Retention defaults to 7 days. Configure shared limits under System Settings → Attachment Protection.</p>
                     </div>
                 </label>
                 <div class="mt-2 flex items-center gap-2">
                     <label for="agent-attachment-max-mb" class="text-xs text-gray-500 dark:text-gray-400">Max file size (MB):</label>
                     <input type="number" id="agent-attachment-max-mb" min="1" max="20" value="{{ agent.attachment_max_size_mb if agent.attachment_max_size_mb is not none else 20 }}" class="w-20 p-1.5 border border-gray-300 rounded-md text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/10">
-                    <span class="text-xs text-gray-400">Telegram hard-caps at 20 MB.</span>
+                    <span class="text-xs text-gray-400">Up to 20 MB. Lower channel limits still apply.</span>
                 </div>
             </div>
             <div class="mb-4">

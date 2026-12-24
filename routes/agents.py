@@ -1786,6 +1786,13 @@ def api_whatsapp_callback(channel_id):
     payload = request.get_json(silent=True) or {}
     if payload.get('event') == 'media_preflight':
         return jsonify(instance.media_preflight(payload))
+    if payload.get('event') == 'media_release':
+        from backend.channels.attachment_protection import downloads
+        token = payload.get('slot')
+        if not isinstance(token, str):
+            return jsonify({'error': 'Invalid slot'}), 400
+        downloads.release(channel_id, token)
+        return jsonify({'ok': True})
 
     def _run_callback():
         # handle_callback runs in a daemon thread — without this wrapper any

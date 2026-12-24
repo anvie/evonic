@@ -14,6 +14,8 @@ function simulate(content, downloadMediaMessage, limits = policy) {
     return deliverInbound({
         content, payload, message: {}, downloadMediaMessage, logger: { warn() {} },
         postCallback: async body => {
+            if (body.reserve) return { ...limits, slot: 'sample' };
+            if (body.event === 'media_release') return { ok: true };
             callbacks.push(body);
             return body.event === 'media_preflight' ? limits : { ok: true };
         },
@@ -53,9 +55,27 @@ test('unknown and understated sizes stop at the first chunk over budget', async 
         await assert.rejects(readBoundedMedia({
             downloadMediaMessage: async () => chunks(),
         }, { fileLength }, 4), RangeError);
-        assert.equal(pulled, 3);
+        assert.equal(pulled, fileLength ? 1 : 3);
         assert.equal(closed, true);
     }
+});
+
+test('a stalled connection times out and closes a late stream', async t => {
+    let expire, finish, signal;
+    t.mock.method(global, 'setTimeout', callback => { expire = callback; });
+    const pending = readBoundedMedia({
+        downloadMediaMessage: (_, __, { options }) => {
+            signal = options.signal;
+            return new Promise(resolve => { finish = resolve; });
+        },
+    }, {}, 4);
+    expire();
+    await assert.rejects(pending, /timed out/);
+    assert.equal(signal.aborted, true);
+    const late = Readable.from([Buffer.from('a')]);
+    finish(late);
+    await Promise.resolve();
+    assert.equal(late.destroyed, true);
 });
 
 test('a file exactly at the limit is delivered once via stream', async () => {
@@ -120,8 +140,9 @@ test('queued media rechecks storage after the previous callback and keeps its ca
         payload, content: { videoMessage: {} }, message: {}, logger: { warn() {} },
         postCallback: async body => {
             if (body.event === 'media_preflight') {
-                return { max_bytes: full ? 0 : 4, concurrency: 1 };
+                return full ? { max_bytes: 0 } : { max_bytes: 4, concurrency: 1, slot: 'test' };
             }
+            if (body.event === 'media_release') return { ok: true };
             await new Promise(resolve => setImmediate(resolve));
             events.push(body);
             full = true;
@@ -136,4 +157,30 @@ test('queued media rechecks storage after the previous callback and keeps its ca
     assert.equal(events.length, 2);
     assert.equal(events[1].text, payload.text);
     assert.deepEqual(events[1].media_download_failed, ['video']);
+});
+
+test('global slot is required and released after success or stream failure', async () => {
+    for (const outcome of ['denied', 'success', 'error']) {
+        const released = [];
+        let attempts = 0;
+        const sent = [];
+        await deliverInbound({
+            payload, content: { videoMessage: {} }, message: {}, logger: { warn() {} },
+            postCallback: async body => {
+                if (body.reserve) return outcome === 'denied' ? null : { ...policy, slot: 'slot-1' };
+                if (body.event === 'media_preflight') return policy;
+                if (body.event === 'media_release') return released.push(body.slot);
+                sent.push(body);
+            },
+            downloadMediaMessage: async () => {
+                attempts++;
+                if (outcome === 'error') throw new Error('transfer failed');
+                return Readable.from([Buffer.from('data')]);
+            },
+        });
+        assert.equal(attempts, outcome === 'denied' ? 0 : 1);
+        assert.deepEqual(released, outcome === 'denied' ? [] : ['slot-1']);
+        assert.equal(sent.length, 1);
+        assert.equal(sent[0].text, payload.text);
+    }
 });

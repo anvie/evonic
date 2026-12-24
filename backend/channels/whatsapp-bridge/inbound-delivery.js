@@ -7,6 +7,18 @@ const { MediaQueue } = require('./inbound-transfer');
 const queue = new MediaQueue();
 const keys = { ...MEDIA_MESSAGE_KEYS, document: 'documentMessage' };
 
+// Wait inside the bounded local queue. The Python coordinator counts all
+// numbers and the Telegram and Discord event loops against the same limit.
+async function reserveSlot(postCallback, check) {
+    const deadline = Date.now() + 10000;
+    do {
+        const policy = await postCallback({ ...check, reserve: true });
+        if (!policy?.busy) return policy;
+        await new Promise(resolve => setTimeout(resolve, 250));
+    } while (Date.now() < deadline);
+    return null;
+}
+
 /** Preflight never contains the media itself. A denied or failed download
  * still delivers the original caption and metadata through normal routing. */
 async function deliverInbound({ payload, content, message, downloadMediaMessage, logger, postCallback }) {
@@ -25,16 +37,18 @@ async function deliverInbound({ payload, content, message, downloadMediaMessage,
     try {
         const policy = await postCallback(check);
         if (!policy?.max_bytes) return skipped();
-        const queued = queue.active >= policy.concurrency;
         return await queue.run(policy.concurrency, async () => {
-            // Earlier transfers may have exhausted this agent's remaining quota.
-            const current = queued ? await postCallback(check) : policy;
-            if (!current?.max_bytes) return skipped();
-            const download = kind === 'document' ? downloadInboundDocument : downloadInboundMedia;
-            media = await download({
-                message, content, kind, downloadMediaMessage, logger, maxBytes: current.max_bytes,
-            });
-            return postCallback({ ...payload, [kind]: media });
+            const current = await reserveSlot(postCallback, check);
+            if (!current?.slot) return skipped();
+            try {
+                const download = kind === 'document' ? downloadInboundDocument : downloadInboundMedia;
+                media = await download({
+                    message, content, kind, downloadMediaMessage, logger, maxBytes: current.max_bytes,
+                });
+                return await postCallback({ ...payload, [kind]: media });
+            } finally {
+                await postCallback({ event: 'media_release', slot: current.slot });
+            }
         });
     } catch (error) {
         // Never resubmit a message whose callback may already have succeeded.

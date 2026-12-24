@@ -780,6 +780,14 @@ class SchemaMixin:
                 )
             """)
 
+            # Carry forward inbound WhatsApp limits without overwriting later
+            # shared settings. Keep legacy keys for rollback to an older build.
+            cursor.execute("""
+                INSERT OR IGNORE INTO app_settings (key, value)
+                SELECT 'attachment_' || substr(key, length('whatsapp_media_') + 1), value
+                FROM app_settings WHERE key GLOB 'whatsapp_media_*'
+            """)
+
             # ==================== Decim Safety telemetry ====================
             # Sanitized comparison evidence only: never raw command text,
             # agent context (beyond the agent id), environment values, or

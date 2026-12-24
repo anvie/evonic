@@ -49,25 +49,49 @@ async function readBoundedMedia({ message, downloadMediaMessage, logger }, media
 
     // Ask for at most the limit plus room for framing and an overflow
     // sentinel. Servers may ignore Range, so always count the stream too.
-    const options = { options: { headers: { Range: `bytes=0-${maxBytes + 63}` } } };
-    const stream = await downloadMediaMessage(message, 'stream', options, { logger });
-    if (!stream?.[Symbol.asyncIterator]) throw new TypeError('Expected a WhatsApp media stream');
+    const cap = declared || maxBytes;
+    const controller = new AbortController();
+    const options = { options: { headers: { Range: `bytes=0-${cap + 63}` }, signal: controller.signal } };
+    // A stalled connection must not hold a shared slot indefinitely. Close
+    // a late stream as well if the upstream client ignores cancellation.
+    let openTimer;
+    const deadline = new Promise((_, reject) => {
+        openTimer = setTimeout(() => {
+            controller.abort();
+            reject(new Error('WhatsApp connection timed out'));
+        }, 30000);
+    });
+    let stream;
+    try {
+        const opening = Promise.resolve(downloadMediaMessage(message, 'stream', options, { logger }))
+            .then(result => {
+                if (controller.signal.aborted) result?.destroy?.();
+                return result;
+            });
+        stream = await Promise.race([opening, deadline]);
+    } finally {
+        clearTimeout(openTimer);
+    }
 
     const chunks = [];
     let total = 0;
-    const timeout = setTimeout(() => stream.destroy?.(new Error('WhatsApp download timed out')), 60000);
+    const timeout = setTimeout(() => {
+        controller.abort();
+        stream.destroy?.(new Error('WhatsApp download timed out'));
+    }, 60000);
     try {
+        if (!stream?.[Symbol.asyncIterator]) throw new TypeError('Expected a WhatsApp media stream');
         for await (const chunk of stream) {
             if (!Buffer.isBuffer(chunk)) throw new TypeError('Invalid WhatsApp media chunk');
             total += chunk.length;
-            if (total > maxBytes) throw new RangeError('WhatsApp attachment exceeds limit');
+            if (total > cap) throw new RangeError('WhatsApp attachment exceeds limit');
             if (chunk.length) chunks.push(chunk);
         }
         if (!total || (declared && declared !== total)) throw new Error('WhatsApp media length mismatch');
         return Buffer.concat(chunks, total);
     } finally {
         clearTimeout(timeout);
-        stream.destroy?.();
+        stream?.destroy?.();
     }
 }
 
