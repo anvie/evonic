@@ -1,16 +1,19 @@
 """Decide whether an implicit WhatsApp group request needs an agent turn."""
 
+import json
 import re
 import time
 from dataclasses import dataclass
 
 from backend.agent_decisions import BUILTIN_DECISION_SPECS, PROFILE_VERSION, WHATSAPP_GROUP_REPLY
 from backend.tools.lib.decision_models import DecisionCancellation, parse_schema
-from backend.tools.lib.decision_runtime import DecisionRuntime, DecisionRuntimeError, RuntimeRequest
+from backend.tools.lib.decision_runtime import (
+    MAX_PAYLOAD_BYTES, DecisionRuntime, DecisionRuntimeError, RuntimeRequest,
+)
 
 GROUP_REQUIRE_MENTION_OR_REPLY = 'group_require_mention_or_reply'
 _SPEC = BUILTIN_DECISION_SPECS[WHATSAPP_GROUP_REPLY]
-_WINDOW = 5
+_WINDOW = 10
 
 
 @dataclass(frozen=True)
@@ -69,6 +72,20 @@ def _message(role, content):
     return {'role': role, 'content': content}
 
 
+def _fit_messages(messages):
+    # Ten long Unicode messages plus a burst can exceed the runtime's byte cap.
+    # Keep every speaker and both ends of each long message. Reserve space for
+    # the schema, agent name and runtime envelope.
+    budget = MAX_PAYLOAD_BYTES - 8192
+    while len(json.dumps(messages, ensure_ascii=False).encode('utf-8')) > budget:
+        longest = max(messages, key=lambda entry: len(entry['content']))
+        text = longest['content']
+        keep = len(text) // 4
+        if keep < 2:
+            break
+        longest['content'] = text[:keep] + ' … ' + text[-keep:]
+
+
 def decide_group_reply(db, agent, session_id, current, *, before_id=None) -> GroupReplyDecision:
     """Only a validated true starts a turn."""
     warning = configuration_warning(db)
@@ -80,11 +97,17 @@ def decide_group_reply(db, agent, session_id, current, *, before_id=None) -> Gro
         history, _ = db.get_session_messages_full(
             session_id, agent_id=agent['id'], limit=_WINDOW if len(current) > 1 else _WINDOW - 1,
             before_id=before_id)
-        messages = [_message(row['role'], row['content']) for row in history]
+        messages = []
+        for row in history:
+            entry = _message(row['role'], row['content'])
+            if row['role'] == 'user' and (row.get('metadata') or {}).get('whatsapp_group_direct') is True:
+                entry['addressed_to_assistant'] = True
+            messages.append(entry)
         content = '\n'.join(_message('user', text)['content'] for text in current)
         if len(content) > 8000:
             content = content[:4000] + ' … ' + content[-4000:]
         messages.append({'role': 'user', 'content': content})
+        _fit_messages(messages)
         result = DecisionRuntime(db).invoke(RuntimeRequest(
             profile_key=WHATSAPP_GROUP_REPLY, profile_version=PROFILE_VERSION,
             input_context={'agent_name': (agent.get('name') or agent['id'])[:160], 'messages': messages},

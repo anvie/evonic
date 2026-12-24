@@ -1317,8 +1317,9 @@ class WhatsAppChannel(BaseChannel):
         if attachment_info:
             inbound_metadata["attachment_info"] = attachment_info
         options = {}
-        if buffer_group:
+        if is_group and not group_command and (addressed_to_bot or buffer_group):
             inbound_metadata['whatsapp_group_direct'] = bool(addressed_to_bot)
+        if buffer_group:
             inbound_metadata['whatsapp_group_passive'] = not addressed_to_bot
             options['buffer_gate'] = self._allow_buffered_group
         result = agent_runtime.handle_message(
