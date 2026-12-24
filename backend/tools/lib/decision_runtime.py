@@ -35,7 +35,15 @@ MAX_CHOICES_PER_FIELD = 32
 MAX_DESCRIPTION_CHARS = 2_000
 MAX_ATTEMPTS = 3
 MAX_TIMEOUT_MS = 120_000
-_SECRET_PATTERN = re.compile(r"(?i)(?:api[_-]?key|authorization|password|secret|token)\s*[:=]\s*(?:bearer\s+)?[^\s,]+")
+# A keyword/value pair is a credential only when the value looks like one: at
+# least six characters, carrying a letter and at least one non-lowercase
+# character (digit, uppercase or symbol). Short numbers, short words and plain
+# lowercase prose in group chatter ("harga token: 5000", "token: keamanan") are
+# ordinary conversation and must not block the whole decision.
+_SECRET_PATTERN = re.compile(
+    r"(?i)(?:api[_-]?key|authorization|password|secret|token)\s*[:=]\s*(?:bearer\s+)?"
+    r"(?=[^\s,]{6,})(?=[^\s,]*[a-z])(?-i:(?=[^\s,]*[^a-z\s,]))[^\s,]+"
+)
 
 
 
