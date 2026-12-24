@@ -33,6 +33,9 @@ def test_disconnects_only_discard_credentials_on_policy_reset():
     connection_handler = source[source.index("sock.ev.on('connection.update'"):source.index("sock.ev.on('messages.upsert'")]
     assert "sessionRecovery.onConnected()" in connection_handler
     assert "readdirSync(AUTH_DIR)" not in connection_handler
+    assert "'Logged out (unconfirmed)'" in connection_handler
+    assert "requestRepair('Bad session')" in connection_handler
+    assert "Connection replaced — backing off, creds preserved" in connection_handler
     assert "resetAuthState(" not in connection_handler
     assert connection_handler.count("discardRejectedSession(") == 1
 
