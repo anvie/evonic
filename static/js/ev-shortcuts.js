@@ -53,7 +53,7 @@
     }
     function keycap(spec) {
         var k = spec.key.length === 1 ? spec.key.toUpperCase() : spec.key.charAt(0).toUpperCase() + spec.key.slice(1);
-        return (spec.mod ? (isMac ? '⌘' : 'Ctrl+') : '') + (spec.alt ? (isMac ? '⌥' : 'Alt+') : '') + (spec.shift ? '⇧' : '') + k;
+        return (spec.mod ? (isMac ? '⌘' : 'Ctrl+') : '') + (spec.alt ? (isMac ? '⌥' : 'Alt+') : '') + (spec.shift ? 'Shift+' : '') + k;
     }
     function targets() { return Array.prototype.slice.call(document.querySelectorAll('[data-shortcut]')); }
 
@@ -90,6 +90,7 @@
             if (!visible(el)) return;
             rows.push([parse(el.getAttribute('data-shortcut')).map(keycap), label(el)]);
         });
+        if (document.querySelector('[data-cmd-palette]')) rows.push([[(isMac ? '⌘' : 'Ctrl+') + 'Shift+P'], 'Command palette']);
         rows.push([['?'], 'Show this list']);
         rows.push([['Esc'], 'Clear a search field, then leave it']);
         sheet = document.createElement('div');
@@ -97,7 +98,7 @@
         sheet.setAttribute('role', 'dialog');
         sheet.setAttribute('aria-label', 'Keyboard shortcuts');
         sheet.innerHTML = '<p class="ev-keys-t">Keyboard shortcuts</p>' + rows.map(function (r) {
-            return '<div class="ev-keys-r"><span class="ev-keys-k">' + r[0].map(function (k) { return '<kbd class="ev-kbd">' + k.replace(/[&<>]/g, '') + '</kbd>'; }).join('') + '</span><span>' + r[1].replace(/[&<>]/g, '') + '</span></div>';
+            return '<div class="ev-keys-r"><span class="ev-keys-k">' + r[0].map(function (k) { return k.replace(/(Ctrl|Alt|Shift)\+/g, '$1 ').replace(/([⌘⇧⌥])/g, '$1 ').trim().split(' ').map(function (t) { return '<kbd class="ev-kbd">' + t.replace(/[&<>]/g, '') + '</kbd>'; }).join(''); }).join('<span class="ev-keys-or">/</span>') + '</span><span>' + r[1].replace(/[&<>]/g, '') + '</span></div>';
         }).join('');
         document.body.appendChild(sheet);
         setTimeout(function () { document.addEventListener('keydown', closeOnce, true); document.addEventListener('mousedown', closeOnce, true); }, 0);

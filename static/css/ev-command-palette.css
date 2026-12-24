@@ -1,0 +1,26 @@
+.ev-cmd { margin: 12vh auto auto; padding: 0; width: min(600px, calc(100vw - 2rem)); overflow: hidden; }
+.ev-cmd::backdrop { background: rgb(15 23 42 / .4); }
+.ev-cmd-bar { display: flex; align-items: center; gap: .5rem; padding: 0 1rem; border-bottom: 1px solid rgb(148 163 184 / .3); color: #94a3b8; }
+.ev-cmd-bar input { flex: 1; height: 3rem; border: 0; outline: 0; background: transparent; font-size: .875rem; color: #111827; }
+html.dark .ev-cmd-bar input { color: #f1f5f9; }
+#ev-cmd-list { list-style: none; margin: 0; padding: .375rem; max-height: min(420px, 60dvh); overflow-y: auto; }
+.ev-cmd-group { padding: .5rem .625rem .25rem; font-size: .6875rem; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: #94a3b8; }
+.ev-cmd-item { display: flex; align-items: center; gap: .625rem; height: 2.25rem; padding: 0 .625rem; border-radius: .5rem; font-size: .8125rem; color: #475569; cursor: pointer; }
+.ev-cmd-item[aria-selected="true"] { background: rgb(148 163 184 / .16); color: #111827; }
+html.dark .ev-cmd-item { color: #cbd5e1; }
+html.dark .ev-cmd-item[aria-selected="true"] { color: #f1f5f9; }
+.ev-cmd-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ev-cmd-hint { font-size: .6875rem; color: #94a3b8; }
+.ev-cmd-empty { padding: 1.5rem .625rem; text-align: center; font-size: .8125rem; color: #94a3b8; }
+
+.ev-cmd-ic { width: 1rem; height: 1rem; flex: none; color: #94a3b8; }
+.ev-cmd-item[aria-selected="true"] .ev-cmd-ic { color: #6366f1; }
+html.dark .ev-cmd-item[aria-selected="true"] .ev-cmd-ic { color: #a5b4fc; }
+.ev-cmd-item[aria-selected="true"]::after { content: "\21B5"; font-size: .6875rem; color: #94a3b8; }
+
+.ev-keys-fab { position: fixed; right: 4.25rem; bottom: 1.5rem; z-index: 40; display: inline-flex; align-items: center; justify-content: center; width: 2.5rem; height: 2.5rem; border: 1px solid rgb(148 163 184 / .35); border-radius: 9999px; background: rgb(255 255 255 / .92); color: #64748b; box-shadow: 0 6px 18px -6px rgb(15 23 42 / .3); cursor: pointer; transition: color .15s, background-color .15s; }
+.ev-keys-fab:hover { color: #6366f1; background: #fff; }
+html.dark .ev-keys-fab { background: rgb(30 41 59 / .92); color: #94a3b8; }
+html.dark .ev-keys-fab:hover { color: #a5b4fc; }
+@media (max-width: 767px) { .ev-keys-fab { display: none; } }
+.ev-keys-or { align-self: center; padding: 0 .125rem; font-size: .6875rem; color: #94a3b8; }
