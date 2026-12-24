@@ -18,7 +18,7 @@ from backend import agent_factory
 from backend.agent_portability import AgentPortabilityError, export_agent, import_agent, preflight_import
 from backend.reasoning_effort import InvalidReasoningEffort, normalize_reasoning_effort
 from backend.audit_logger import audit
-from backend.channels.whatsapp import GROUP_REQUIRE_MENTION_OR_REPLY
+from backend.channels.whatsapp_group_reply import GROUP_REQUIRE_MENTION_OR_REPLY, add_group_reply_warning
 from backend.tools import tool_registry
 from backend.tools.agent_messaging import get_agent_messaging_tool_defs
 from backend.tools.super_agent_tools import _sync_skill_tools
@@ -1426,6 +1426,7 @@ def api_list_channels(agent_id):
     for ch in channels:
         ch['running'] = channel_manager.is_running(ch['id'])
         ch['is_primary'] = ch['id'] == primary_cid
+        add_group_reply_warning(ch, db, channel_manager)
         if ch.get('type') in ('whatsapp', 'whatsapp_shared') and ch['running']:
             instance = channel_manager.get_channel_instance(ch['id'])
             if instance:

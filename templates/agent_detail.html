@@ -3385,8 +3385,9 @@ html.dark #tab-general { --gs-line: rgb(148 163 184 / .22); --gs-surface: rgb(14
                         {{ toggle_widget(id='cd-group-mention', checked=True, onchange='toggleGroupMention(this)') }}
                     </label>
                     <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                        When off, conversations between members <span id="cd-group-scope"></span> can trigger replies and increase token usage.
+                        When off, WhatsApp Group Reply checks each buffered batch once, using up to five recent messages <span id="cd-group-scope"></span> as context. Mentions and replies to the bot skip this check.
                     </p>
+                    <p id="cd-group-warning" role="alert" class="mt-1 text-xs text-amber-700 dark:text-amber-400"></p>
                 </div>
             </div>
 
@@ -7104,6 +7105,7 @@ async function _cdRefresh() {
     document.getElementById('cd-mode-toggle').checked = (mode === 'restricted');
     document.getElementById('cd-group-rule').classList.toggle('hidden', ch.type !== 'whatsapp');
     document.getElementById('cd-group-mention').checked = config.group_require_mention_or_reply !== false;
+    document.getElementById('cd-group-warning').textContent = ch.group_reply_warning || '';
     document.getElementById('cd-group-scope').textContent = mode === 'restricted'
         ? 'in approved groups' : 'in every group this number belongs to';
     const running = ch.running;
@@ -7274,7 +7276,10 @@ async function toggleGroupMention(input) {
         });
         const data = await res.json();
         if (!res.ok || !data.success) throw new Error(data.error || 'Could not save group settings.');
-        if (_cdChannelId === channelId) showToast('Group settings saved.', 'success');
+        if (_cdChannelId === channelId) {
+            showToast('Group settings saved.', 'success');
+            _cdRefresh();
+        }
     } catch (err) {
         if (_cdChannelId === channelId) {
             input.checked = !required;

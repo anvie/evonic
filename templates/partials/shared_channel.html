@@ -424,6 +424,7 @@
                 // Refresh the independent toggle without discarding unsaved DM edits.
                 var groupToggle = document.getElementById('sc-group-mention');
                 if (groupToggle && !groupToggle.disabled) {
+                    document.getElementById('sc-group-warning').textContent = ch.group_reply_warning || '';
                     groupToggle.checked = config.group_require_mention_or_reply !== false;
                 }
                 if (ch && st.connecting) { sharedChannel.pollQr(); }
@@ -492,7 +493,8 @@
                 '<label class="sc-field-title flex items-center justify-between gap-3 cursor-pointer">' +
                 'Require a mention or reply to the bot in groups' +
                 `{{ toggle_widget(id='sc-group-mention', checked=True, onchange='sharedChannel.toggleGroupMention(this)') }}` +
-                '</label><p class="sc-field-desc">When off, conversations between members in groups with an assigned agent can trigger replies and increase token usage.</p></div>' +
+                '</label><p class="sc-field-desc">When off, WhatsApp Group Reply checks each buffered batch once, using up to five recent messages in assigned groups as context. Mentions and replies to the bot skip this check.</p>' +
+                '<p id="sc-group-warning" role="alert" class="text-xs text-amber-700 dark:text-amber-400"></p></div>' +
                 '<div class="sc-access">' +
                 '<div class="sc-field">' +
                 '<label for="sc-access-mode" class="sc-field-title">Direct message access</label>' +
@@ -513,6 +515,7 @@
                 '<p id="sc-qr-hint" class="text-xs text-gray-400 mt-3">Preparing QR code...</p>' +
                 '</div></div>';
             el.innerHTML = html;
+            document.getElementById('sc-group-warning').textContent = ch.group_reply_warning || '';
             document.getElementById('sc-group-mention').checked = config.group_require_mention_or_reply !== false;
             if (connecting) { sharedChannel.pollQr(); }
             else if (sharedChannel._qrTimer) { clearInterval(sharedChannel._qrTimer); sharedChannel._qrTimer = null; }

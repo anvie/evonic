@@ -13,6 +13,9 @@ import uuid
 import requests
 from typing import Dict, Any, Optional
 from backend.channels.base import BaseChannel, strip_system_tags
+from backend.channels.whatsapp_group_reply import (
+    GROUP_REQUIRE_MENTION_OR_REPLY, GroupReplyDecision, decide_group_reply,
+)
 from backend.channels.whatsapp_dispatcher import WhatsAppOutboundDispatcher
 from backend.channels.attachment_protection import (
     MIB, download_limit, downloads, file_limit, media_limits, save_attachment, vision_image_url,
@@ -24,7 +27,6 @@ _logger = logging.getLogger(__name__)
 _bridge_logger = logging.getLogger('baileys')
 
 _BRIDGE_DIR = os.path.join(os.path.dirname(__file__), 'whatsapp-bridge')
-GROUP_REQUIRE_MENTION_OR_REPLY = 'group_require_mention_or_reply'
 
 
 def _proc_info(pid: int):
@@ -374,6 +376,7 @@ class WhatsAppChannel(BaseChannel):
         self._llm_thinking_handler = None
         # Per-channel secret for authenticating sidecar → server callbacks
         self._callback_secret: str = secrets.token_urlsafe(32)
+        self.last_group_decision: Optional[GroupReplyDecision] = None
         # Last status pushed by the bridge ('connected' | 'qr_pending' | 'disconnected')
         self._last_bridge_status: Optional[str] = None
         # Maps session-facing external_user_id values to the exact inbound JID.
@@ -901,6 +904,40 @@ class WhatsAppChannel(BaseChannel):
         self._process = None
         _logger.info("WhatsApp channel %s stopped", self.channel_id)
 
+    def _group_reply_allowed(self, db, agent, session_id, texts, *, before_id=None):
+        decision = decide_group_reply(db, agent, session_id, texts, before_id=before_id)
+        if decision.warning and decision != self.last_group_decision:
+            _logger.warning("WhatsApp channel %s: %s", self.channel_id, decision.warning)
+        self.last_group_decision = decision
+        return decision.reply
+
+    def _allow_buffered_group(self, ctx, first_id, last_id):
+        """Recheck access and classify the whole saved burst once at buffer expiry."""
+        from models.db import db
+
+        group = ctx.external_user_id
+        channel = db.get_channel(self.channel_id)
+        if not channel or not channel.get('enabled'):
+            return False
+        agent_id = self._media_agent('', True, group + '@g.us', '')
+        if not agent_id or db.get_session_id(agent_id, group, self.channel_id) != ctx.session_id:
+            return False
+        agent = db.get_agent(agent_id)
+        if (not agent or not agent.get('enabled') or agent.get('dm_only')
+                or not db.is_session_bot_enabled(ctx.session_id, agent_id=agent_id)):
+            return False
+        rows = db.get_messages_between(ctx.session_id, first_id - 1, last_id, agent_id=agent_id)
+        burst = [row for row in rows if row['role'] == 'user'
+                 and 'whatsapp_group_direct' in (row.get('metadata') or {})]
+        if not burst:
+            return False
+        if any(row['metadata']['whatsapp_group_direct'] for row in burst):
+            return True
+        if (channel.get('config') or {}).get(GROUP_REQUIRE_MENTION_OR_REPLY) is not False:
+            return False
+        return self._group_reply_allowed(db, agent, ctx.session_id,
+                                         [row['content'] for row in burst], before_id=first_id)
+
     def handle_callback(self, payload: dict):
         """Process incoming message POSTed by the sidecar."""
         from backend.agent_runtime import agent_runtime
@@ -1118,6 +1155,11 @@ class WhatsAppChannel(BaseChannel):
         if location_data and not text:
             text = _format_location_text(location_data)
 
+        # A mention by itself can call attention to a request we stored silently.
+        if (is_group and bot_mentioned and not text and not image_url
+                and group_config.get(GROUP_REQUIRE_MENTION_OR_REPLY) is False):
+            text = '[Mentioned you without additional text. Refer to the recent group conversation.]'
+
         if not text and not image_url and not quoted_context:
             _logger.info("WhatsApp message dropped (no usable content): sender=%s", sender)
             return
@@ -1193,18 +1235,28 @@ class WhatsAppChannel(BaseChannel):
             else:
                 final_text = f"{final_text}\n{marker}" if final_text else marker
 
-        if not db.is_session_bot_enabled(session_id, agent_id=agent_id):
-            _logger.info("WhatsApp message stored only — bot disabled for session %s (sender=%s)",
-                         session_id, sender)
+        start_turn = db.is_session_bot_enabled(session_id, agent_id=agent_id)
+        buffer_group = (is_group and not group_command
+                        and group_config.get(GROUP_REQUIRE_MENTION_OR_REPLY) is False
+                        and agent and (agent.get('message_buffer_seconds') or 0) > 0)
+        if start_turn and is_group and not addressed_to_bot:
+            if not agent or not agent.get('enabled'):
+                start_turn = False
+            elif not buffer_group:
+                start_turn = self._group_reply_allowed(db, agent, session_id, [final_text])
+
+        if not start_turn:
+            _logger.info("WhatsApp message stored without a turn for session %s", session_id)
             stored = final_text or text or '[Attachment]'
+            stored_meta = {'whatsapp_group_passive': True} if is_group else None
             message_id = db.add_chat_message(
-                session_id, 'user', stored, agent_id=agent_id,
+                session_id, 'user', stored, agent_id=agent_id, metadata=stored_meta,
             )
             message_id = message_id if type(message_id) in (int, str) else None
             from models.chatlog import chatlog_manager
             chatlog_manager.get(agent_id, session_id).append({
                 'type': 'user', 'session_id': session_id, 'content': stored,
-                'sender_id': session_user_id, 'message_id': message_id,
+                'sender_id': session_user_id, 'message_id': message_id, 'metadata': stored_meta,
             })
             from backend.event_stream import event_stream
             event_stream.emit('message_received', {
@@ -1218,10 +1270,14 @@ class WhatsAppChannel(BaseChannel):
         inbound_metadata = {"channel_message_id": str(payload.get("message_id") or "")}
         if attachment_info:
             inbound_metadata["attachment_info"] = attachment_info
+        options = {}
+        if buffer_group:
+            inbound_metadata['whatsapp_group_direct'] = bool(addressed_to_bot)
+            inbound_metadata['whatsapp_group_passive'] = not addressed_to_bot
+            options['buffer_gate'] = self._allow_buffered_group
         result = agent_runtime.handle_message(
             agent_id, session_user_id, final_text, self.channel_id,
-            image_url=image_url,
-            metadata=inbound_metadata,
+            image_url=image_url, metadata=inbound_metadata, **options,
         )
         if result.get('buffered'):
             _logger.info("WhatsApp message buffered for %s (session %s)", sender, session_id)

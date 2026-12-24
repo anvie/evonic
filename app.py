@@ -683,6 +683,10 @@ if (not _reloader_active or _is_reloader_child) and not _smoke_test and not _tes
                 if _session_id in _restart_origin_sids:
                     continue  # gets the restart ready message / greeting instead
                 _was_interrupted = (_agent_id, _session_id) in _interrupted
+                # A group message stored for context is not an unanswered request.
+                if (not _was_interrupted and _last.get('type') == 'user'
+                        and (_last.get('metadata') or {}).get('whatsapp_group_passive')):
+                    continue
                 if (_last.get('type') != 'user' and not _is_busy_rejection_tail
                         and not _was_interrupted):
                     continue  # last message is agent/system — already replied

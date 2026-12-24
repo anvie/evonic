@@ -1,0 +1,108 @@
+"""Decide whether an implicit WhatsApp group request needs an agent turn."""
+
+import re
+import time
+from dataclasses import dataclass
+
+from backend.agent_decisions import BUILTIN_DECISION_SPECS, PROFILE_VERSION, WHATSAPP_GROUP_REPLY
+from backend.tools.lib.decision_models import DecisionCancellation, parse_schema
+from backend.tools.lib.decision_runtime import DecisionRuntime, DecisionRuntimeError, RuntimeRequest
+
+GROUP_REQUIRE_MENTION_OR_REPLY = 'group_require_mention_or_reply'
+_SPEC = BUILTIN_DECISION_SPECS[WHATSAPP_GROUP_REPLY]
+_WINDOW = 5
+
+
+@dataclass(frozen=True)
+class GroupReplyDecision:
+    reply: bool
+    warning: str | None = None
+    runtime_failure: bool = False
+
+
+def configuration_warning(db):
+    """Check local configuration without contacting a provider from the settings UI."""
+    try:
+        profile = db.get_decision_profile(WHATSAPP_GROUP_REPLY)
+        if not profile:
+            return 'The WhatsApp Group Reply profile is missing.'
+        if not profile['enabled'] or profile['mode'] != 'enforce':
+            return 'Enable WhatsApp Group Reply in Enforce mode.'
+        if (profile['policy_version'] != PROFILE_VERSION
+                or parse_schema(profile['schema']) != parse_schema(_SPEC.schema)):
+            return 'The WhatsApp Group Reply profile is invalid.'
+        primary = profile.get('primary_model_id')
+        ids = ([primary, *profile['fallback_model_ids']] if primary
+               else db.get_default_decision_model_ids())
+        if not any((db.get_model_by_id(mid) or {}).get('enabled') for mid in ids):
+            return 'Configure an enabled decision model for WhatsApp Group Reply.'
+        db.validate_decision_profile(profile, existing=profile)
+    except Exception:
+        return 'Check the WhatsApp Group Reply profile and its model settings.'
+    return None
+
+
+def add_group_reply_warning(channel, db, manager):
+    if (channel.get('type') in ('whatsapp', 'whatsapp_shared')
+            and (channel.get('config') or {}).get(GROUP_REQUIRE_MENTION_OR_REPLY) is False):
+        instance = manager.get_channel_instance(channel['id'])
+        # Recheck local settings so fixed configuration errors disappear immediately.
+        last = getattr(instance, 'last_group_decision', None)
+        warning = configuration_warning(db)
+        if not warning and last and last.runtime_failure:
+            warning = last.warning
+        if warning:
+            channel['group_reply_warning'] = (
+                warning + ' Messages without a mention or direct reply are stored silently.'
+            )
+
+
+def _message(role, content):
+    # Keep speaker names and quotes, omit attachment paths and group routing metadata.
+    content = content.split('\n[Attached:', 1)[0]
+    if role == 'user':
+        content = re.sub(r'^\[WhatsApp group.*? — message from (.*?)\]', r'\1:', content, count=1)
+        content = re.sub(r' \(\d+\):\n', ':\n', content, count=1)
+    content = ' '.join(content.split())
+    if len(content) > 1200:
+        content = content[:600] + ' … ' + content[-600:]
+    return {'role': role, 'content': content}
+
+
+def decide_group_reply(db, agent, session_id, current, *, before_id=None) -> GroupReplyDecision:
+    """Only a validated true starts a turn."""
+    warning = configuration_warning(db)
+    if warning:
+        return GroupReplyDecision(False, warning)
+    try:
+        # Treat a burst as one request. Read history strictly before the
+        # saved range so its fragments never appear twice in the decision.
+        history, _ = db.get_session_messages_full(
+            session_id, agent_id=agent['id'], limit=_WINDOW if len(current) > 1 else _WINDOW - 1,
+            before_id=before_id)
+        messages = [_message(row['role'], row['content']) for row in history]
+        content = '\n'.join(_message('user', text)['content'] for text in current)
+        if len(content) > 8000:
+            content = content[:4000] + ' … ' + content[-4000:]
+        messages.append({'role': 'user', 'content': content})
+        result = DecisionRuntime(db).invoke(RuntimeRequest(
+            profile_key=WHATSAPP_GROUP_REPLY, profile_version=PROFILE_VERSION,
+            input_context={'agent_name': (agent.get('name') or agent['id'])[:160], 'messages': messages},
+            channel='whatsapp', rate_limit_key=WHATSAPP_GROUP_REPLY,
+            cancellation=DecisionCancellation(deadline_unix_ms=int(time.time() * 1000) + 3000),
+        ))
+        if result.error:
+            reason = result.error.code.value
+        elif (len(result.fields) == 1 and result.fields[0].key == 'reply'
+              and isinstance(result.fields[0].value, bool)):
+            return GroupReplyDecision(result.fields[0].value)
+        else:
+            reason = 'invalid_result'
+    except DecisionRuntimeError as exc:
+        reason = exc.code.value
+    except Exception:
+        reason = 'runtime_error'
+    return GroupReplyDecision(
+        False, f'WhatsApp Group Reply failed ({reason}). Check Decision Models and provider connectivity.',
+        runtime_failure=True,
+    )
