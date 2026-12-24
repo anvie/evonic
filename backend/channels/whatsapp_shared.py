@@ -47,7 +47,7 @@ class SharedWhatsAppChannel(WhatsAppChannel):
             agent_id = _lookup_route(routes, sender, alt_sender)
         if not agent_id:
             # Unrestricted mode accepts only unmatched direct messages. Groups
-            # remain route-only so their mention/reply security is unchanged.
+            # still require a route regardless of the mention/reply setting.
             if not is_group and config.get('access_mode', 'assigned_only') == 'unrestricted':
                 agent_id = config.get('default_agent_id') or None
                 # A malformed runtime config fails closed and must not fall

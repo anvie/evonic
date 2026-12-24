@@ -21,6 +21,7 @@ _logger = logging.getLogger(__name__)
 _bridge_logger = logging.getLogger('baileys')
 
 _BRIDGE_DIR = os.path.join(os.path.dirname(__file__), 'whatsapp-bridge')
+GROUP_REQUIRE_MENTION_OR_REPLY = 'group_require_mention_or_reply'
 
 
 def _proc_info(pid: int):
@@ -393,8 +394,8 @@ class WhatsAppChannel(BaseChannel):
                 self._alternate_jids[str(user_id)] = alternate
 
     def _remember_jid_route(self, user_id: str, primary: str,
-                            alternate: str = '') -> None:
-        """Cache and persist a canonical reply JID plus its alternate identity."""
+                            alternate: str = '') -> Optional[dict]:
+        """Remember reply JIDs and return the latest channel config for this message."""
         if not user_id or not primary:
             return
         self._jid_map[user_id] = primary
@@ -416,7 +417,7 @@ class WhatsAppChannel(BaseChannel):
             if alternate and alternate != primary:
                 learned['alternate'] = alternate
             if routes.get(user_id) == learned:
-                return
+                return config
             routes[user_id] = learned
             # Bound persisted transport metadata independently from user routes.
             if len(routes) > 2000:
@@ -424,6 +425,7 @@ class WhatsAppChannel(BaseChannel):
             config['jid_routes'] = routes
             db.update_channel(self.channel_id, {'config': config})
             self.config = config
+            return config
         except Exception as exc:
             _logger.warning("WhatsApp JID route persistence failed for channel %s: %s",
                             self.channel_id, exc)
@@ -468,7 +470,7 @@ class WhatsAppChannel(BaseChannel):
 
         Unlike DMs, no pairing code is sent into the group — the admin
         approves the group from the channel's Pending Approvals list. Once
-        approved, every group member can chat with the agent via @mention.
+        approved, messages still follow the channel's mention/reply setting.
         The pending entry lives 24h; each new group message recreates it
         after expiry so it stays visible while the group is active.
         """
@@ -922,7 +924,8 @@ class WhatsAppChannel(BaseChannel):
         alt_jid = payload.get('alt_jid') or ''
         alt_sender = payload.get('alt_sender') or ''
         if is_group:
-            self._remember_jid_route(jid.split('@')[0], jid)
+            # Reuse the fresh DB snapshot so edits apply without restarting the bridge.
+            group_config = self._remember_jid_route(jid.split('@')[0], jid) or {}
         elif sender and jid:
             self._remember_jid_route(sender, jid, alt_jid)
         if not is_group and jid.endswith('@lid'):
@@ -1022,8 +1025,9 @@ class WhatsAppChannel(BaseChannel):
         if not self._gate_sender(sender, is_group, jid, text, push_name, payload):
             return
 
-        # In groups, only respond when @mentioned or when user replies to a bot message
-        if is_group and not bot_mentioned and not quoted_is_bot:
+        addressed_to_bot = bot_mentioned or quoted_is_bot
+        if (is_group and not addressed_to_bot
+                and group_config.get(GROUP_REQUIRE_MENTION_OR_REPLY) is not False):
             _logger.info("WhatsApp group message dropped (not mentioned): sender=%s text=%s", sender, text[:80] if text else "")
             return
 
@@ -1101,6 +1105,9 @@ class WhatsAppChannel(BaseChannel):
         # Keep group slash commands raw so the runtime can detect them before
         # adding the sender context that normal group messages require.
         group_command = is_group and parse_command(text)
+        # Commands like /clear must still be explicitly directed at this bot.
+        if group_command and not addressed_to_bot:
+            return
 
         # Prepend group/sender context (groups) or reply context (DMs).
         final_text = text

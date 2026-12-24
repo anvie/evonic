@@ -3239,6 +3239,15 @@ html.dark #tab-general { --gs-line: rgb(148 163 184 / .22); --gs-surface: rgb(14
                     <span id="cd-channel-status-dot" class="inline-block w-2 h-2 rounded-full"></span>
                     <span id="cd-channel-status-text" class="text-xs text-gray-400"></span>
                 </div>
+                <div id="cd-group-rule" class="hidden mt-3 pt-3 border-t border-gray-200 dark:border-gray-600">
+                    <label class="flex items-center justify-between gap-3 cursor-pointer text-sm font-medium text-gray-800 dark:text-gray-100">
+                        Require a mention or reply to the bot in groups
+                        {{ toggle_widget(id='cd-group-mention', checked=True, onchange='toggleGroupMention(this)') }}
+                    </label>
+                    <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                        When off, conversations between members <span id="cd-group-scope"></span> can trigger replies and increase token usage.
+                    </p>
+                </div>
             </div>
 
             <!-- Pending Approvals -->
@@ -6922,6 +6931,7 @@ function _cdGetChannelConfig() {
 
 async function showChannelDetail(channelId) {
     _cdChannelId = channelId;
+    document.getElementById('cd-group-rule').classList.add('hidden');
     document.getElementById('channel-detail-modal').classList.remove('hidden');
     await _cdRefresh();
     // Auto-refresh pending approvals every 30s
@@ -6952,6 +6962,10 @@ async function _cdRefresh() {
     document.getElementById('cd-channel-type-badge').textContent = ch.type;
     document.getElementById('cd-channel-type-badge').className = `text-xs px-2 py-0.5 rounded font-medium ${badge}`;
     document.getElementById('cd-mode-toggle').checked = (mode === 'restricted');
+    document.getElementById('cd-group-rule').classList.toggle('hidden', ch.type !== 'whatsapp');
+    document.getElementById('cd-group-mention').checked = config.group_require_mention_or_reply !== false;
+    document.getElementById('cd-group-scope').textContent = mode === 'restricted'
+        ? 'in approved groups' : 'in every group this number belongs to';
     const running = ch.running;
     document.getElementById('cd-channel-status-dot').className = `inline-block w-2 h-2 rounded-full ${running ? 'bg-green-500' : 'bg-gray-300'}`;
     document.getElementById('cd-channel-status-text').textContent = running ? 'Running' : 'Stopped';
@@ -7106,6 +7120,29 @@ function copyPairCode() {
     }).catch(() => {
         showToast('Failed to copy code.', 'error');
     });
+}
+
+async function toggleGroupMention(input) {
+    const channelId = _cdChannelId;
+    const required = input.checked;
+    input.disabled = true;
+    try {
+        const res = await fetch(`/api/agents/${AGENT_ID}/channels/${channelId}`, {
+            method: 'PUT',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({config: {group_require_mention_or_reply: required}})
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) throw new Error(data.error || 'Could not save group settings.');
+        if (_cdChannelId === channelId) showToast('Group settings saved.', 'success');
+    } catch (err) {
+        if (_cdChannelId === channelId) {
+            input.checked = !required;
+            showToast(err.message, 'error');
+        }
+    } finally {
+        input.disabled = false;
+    }
 }
 
 async function toggleChannelMode(enabled) {
