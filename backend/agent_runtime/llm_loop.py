@@ -891,9 +891,8 @@ def run_tool_loop(agent: Dict[str, Any],
     _batch_tool_keys: list = []
     # Tool names of the same batch (neutral-batch classification).
     _batch_tool_names: list = []
-    # Continuation-nudge tracker
-    _continuation_nudge_count: int = 0
-    _last_nudged_content: Optional[str] = None  # content of the message that triggered a nudge
+    from backend.agent_runtime.turn_completion import TurnCompletion
+    completion_guard = TurnCompletion(messages)
     # Message-injection scanner: hashes of already-scanned user messages (Layer A)
     _scanned_message_hashes: set = set()
     # Thinking budget cap state (Phase 2: small model efficiency)
@@ -1495,6 +1494,7 @@ def run_tool_loop(agent: Dict[str, Any],
                     merged = _native_images.strip_describe_image_hints(
                         [{'role': 'user', 'content': merged}])[0].get('content', merged)
                 messages.append({"role": "user", "content": merged})
+                completion_guard = TurnCompletion(messages)
                 if _exposure:
                     _exposure.observe_message(messages[-1])
                 # Reset iteration counter so injected tasks (e.g. next kanban task in
@@ -2681,6 +2681,18 @@ def run_tool_loop(agent: Dict[str, Any],
                                  "content": build_unavailability_nudge(_claimed_tools)})
                 continue
 
+        # Intercept before emitting an irreversible final channel message.
+        if not tool_calls and content and not stop_event.is_set():
+            decision = completion_guard.check(content, agent_id, session_id)
+            if decision:
+                action, feedback = decision
+                _logger.info("Turn completion guard action=%s", action)
+                if action == 'retry':
+                    messages.append({"role": "assistant", "content": content})
+                    messages.append({"role": "user", "content": feedback})
+                    continue
+                content = feedback
+
         if content:
             is_final = not bool(tool_calls)
             # [DONE] is an internal nudge-response signal — never user-visible.
@@ -2730,36 +2742,6 @@ def run_tool_loop(agent: Dict[str, Any],
                     messages.append({"role": "user", "content": _nudge_text})
                     continue
                 _logger.warning("Max recovery attempts reached — returning empty response")
-
-            # [DISABLED] Detect continuation phrases: LLM said it will continue but produced no tool calls.
-            # Nudge it to keep going; nudge is NOT saved to DB/history.
-            # elif should_nudge_continuation(content, _continuation_nudge_count) == "nudge":
-            #     _continuation_nudge_count += 1
-            #     _logger.debug("Continuation phrase detected — nudging LLM (%d/%d)",
-            #                   _continuation_nudge_count, MAX_CONTINUATION_NUDGES)
-            #     _last_nudged_content = content
-            #     _nudge_meta = {"reasoning_content": reasoning_text} if reasoning_text else None
-            #     db.add_chat_message(session_id, 'assistant', content, agent_id=db_agent_id, metadata=_nudge_meta)
-            #     chatlog.append({'type': 'intermediate', 'session_id': session_id, 'content': content})
-            #     _asst_nudge_msg: Dict[str, Any] = {"role": "assistant", "content": content}
-            #     if reasoning_text:
-            #         _asst_nudge_msg["reasoning_content"] = reasoning_text
-            #     messages.append(_asst_nudge_msg)
-            #     # Nudge injected internally only — not persisted to DB
-            #     messages.append({"role": "user", "content": CONTINUATION_NUDGE})
-            #     continue
-
-            # [DISABLED] If LLM responded with only [DONE], recover the last nudged content
-            # as the real final answer. The [DONE] itself is saved as intermediate
-            # in chatlog but the actual response is what the agent said before the nudge.
-            # elif content and content.strip() == "[DONE]":
-            #     db.add_chat_message(session_id, 'assistant', "[DONE]", agent_id=db_agent_id)
-            #     chatlog.append({'type': 'intermediate', 'session_id': session_id, 'content': "[DONE]"})
-            #     if _last_nudged_content:
-            #         content = _last_nudged_content
-            #         _logger.info("Recovered nudged content (%d chars) as final answer for [DONE]", len(content))
-            #     else:
-            #         content = ""
 
             # Normalize "[No response needed]" variants to empty to suppress sending
             if content and content.strip().lower().startswith("[no response"):
@@ -2827,6 +2809,7 @@ def run_tool_loop(agent: Dict[str, Any],
             # the final answer is accepted.
             _ms_reminder = agent_context.get('agent_state')
             if (_ms_reminder is not None
+                    and not completion_guard.incomplete
                     and not _task_reminder_fired
                     and not _explicit_task_update_turn
                     and _successful_mutation
@@ -2934,7 +2917,7 @@ def run_tool_loop(agent: Dict[str, Any],
             # Skip the auto-complete guess when the agent reconciled its task
             # list in response to the bookkeeping reminder — those statuses
             # are authoritative.
-            if (ms is not None and ms.mode == 'execute' and _successful_mutation
+            if (not completion_guard.incomplete and ms is not None and ms.mode == 'execute' and _successful_mutation
                     and not stop_event.is_set()
                     and not (_task_reminder_fired and _explicit_task_update_turn)):
                 completion = ms.completion_eligible(
@@ -3296,7 +3279,10 @@ def run_tool_loop(agent: Dict[str, Any],
                 continue
 
             # --- Obtain tool_result ---
-            if i in _parallel_results:
+            blocked_reason = completion_guard.block(fn_name, args)
+            if blocked_reason:
+                tool_result = {'error': blocked_reason, 'blocked_by': 'turn_completion'}
+            elif i in _parallel_results:
                 tool_result = _parallel_results[i]
             else:
                 from backend.plugin_manager import check_tool_guards
@@ -3726,6 +3712,7 @@ def run_tool_loop(agent: Dict[str, Any],
             else:
                 result_dict = {"data": result_str}
 
+            completion_guard.observe(fn_name, args, tool_result)
             has_error = isinstance(tool_result, dict) and ('error' in tool_result or tool_result.get('status') == 'error')
 
             _tool_errors = _tool_errors or has_error
@@ -3945,8 +3932,6 @@ def run_tool_loop(agent: Dict[str, Any],
             })
             _iters_since_task_update = 0
 
-        # Tool calls executed successfully — reset continuation nudge counter
-        _continuation_nudge_count = 0
         # Reset quality monitor correction counter on successful tool-execution turn
         _quality_monitor.reset()
 
