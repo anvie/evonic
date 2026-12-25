@@ -13,6 +13,8 @@ from typing import Any, Mapping
 
 from flask import Blueprint, jsonify, request
 
+from backend import command_guard
+from backend.tools.lib.heuristic_safety import check_safety
 from backend.tools.lib.decision_models import ContractValidationError, SCHEMA_VERSION, parse_schema
 from backend.tools.lib.decision_runtime import (
     MAX_TIMEOUT_MS,
@@ -164,18 +166,39 @@ def run_playground():
             profile = _direct_profile(data)
             runtime_db = _PlaygroundDatabase(profile)
             source = "playground"
+        policy_metadata = {}
+        guard_input = None
+        if mode == "profile" and profile["profile_key"] == command_guard.KEY:
+            command = context.get("command")
+            tool = context.get("tool_type", "bash")
+            if not isinstance(command, str) or not command.strip() or len(command) > command_guard.MAX_COMMAND_CHARS:
+                return _error("invalid_command", "Provide a non-empty command of at most 12000 characters.",
+                              path="input_context.command")
+            if tool not in ("bash", "python"):
+                return _error("invalid_tool", "Use bash or python.", path="input_context.tool_type")
+            # Recompute observations even when replaying a previously recorded input.
+            context = dict(context)
+            context.pop("static_effects", None)
+            context.update(command_guard.command_context(command, tool, context.get("execution_boundary", "unknown")))
+            policy_metadata = {"consumer": "command_guard"}
+            guard_input = (command, tool)
         correlation_id = f"playground-{uuid.uuid4()}"
         result = DecisionRuntime(runtime_db, rate_limiter=_PLAYGROUND_RATE_LIMITER).invoke(RuntimeRequest(
             profile_key=profile["profile_key"],
             profile_version=profile["policy_version"],
             input_context=dict(context),
-            policy_metadata={},
+            policy_metadata=policy_metadata,
+            confidence_floor=0.0 if guard_input else None,
             correlation_id=correlation_id,
             channel="playground",
             rate_limit_key=request.remote_addr or "anonymous",
             activity_source=source,
         ))
-        return jsonify({"success": True, "mode": mode, "result": _result_payload(result)})
+        payload = _result_payload(result)
+        if guard_input:
+            local = check_safety(*guard_input)
+            payload["builtin_safety"] = {k: local[k] for k in ("level", "score", "blocked_patterns")}
+        return jsonify({"success": True, "mode": mode, "result": payload})
     except ContractValidationError as exc:
         return _error(exc.code, str(exc), path=exc.path)
     except DecisionRuntimeError as exc:

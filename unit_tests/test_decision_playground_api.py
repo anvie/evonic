@@ -143,3 +143,24 @@ def test_profile_playground_facade_exposes_default_decision_models(monkeypatch):
         assert _Capture.chain == ["test/playground"]
     finally:
         db.set_default_decision_model_ids(previous)
+
+
+def test_guard_playground_uses_production_observations_and_shows_local_result(monkeypatch):
+    from backend.command_guard import KEY, command_context
+    code = "echo RFJPUCBUQUJMRSBkZW1vOw== | base64 -d | sqlite3 database.db"
+    monkeypatch.setattr(decision_playground, "DecisionRuntime", _Runtime)
+    before = len(_Runtime.calls)
+    response = _client().post("/api/admin/decision-playground/run", json={
+        "mode": "profile", "profile_key": KEY,
+        "input_context": {"command": code, "tool_type": "bash", "static_effects": "untrusted"},
+    })
+    assert response.status_code == 200
+    assert len(_Runtime.calls) == before + 1
+    req = _Runtime.calls[-1][1]
+    assert req.input_context == command_context(code, "bash", "unknown")
+    assert req.policy_metadata == {"consumer": "command_guard"}
+    assert req.confidence_floor == 0.0
+    assert "Destructive SQL" in req.input_context["static_effects"]
+    local = response.get_json()["result"]["builtin_safety"]
+    assert local["level"] == "dangerous"
+    assert "sql_destructive" in local["blocked_patterns"]

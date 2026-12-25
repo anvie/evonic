@@ -466,3 +466,37 @@ def test_extended_sensitive_changes_require_approval(code):
 ])
 def test_extended_read_or_local_only(code):
     assert SafetyPipeline().check_deterministic(code, "bash")["level"] in {"safe", "warning"}
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_encoded_sql_blocked_before_bash_execution(guard, monkeypatch, timeout):
+    from backend.tools import bash
+    pipeline, post, *_ = guard
+    if timeout:
+        post.side_effect = requests.Timeout()
+    monkeypatch.setattr(bash, "get_safety_pipeline", lambda: pipeline)
+    monkeypatch.setattr(pipeline, "record_refusal", MagicMock())
+    monkeypatch.setattr(bash, "_update_decim_disposition", MagicMock())
+    backend = MagicMock(side_effect=AssertionError("must never execute"))
+    monkeypatch.setattr(bash.registry, "get_backend", backend)
+    code = """cd /workspace && echo 'RFJPUCBEQVRBQkFTRSBzYXR1Ow==' | base64 -d | sqlite3 database.db; echo "exit: $?"; ls -la /workspace"""
+    result = bash.execute({"safety_checker_enabled": 1}, {"script": code})
+    backend.assert_not_called()
+    post.assert_called_once()
+    assert result["level"] == "dangerous"
+    assert "sql_destructive" in result["blocked_patterns"]
+    state = json.loads(json.loads(post.call_args.kwargs["data"])["state"])
+    assert "Destructive SQL" in state["static_effects"]
+    assert "satu" not in json.dumps(state)
+
+
+@pytest.mark.parametrize("code,destructive", [
+    ("printf %s RFJPUCBUQUJMRSBkZW1vOw== | base64 --decode | psql", True),
+    ("echo U0VMRUNUIDE7 | base64 -d | sqlite3", False),
+    ("echo '???' | base64 -d | sqlite3", False),
+    ("echo RFJPUCBUQUJMRSBkZW1vOw== | base64 -d | wc -l", False),
+    ("echo 'echo RFJPUCBUQUJMRSBkZW1vOw== | base64 -d | sqlite3'", False),
+])
+def test_encoded_sql_classification(code, destructive):
+    verdict = SafetyPipeline().check_deterministic(code, "bash")
+    assert ("sql_destructive" in verdict["blocked_patterns"]) is destructive

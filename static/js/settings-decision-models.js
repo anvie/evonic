@@ -319,7 +319,11 @@ window.decisionModels = {
     renderPlaygroundResult(result) {
         const root = document.getElementById("playground-result"), error = result.error;
         this.lastPlaygroundResult = result;
-        if (error) { root.innerHTML = `<div class="dp-banner bad"><strong>${this.escape(error.code)}</strong><span>${this.escape(error.message)}${error.retryable ? " You can try again." : ""}</span></div>`; return; }
+        const local = result.builtin_safety;
+        const localSummary = local
+            ? `<div class="dp-banner ${local.level === "dangerous" ? "bad" : ""}"><strong>Built-in safety · ${local.level === "dangerous" ? "BLOCK" : this.escape(local.level)}</strong></div><p class="dp-meta">Score ${this.escape(String(local.score))} · ${this.escape(local.blocked_patterns.join(", ") || "No matches")}</p><p class="dp-meta">Preview only. Agent settings and custom rules are excluded.</p>`
+            : "";
+        if (error) { root.innerHTML = `${localSummary}<div class="dp-banner bad"><strong>${this.escape(error.code)}</strong><span>${this.escape(error.message)}${error.retryable ? " You can try again." : ""}</span></div>`; return; }
         const pct = n => Math.round(n * 1000) / 10 + "%";
         const renderField = field => {
             const cands = (field.candidates || []).slice().sort((x, y) => y.probability - x.probability);
@@ -331,7 +335,7 @@ window.decisionModels = {
         const fields = this.decisionCards(result.profile?.key, result.fields || [], f => f.value, renderField);
         const chips = [result.provider && result.provider.model_id, result.timing && result.timing.total_ms != null ? result.timing.total_ms + " ms" : "", result.attempts ? result.attempts + (result.attempts === 1 ? " attempt" : " attempts") : "", result.fallback && result.fallback.used ? "fallback used" : ""].filter(Boolean).map(c => `<span class="dp-chip">${this.escape(c)}</span>`).join("");
         const details = {profile: result.profile, provider: result.provider, timing: result.timing, attempts: result.attempts, fallback: result.fallback, warnings: result.warnings, candidate_scores: result.display && result.display.candidate_scores, provider_logits: result.display && result.display.provider_logits};
-        root.innerHTML = `<div class="dp-banner ok">✓ Decision completed</div><div class="dp-chips">${chips}</div>${fields}<details class="dp-details"><summary>Execution details</summary><pre>${this.escape(JSON.stringify(details, null, 2))}</pre></details><details class="dp-details"><summary>Normalized JSON</summary><pre>${this.escape(JSON.stringify(result, null, 2))}</pre></details>`;
+        root.innerHTML = `${localSummary || '<div class="dp-banner ok">✓ Decision completed</div>'}<div class="dp-chips">${chips}</div>${fields}<details class="dp-details"><summary>Execution details</summary><pre>${this.escape(JSON.stringify(details, null, 2))}</pre></details><details class="dp-details"><summary>Normalized JSON</summary><pre>${this.escape(JSON.stringify(result, null, 2))}</pre></details>`;
     },
     async playgroundCopy() { if (!this.lastPlaygroundResult) return; try { await navigator.clipboard.writeText(JSON.stringify(this.lastPlaygroundResult, null, 2)); if (window.toast) toast.show("Normalized result copied", "success"); } catch (_) { this.playgroundError("Could not copy the result."); } },
 
