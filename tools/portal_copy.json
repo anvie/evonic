@@ -10,11 +10,11 @@
       "properties": {
         "source": {
           "type": "string",
-          "description": "Source file path. Use /_portal/<name>/... for portal files, or a workspace-relative path for files in your working directory."
+          "description": "Source file path. Prefer /_attachment/<numeric ID> for incoming attachments. Use /_portal/<name>/... for portal files, or a workspace-relative path for files in your working directory."
         },
         "destination": {
           "type": "string",
-          "description": "Destination file path. Use /_portal/<name>/... for portal files, or a workspace-relative path for files in your working directory."
+          "description": "Destination file path. /_self/ and /_attachment/ are unsupported destinations. Use /_portal/<name>/... for portal files, or a workspace-relative path for files in your working directory."
         }
       },
       "required": ["source", "destination"]

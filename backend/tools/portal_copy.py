@@ -11,6 +11,7 @@ Source and destination paths can be:
     database so they can be copied to remote workplaces or other locations.
 """
 
+import logging
 import os
 import threading
 import time
@@ -18,7 +19,7 @@ import uuid
 
 from backend.tools._attachment import is_attachment_path, resolve_attachment_path
 from backend.tools._portal import is_portal_path, resolve_portal_path
-from backend.tools._workspace import resolve_workspace_path
+from backend.tools._workspace import is_self_path, resolve_workspace_path
 from backend.tools.lib.transfer_engine import TransferEngine, backend_type_name, _ASYNC_THRESHOLD
 
 try:
@@ -33,6 +34,9 @@ def _resolve_path(agent, path):
     Returns (backend, real_path) on success, or (None, error_message) on failure.
     """
     agent_id = (agent or {}).get('id')
+
+    if is_self_path(path):
+        return None, "portal_copy does not support /_self/. Use a workspace path and save_artifact."
 
     if is_attachment_path(path):
         return resolve_attachment_path(agent, path)
@@ -99,6 +103,9 @@ def execute(agent, args: dict) -> dict:
     if not destination:
         return {'error': "Missing required argument: 'destination'"}
 
+    if is_attachment_path(destination):
+        return {'error': 'Attachment IDs are read-only.'}
+
     # Resolve source
     src_backend, src_path = _resolve_path(agent, source)
     if src_backend is None:
@@ -114,6 +121,32 @@ def execute(agent, args: dict) -> dict:
     if not stat.get('exists'):
         return {'error': f'Source file not found: {source}'}
     total_bytes = stat.get('size', 0)
+
+    # A scratchpad may live only in the sandbox namespace. A host-side
+    # shutil copy can report success for a completely different file.
+    image = source.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')) or is_attachment_path(source)
+    if total_bytes <= _ASYNC_THRESHOLD and image and not (
+            is_portal_path(source) or is_portal_path(destination)):
+        try:
+            data = src_backend.cat_file_bytes(src_path).get('bytes')
+            if data is None or len(data) != total_bytes:
+                return {'error': 'Source read failed or size changed during transfer.'}
+            written = dst_backend.write_file_bytes(dst_path, data, create_dirs=True)
+            if 'error' in written:
+                return written
+            check = dst_backend.file_stat(dst_path)
+            verified = (check.get('exists') and check.get('size') == total_bytes
+                        and dst_backend.cat_file_bytes(dst_path).get('bytes') == data)
+            logging.getLogger(__name__).debug(
+                'photo copy src=%s dst=%s verified=%s',
+                type(src_backend).__name__, type(dst_backend).__name__, verified)
+            if not verified:
+                return {'error': 'Copy failed destination read-back verification.',
+                        'code': 'destination_verification_failed'}
+            return {'result': 'success', 'source': source, 'destination': destination,
+                    'bytes_copied': total_bytes, 'verified': True}
+        except (OSError, RuntimeError):
+            return {'error': 'Could not transfer or verify file on the execution backend.'}
 
     engine = TransferEngine()
 
