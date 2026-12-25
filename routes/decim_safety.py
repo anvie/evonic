@@ -310,7 +310,7 @@ def _tester_result(settings, decision, fallback_reason, payload, tool_type) -> d
             reason = (
                 f"Provider returned '{decision.decision}' at {decision.confidence:.2f} confidence, "
                 f"below the configured minimum ({settings.minimum_confidence}) — "
-                f"production would fall back to HMADS."
+                "production weighs this decision against HMADS."
             )
         elif decision.reason:
             reason = _sanitize_tester_reason(decision.reason)

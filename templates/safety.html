@@ -210,7 +210,7 @@
                         <li>the circuit breaker is open</li>
                         <li>the decision is malformed</li>
                     </ul>
-                    <p>If the model's confidence is below <code>minimum_confidence</code>, HMADS and the model vote and the stricter verdict wins.</p>
+                    <p>Below <code>minimum_confidence</code>, the stricter verdict normally wins. A low-confidence review is ignored only for recognized read-only operations with no HMADS findings or flagged risks.</p>
                     <p>Identical inputs always produce identical outcomes.</p>
                 </div>
             </aside>
@@ -334,7 +334,7 @@
                             <label class="dc-label" for="dc-confidence">Minimum confidence</label>
                             <span class="save-status" id="dc-status-confidence" aria-live="polite"></span>
                         </div>
-                        <span class="dc-desc">A model decision at or above this confidence is final. Below it, HMADS and the model vote and the stricter verdict wins.</span>
+                        <span class="dc-desc">Below this threshold, a review alone can be cleared for recognized read-only commands and literal Python output. At or above it, review requires approval. Risk flags, local findings and block decisions still apply.</span>
                     </div>
                     <div class="dc-row-control">
                         <div class="dc-conf">

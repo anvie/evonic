@@ -1569,7 +1569,7 @@
 
             var notes = [];
             if (d.fallback_reason === "low_confidence") {
-                notes.push("Production would treat this as a vote: HMADS and the model both count and the stricter verdict wins (confidence below the configured minimum).");
+                notes.push("Below the minimum confidence, the stricter verdict normally wins. A low-confidence review is ignored only for recognized read-only operations with no HMADS findings or flagged risks.");
             } else if (d.fallback_reason) {
                 notes.push("Fallback reason: " + d.fallback_reason + ".");
             }

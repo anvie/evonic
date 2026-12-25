@@ -586,3 +586,11 @@ def test_validate_settings_accepts_valid_mapping():
     assert settings.enabled is True
     assert settings.mode == "enforce"
     assert settings.minimum_confidence == pytest.approx(0.95)
+
+
+def test_low_confidence_review_on_listing_defers_to_clean_hmads():
+    pipeline = _pipeline(_Provider(_decision("review", .197)))
+    result = pipeline.check("ls -la . 2>/dev/null | head -30", tool_type="bash",
+                            decim_settings=_settings(mode="enforce", minimum_confidence=.40))
+    assert result["level"] == "safe"
+    assert result["decim_safety"]["low_confidence_review_ignored"]
