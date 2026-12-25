@@ -315,6 +315,27 @@ def _persist_image(agent: Mapping[str, Any], filename: str, data: bytes) -> str:
     return filename
 
 
+def _compose(agent, args, request, config):
+    from backend.tools.lib.photo_inputs import compose_banner, load_photo
+
+    if request.count != 1 or request.output_format != "png" or args.get("reference_image_ids"):
+        raise ImageGenerationError(SafeErrorCode.INVALID_REQUEST, "Use one original attachment and PNG output.")
+    with _request_budget(agent, config, 1):
+        try:
+            photo_id = args["original_attachment_id"]
+            _, data = load_photo(agent, photo_id)
+            organization = _optional_text(args, "organization", 80)
+            png, box = compose_banner(data, request.prompt, organization, request.size)
+        except ValueError as exc:
+            raise ImageGenerationError(SafeErrorCode.INVALID_REQUEST, str(exc)) from exc
+        filename = _persist_image(agent, f"banner-{time.time_ns()}.png", png)
+        _audit_event(agent, "success", provider="local-layout", image_count=1)
+        return {"status": "success", "provider": "local-layout", "original_attachment_id": photo_id,
+                "headline": request.prompt, "organization": organization,
+                "artifacts": [{"filename": filename, "mime_type": "image/png",
+                               "size": len(png), "photo_box": box}]}
+
+
 def execute(agent: dict, args: dict) -> dict:
     """Generate images through one configured provider and return artifact metadata."""
     try:
@@ -325,6 +346,8 @@ def execute(agent: dict, args: dict) -> dict:
             config.get("max_images_per_request"), 1, "max_images_per_request", maximum=_MAX_IMAGES_PER_REQUEST
         )
         request = _normalize_request(args, configured_limit)
+        if "original_attachment_id" in args:
+            return _compose(agent, args, request, config)
         provider = _resolve_provider(args, config)
         with _request_budget(agent, config, request.count):
             result = provider_registry.generate(request, config, provider_id=provider.id)

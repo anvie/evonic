@@ -3,10 +3,18 @@
     "type": "function",
     "function": {
       "name": "generate_image",
-      "description": "Generate validated image artifacts through an enabled Image Generator provider. Specify provider to override the configured default.",
+      "description": "Generate images or compose a local PNG banner with original_attachment_id. For an unchanged photo use local composition, never invent a replacement portrait. Specify provider to override the configured default.",
       "parameters": {
         "type": "object",
         "properties": {
+          "original_attachment_id": {
+            "type": "integer",
+            "description": "Preserve this session photo in a local banner. Use prompt for the exact printed headline, organization for the sender, size e.g. 1080x1350. No external provider. If multiple photos are ambiguous, ask which one."
+          },
+          "organization": {
+            "type": "string",
+            "description": "Exact organization name required for local banners."
+          },
           "prompt": {
             "type": "string",
             "description": "Text description of the image to generate."
