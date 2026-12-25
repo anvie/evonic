@@ -596,6 +596,9 @@ def test_execute():
     passed += 1
 
     print('Test 7: Timeout enforcement')
+    # Start this independent wait with a fresh budget after the file probes.
+    from backend.tools.lib.polling_guard import reset_poll_budget
+    reset_poll_budget('', agent['session_id'])
     r = execute(agent, {'script': 'sleep 8', 'timeout': 2})
     assert 'timed out' in r.get('error', '').lower() or r.get('exit_code', 0) != 0, r
     passed += 1
