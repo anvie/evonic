@@ -191,6 +191,20 @@ def test_shared_channel_listing_cleans_expired_inbox_entries(client, chan_id):
     assert client.get('/api/shared-channels').get_json()['channels'][0]['inbox_count'] == 0
 
 
+def test_reassign_route_preserves_contact_and_other_routes(client, chan_id, agent_a):
+    db.create_agent({'id': 'agent-b', 'name': 'Agent B'})
+    db.update_channel(chan_id, {'config': {
+        'routes': {'628111': agent_a, '628222': agent_a},
+        'user_names': {'628111': 'Budi'},
+    }})
+    response = client.post(f'/api/shared-channels/{chan_id}/routes',
+                           json={'user_id': '628111', 'agent_id': 'agent-b'})
+    assert response.get_json()['success']
+    config = db.get_channel(chan_id)['config']
+    assert config['routes'] == {'628111': 'agent-b', '628222': agent_a}
+    assert config['user_names'] == {'628111': 'Budi'}
+
+
 def test_routes_add_and_remove(client, chan_id, agent_a):
     resp = client.post(f'/api/shared-channels/{chan_id}/routes',
                        json={'user_id': '+62 812-345', 'agent_id': agent_a,

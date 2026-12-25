@@ -1100,6 +1100,9 @@ html.dark mark, html.dark .search-mark { background: rgb(250 204 21 / .28); box-
 .sc-input { width: 100%; height: 2.5rem; min-height: 2.5rem; padding: 0 .875rem; font-size: .875rem; line-height: 1.25rem; color: var(--text-primary); background: var(--st-field-bg); border: 1px solid var(--st-field-line); border-radius: .625rem; }
 .sc-input::placeholder { color: var(--text-muted); }
 .sc-input:focus { outline: none; border-color: #818cf8; box-shadow: 0 0 0 3px rgb(99 102 241 / .16); background: var(--bg-card); }
+#sc-agent-dialog { width: min(28rem, calc(100vw - 2rem)); margin: auto; }
+#sc-agent-dialog::backdrop { background: rgb(15 23 42 / .5); }
+#sc-agent-options { max-height: 40vh; }
 .sc-routes-search { position: relative; width: 100%; max-width: 28rem; margin-bottom: .75rem; }
 .sc-routes-search .sc-input { padding-left: 2.5rem; }
 .sc-routes-search-ico { position: absolute; left: .875rem; top: 50%; width: 16px; height: 16px; transform: translateY(-50%); color: var(--text-muted); pointer-events: none; }
