@@ -1,6 +1,5 @@
 """Synthetic DeepSeek test only. No Evonic tool definitions, logs or user data."""
 import argparse
-from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -91,7 +90,6 @@ def live(candidate, indices, run_number=1):
         got_report = got_fee = False
         start = time.monotonic()
         for step in range(5):
-            stamp = datetime.now(timezone.utc).isoformat(timespec='seconds')
             t = time.monotonic()
             response = requests.post('https://api.deepseek.com/chat/completions',
                 headers={'Authorization': 'Bearer ' + key}, timeout=100, allow_redirects=False,
@@ -102,7 +100,7 @@ def live(candidate, indices, run_number=1):
             usage = result['usage']
             choice = result['choices'][0]
             msg = choice['message']
-            metrics.append(dict(utc=stamp, seconds=round(time.monotonic()-t, 3),
+            metrics.append(dict(seconds=round(time.monotonic()-t, 3),
                                 model=result['model'], input=usage['prompt_tokens'],
                                 hit=usage.get('prompt_cache_hit_tokens'), miss=usage.get('prompt_cache_miss_tokens'),
                                 output=usage['completion_tokens'], finish=choice['finish_reason']))

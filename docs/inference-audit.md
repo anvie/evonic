@@ -1,12 +1,12 @@
 # Audit inference Evonic
 
-Basis kode `7fe29f78`. Audit lokal 24 Desember 2026. Angka historis mencakup berbagai versi aplikasi dan workload pengujian. Semua angka setelah perubahan berasal dari pengujian lokal tanpa memanggil model eksternal.
+Dokumen ini menjelaskan metode audit dan eksperimen sintetis. Statistik penggunaan deployment dan identitas model internal tidak dipublikasikan.
 
 ## 1. Executive Summary
 
-**Prioritas utama adalah penggunaan ulang konteks pada awal turn.** Dari 81.351.865 token input tanpa cache di trace terpilih, 61.729.149 berada pada request pertama segmen. Sebaliknya, 9.417 transisi yang hanya menambahkan pesan dengan model dan tool tetap semuanya melaporkan sebagian input terbaca dari cache. Mengubah riwayat pada tiap iterasi berpotensi mengorbankan keuntungan ini.
+**Prioritaskan penggunaan ulang konteks di awal turn.** Bandingkan request pertama dengan iterasi yang hanya menambahkan pesan. Perubahan jam, state, atau daftar tool di depan konteks dapat menghalangi penggunaan ulang prefix.
 
-Patch memindahkan jam otomatis, mempertahankan instruksi skill aktif, menghilangkan pembangunan tool ganda, memadatkan JSON dan memperbaiki telemetri cache. Replay hasil tool turun 408.731 token ekuivalen cl100k. Penghematan bersih seluruh sistem, tagihan, TTFT, memori dan kualitas agen masih perlu A/B dengan model. Belum ada perubahan model, izin tool, batas reasoning, kebijakan retensi maupun konfigurasi server.
+Pisahkan jam otomatis, pertahankan instruksi skill aktif, bangun daftar tool sekali per turn dan padatkan JSON tanpa mengubah nilai. Ukur token, biaya, TTFT, memori dan kualitas secara terpisah. Lihat [uji prefix](inference-benchmark-turn-prefix.md), [seleksi tool](inference-benchmark-tool-exposure.md) dan [hasil tool](inference-benchmark-tool-results.md).
 
 ## 2. Current Architecture Analysis
 
@@ -19,44 +19,15 @@ Patch memindahkan jam otomatis, mempertahankan instruksi skill aktif, menghilang
 
 ## 3. Token Consumption Breakdown
 
-**Sampel A, trace.** Dari 27.788 baris pada 428 file, dipakai 14.025 dengan model, messages, prompt positif dari `response.usage`, durasi positif dan tanpa fixture `fallback-model`. Semuanya memiliki angka cache valid. Segmen adalah rangkaian berurutan dalam satu file untuk agent, session dan turn_index sama. Baris terlewat memutus rangkaian. Ada 3.927 segmen. Segmen tidak membuktikan tugas berhasil.
+**Sampel A, trace.** Pilih baris dengan model teridentifikasi, messages, prompt positif dari `response.usage` serta durasi positif. Keluarkan fixture `fallback-model`. Satu segmen mencakup baris berurutan dalam satu file dengan agent, sesi dan turn yang sama. Baris terlewat memutus segmen. Ukur cakupan cache terpisah dari hit rate. Segmentasi tidak membuktikan keberhasilan tugas.
 
-| Model pada trace | Request | Input | Output | Hit request | Hit token |
-|---|---:|---:|---:|---:|---:|
-| Gemma4-12B | 10.622 | 220.781.758 | 2.649.773 | 64,16% | 69,06% |
-| Qwen3.5-9B | 1.275 | 46.868.376 | 214.177 | 79,61% | 91,25% |
-| deepseek-v4-flash | 1.095 | 37.464.628 | 614.875 | 99,18% | 85,74% |
-| deepseek-v4-pro | 218 | 9.087.432 | 130.073 | 95,87% | 86,96% |
-| evonic/evomodel-v1.7-Q8 | 596 | 9.564.199 | 146.810 | 93,12% | 90,07% |
-| Semua, termasuk model lain | 14.025 | 327.664.357 | 3.898.890 | 69,87% | 75,17% |
+Bandingkan median dan p95 durasi serta ukuran prompt untuk request pertama dan lanjutan. Ukur delta terhadap request sebelumnya dan awal segmen. Segmen panjang menyumbang lebih banyak observasi.
 
-Cache read 246.312.492 token, 9.799 request. Durasi per call p50/p95 2.357/10.869 ms. Prompt p50/p95 16.441/67.971. Median awal 14.583, median iterasi lanjutan 17.193,5. Delta terhadap call sebelumnya p50/p95 +444/+3.260. Delta setiap call lanjutan terhadap awal segmen +3.632/+63.100. Sampel panjang berkontribusi lebih banyak observasi.
+Hitung token `cl100k_base` per bagian untuk system, user, assistant, tool, riwayat reasoning, schema dan panggilan fungsi. Sertakan pengiriman ulang. Serialisasi schema dan panggilan dengan `json.dumps`. Gambar, pembungkus template dan bagian nonteks bisa membuat estimasi berbeda dari tagihan.
 
-**Komponen estimasi lokal.** Penghitungan cl100k_base per bagian teks yang dikirim ulang, termasuk pengulangan antarpanggilan. Tokenisasi JSON schema dan call memakai json.dumps. Tidak termasuk semua pembungkus template, gambar atau chunk nonteks. Angka ini tidak bisa direkonsiliasi langsung ke tagihan.
+**Sampel B, Token Monitor.** Gunakan kueri baca saja pada bagian 11. Kelompokkan input dan output menurut sumber, termasuk agent utama, pengelola pengetahuan, explorer, CMP, ringkasan dan memori. Hindari menjumlahkan sampel A dan B karena keduanya dapat mencakup request yang sama.
 
-| Bagian | Token lokal |
-|---|---:|
-| Hasil tool | 92.702.691 |
-| Schema tool | 80.105.815 |
-| System gabungan | 65.597.277 |
-| reasoning_content dalam riwayat | 30.439.450 |
-| Tool calls | 22.015.902 |
-| User | 21.771.233 |
-| Assistant teks | 9.964.628 |
-
-**Sampel B, Token Monitor.** Database lokal dibaca read-only. Dari 32.388 baris periode 27 Juni–6 Desember 2026 UTC, 28.837 memenuhi `estimated=0 AND duration_ms>0`, total 532.446.146 input dan 12.697.122 output. Jangan menjumlahkannya dengan A karena tumpang tindih. Provider kosong pada 25.959 baris terpilih. Nama model tidak menentukan mesin atau tarif.
-
-| Source | Call | Input | Output |
-|---|---:|---:|---:|
-| agent_turn | 18.396 | 466.967.715 | 5.393.858 |
-| kb_organizer | 1.067 | 28.372.220 | 580.329 |
-| explorer | 1.077 | 14.966.169 | 185.830 |
-| cmp | 1.708 | 7.405.568 | 819.528 |
-| summarizer | 1.421 | 7.231.092 | 3.879.311 |
-| memory | 455 | 815.803 | 368.956 |
-| other | 4.369 | 6.416.463 | 1.055.508 |
-
-Summarizer menonjol pada output. Di sampel A, explorer dan organizer masing-masing memakai 5.463.953 dan 4.192.308 input. Overhead delegasi bersih belum diketahui karena tidak ada pembanding tugas sama tanpa delegasi. Skill, KB, plan dan identitas sering sudah tergabung menjadi satu system. Diperlukan penghitung sebelum penggabungan untuk memisahkannya secara andal.
+Ukur overhead delegasi pada tugas sebanding dengan dan tanpa delegasi. Untuk memisahkan kontribusi skill, KB, plan dan identitas, ukur sebelum blok system digabungkan.
 
 ## 4. KV Cache & Prompt Caching Audit
 
@@ -64,11 +35,11 @@ Summarizer menonjol pada output. Di sampel A, explorer dan organizer masing-masi
 |---|---|---|
 | Token | Input dan output logis | Cache hit tetap memakai jendela konteks. |
 | Biaya | Baca, tulis, input biasa, output per SKU | Diskon dan harga tulis bergantung kontrak. |
-| Prefill | prompt_n, prompt_ms atau metrik engine | Read bisa mengurangi komputasi prefix. 12.472 trace bertiming mencatat 73.329.018 prompt_n dan 16.409.018 ms prompt_ms dibulatkan. |
+| Prefill | prompt_n, prompt_ms atau metrik engine | Bandingkan komputasi prefix dengan dan tanpa cache read. |
 | Memori KV | Blok aktif, kapasitas, eviction, byte per perangkat | Reuse bisa memperpanjang residensi. Token API tidak mengukur VRAM. |
 | Latency | TTFT, decode, antrean dan end-to-end | Prefill hanya satu bagian dari latensi. |
 
-**Provider dan engine.** Token Monitor mencatat llama.cpp serta provider custom dengan model DeepSeek. Jalur lain di bawah adalah kemampuan kode atau opsi infrastruktur. Dukungan aktual harus ditentukan per endpoint dan versi.
+**Provider dan engine.** Cocokkan dukungan cache dengan endpoint, versi dan konfigurasi yang sedang diuji.
 
 - DeepSeek mendokumentasikan reuse otomatis berdasarkan prefix, batas request, prefix bersama dan interval. Pembuatan dapat memerlukan beberapa detik, pembersihan umumnya dalam hitungan jam hingga hari. Bandingkan hit/miss native dengan field kompatibel tanpa menjumlahkan keduanya. Gateway custom bisa berbeda. [DeepSeek Context Caching](https://api-docs.deepseek.com/guides/kv_cache/)
 - llama.cpp menyediakan pengaturan cache prompt, slot, reuse melalui KV shifting dan tipe K/V. Cek versi binary, flag, konkurensi dan kebijakan slot sebelum tuning. Nama file bobot Q4 atau Q8 tidak menetapkan tipe KV. [llama.cpp server](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
@@ -81,27 +52,21 @@ Tidak ada akses yang diasumsikan ke KV internal API managed. Evonic tidak menamb
 
 ## 5. Root Cause Analysis
 
-| Kategori transisi di A | Request | Hit request | Hit token | Input tanpa read |
-|---|---:|---:|---:|---:|
-| Awal segmen | 3.927 | 6,01% | 1,26% | 61.729.149 |
-| Hanya append | 9.417 | 100% | 96,96% | 7.632.172 |
-| Perubahan awal pada system berpenanda Agent State | 551 | 14,34% | 4,57% | 10.319.131 |
-| Schema atau urutan tool berubah | 82 | 23,17% | 12,93% | 1.576.673 |
-| Perbedaan awal pada pesan user | 48 | 100% | 93,47% | 94.740 |
+Kelompokkan transisi menjadi awal segmen, penambahan pesan saja, perubahan schema atau urutan tool, serta perubahan pesan system atau user. Catat blok pertama yang berubah, hit per request, hit per token dan input tanpa read untuk setiap kelompok.
 
-Antarsegmen bersebelahan dengan sesi, agen dan model sama, 3.492 pasangan memiliki tool sama tetapi pesan pertama berubah. Pada 1.727 pasangan, menghapus blok jam membuat teks pertama identik. Hanya 26 dari 1.727 request itu melaporkan hit, dengan 33.245.407 token tanpa read. Ini subset awal segmen. Pesan berikutnya, jeda, routing, slot dan eviction tetap bisa berbeda. Penanda Agent State juga bisa berada dalam system gabungan yang berubah karena bagian lain. Korelasi ini berguna untuk memilih eksperimen, bukan proyeksi penghematan.
+Untuk dua segmen bersebelahan dengan agent, sesi, model dan tool sama, bandingkan pesan system pertama sebelum dan sesudah menghilangkan jam otomatis pada salinan analisis. Identifikasi kasus yang menjadi identik. Kendalikan jeda, routing, slot dan eviction sebelum menyimpulkan pengaruh jam terhadap cache.
 
 ## 6. Identified Inefficiencies
 
 - Jam per detik mendahului petunjuk workspace, perintah dan artefak. Placeholder inline dan variabel sesi juga dapat mengubah awal prompt. State, ledger, CMP dan summary yang diperbarui bisa memotong reuse karena system dikonsolidasikan di depan.
 - Pada jalur tanpa prefetch, build_tools dipanggil kembali tanpa session_id. Perhitungan kedua berpotensi mengabaikan suppressor sesi. Pruning mulai iterasi ketiga dapat mengubah schema. Schema stabil bernilai tinggi walaupun panjang.
 - Receipt skill menggantikan pesan yang dirujuk. Pada sesi yang dipulihkan model dapat kehilangan satu-satunya instruksi. use_skill juga dapat mengulangi system_md di hasil tool. Jangan hapus salinan terakhir saat kompaksi.
-- Ada 1.652 pengulangan objek function persis dari 10.798 call dalam segmen setelah pengurutan key. Ini termasuk polling, verifikasi dan kemungkinan mutasi. Tidak semua dapat dihilangkan. Repetisi reasoning semantik belum terukur.
+- Bandingkan objek `function` setelah pengurutan key untuk mendeteksi pengulangan dalam segmen. Bedakan polling, verifikasi dan mutasi dari pembacaan berulang. Kemiripan semantik reasoning membutuhkan evaluasi tersendiri.
 - Estimator lokal tidak sepenuhnya menghitung reasoning_content, gambar dan chat template. Estimasi event yang kehilangan usage sebelumnya juga melewatkan schema dan argumen. Token Monitor lama menghitung biaya dari input/output biasa dan menyebut selisih prompt-read sebagai billable_input_tokens. Read dapat tetap ditagih.
 
 ## 7. Prioritized Optimization Matrix
 
-Dampak adalah prioritas rekayasa berdasarkan paparan yang terukur. Angka paparan tidak seluruhnya bisa dihemat. Kompleksitas dan risiko relatif terhadap harness sekarang.
+Dampak adalah prioritas rekayasa untuk diuji pada workload yang representatif. Kompleksitas dan risiko relatif terhadap harness sekarang.
 
 | ID | Intervensi | Dampak utama | Kompleksitas | Risiko | Status |
 |---|---|---|---|---|---|
@@ -151,19 +116,19 @@ Susun satu snapshot izin per turn, lalu pisahkan blok menurut laju perubahannya.
 
 ### F — Routing awal turn
 
-Di `llm_client.py` dan server llama.cpp, kelompokkan `(model, template_version, session_epoch, worker, idle_bucket)` lalu bandingkan request sesi sama pada worker sama dan berbeda. Lihat log slot tanpa prompt. Periksa cache_prompt, ukuran slot, eviction dan konkurensi. 61.729.149 token awal tanpa read adalah paparan. Manfaat biaya bergantung tarif atau pengurangan waktu compute lokal. Jangan mengunci slot lintas pengguna atau meneruskan ID mentah ke endpoint asing. Uji satu klien lalu konkurensi produksi dan p95 antrean. Batalkan affinity bila pemerataan beban memburuk.
+Di `llm_client.py` dan server llama.cpp, kelompokkan `(model, template_version, session_epoch, worker, idle_bucket)` lalu bandingkan request sesi sama pada worker sama dan berbeda. Lihat log slot tanpa prompt. Periksa cache_prompt, ukuran slot, eviction dan konkurensi. Ukur input tanpa read pada awal turn. Manfaat biaya bergantung tarif atau pengurangan waktu compute lokal. Jangan mengunci slot lintas pengguna atau meneruskan ID mentah ke endpoint asing. Uji satu klien lalu konkurensi produksi dan p95 antrean. Batalkan affinity bila pemerataan beban memburuk.
 
 ### G — State, schema dan kompaksi
 
-Di `agent_state.py::render`, `active_context.py`, `request_budget.py` dan `llm_loop.py::_prune_tools`, simulasikan `keep = fits_with_reserve and cost_keep <= cost_rewrite`. Jangan pernah menahan pembaruan izin atau status tugas. Stabilkan bagian plan yang identik, gunakan lazy load sesuai manifest dan pertahankan schema selama fase tugas bila muat. Hindari mengganti ledger terus-menerus dengan dua ambang terpisah untuk masuk dan keluar kompaksi. Snapshot hanya diperbarui saat batas, perubahan kemampuan atau fase. Perubahan system berpenanda state dan perubahan tool mencakup sekitar 11,90 juta input tanpa read. Verifikasi rasio read, ukuran ledger, JSON valid, alat terlambat tersedia, overflow, task recall dan loop panjang. Jangan mengurangi reasoning_content yang disyaratkan provider.
+Di `agent_state.py::render`, `active_context.py`, `request_budget.py` dan `llm_loop.py::_prune_tools`, simulasikan `keep = fits_with_reserve and cost_keep <= cost_rewrite`. Jangan pernah menahan pembaruan izin atau status tugas. Stabilkan bagian plan yang identik, gunakan lazy load sesuai manifest dan pertahankan schema selama fase tugas bila muat. Hindari mengganti ledger terus-menerus dengan dua ambang terpisah untuk masuk dan keluar kompaksi. Snapshot hanya diperbarui saat batas, perubahan kemampuan atau fase. Ukur input tanpa read yang terkait perubahan state dan tool. Verifikasi rasio read, ukuran ledger, JSON valid, alat terlambat tersedia, overflow, task recall dan loop panjang. Jangan mengurangi reasoning_content yang disyaratkan provider.
 
 ### H — Tool besar dan pengulangan
 
-Di `backend/tools/`, `llm_tool_executor.py` dan `llm_loop.py`, gunakan `read(path, offset, limit, revision)` dengan jumlah total, cursor dan referensi hasil yang hanya bisa dibuka pemilik sesi setelah pemeriksaan akses. Prioritaskan filter sebelum serialisasi. Memoisasi per turn hanya untuk read deterministik dengan versi sumber identik. Batalkan saat mutasi, perubahan izin atau epoch. Gabungkan pembacaan independen melalui executor paralel yang ada. Jangan memoize polling, secret, eksekusi shell, mutasi atau pemeriksaan sesudah perubahan. Hasil lebih kecil mengurangi input berulang tetapi pagination dapat menambah call. Bandingkan total call, byte, TTFT, jawaban pada informasi halaman akhir dan isolasi referensi. Ukur bagian aman dari 1.652 pengulangan terlebih dahulu.
+Di `backend/tools/`, `llm_tool_executor.py` dan `llm_loop.py`, gunakan `read(path, offset, limit, revision)` dengan jumlah total, cursor dan referensi hasil yang hanya bisa dibuka pemilik sesi setelah pemeriksaan akses. Prioritaskan filter sebelum serialisasi. Memoisasi per turn hanya untuk read deterministik dengan versi sumber identik. Batalkan saat mutasi, perubahan izin atau epoch. Gabungkan pembacaan independen melalui executor paralel yang ada. Jangan memoize polling, secret, eksekusi shell, mutasi atau pemeriksaan sesudah perubahan. Hasil lebih kecil mengurangi input berulang tetapi pagination dapat menambah call. Bandingkan total call, byte, TTFT, jawaban pada informasi halaman akhir dan isolasi referensi. Identifikasi pengulangan yang aman untuk dilewati terlebih dahulu.
 
 ### I — Memori dan ringkasan
 
-Di `summarizer.py`, `summary_compactor.py`, `evomem_client.py` dan `cmp/compactor.py`, terapkan pemeriksaan `if last_summarized_id == eligible_tail_id: skip` sebelum antrean dan setelah lock bila belum dicakup watermark jalur terkait. Uji ringkasan delta untuk pesan baru dengan ledger keputusan, batasan, entitas dan bukti. Ambil detail KB melalui retrieval berizin, stabilkan urutan skor seri dan simpan referensi sumber. Jangan memasukkan pesan no_memory. Paparan summarizer 3.879.311 output. Delta dapat mengurangi decode, tetapi ringkasan baru mengubah prefix. Uji LongMemEval, CMP, recall entitas, bukti, URL, instruksi bertentangan dan pemulihan setelah clear.
+Di `summarizer.py`, `summary_compactor.py`, `evomem_client.py` dan `cmp/compactor.py`, terapkan pemeriksaan `if last_summarized_id == eligible_tail_id: skip` sebelum antrean dan setelah lock bila belum dicakup watermark jalur terkait. Uji ringkasan delta untuk pesan baru dengan ledger keputusan, batasan, entitas dan bukti. Ambil detail KB melalui retrieval berizin, stabilkan urutan skor seri dan simpan referensi sumber. Jangan memasukkan pesan no_memory. Delta dapat mengurangi decode, tetapi ringkasan baru mengubah prefix. Uji LongMemEval, CMP, recall entitas, bukti, URL, instruksi bertentangan dan pemulihan setelah clear.
 
 ### J — Orkestrasi
 
@@ -180,20 +145,20 @@ Pada server yang dikelola sendiri ukur `active_blocks * bytes_per_block` dan byt
 ## 10. Implementation Roadmap
 
 1. **Patch lokal A–E.** Jalankan regresi dan periksa migrasi pada salinan database. Pisahkan cold start setelah deploy. Catat ukuran prompt dan pertambahan token skill.
-2. **Canary F dan B.** Mulai dengan Gemma4-12B jika masih digunakan karena kontribusi historis terbesar. Cocokkan endpoint aktif terlebih dahulu. Rekam semua attempt, termasuk error dan waktu token pertama. Bandingkan jam lama dan baru pada worker sama.
+2. **Canary F dan B.** Mulai dengan model yang mewakili workload target. Rekam semua attempt, termasuk error dan waktu token pertama. Bandingkan jam lama dan baru pada worker sama.
 3. **Shadow G–J.** Hitung keputusan alternatif tanpa mengubah request. Uji satu faktor per eksperimen. Prioritaskan awal turn, lalu state dan output ringkasan. Aktifkan pagination dan memo hanya untuk tool yang terbukti aman.
 4. **K dan L bersyarat.** Gunakan tarif kontrak aktual dan versi engine deployment. Lanjutkan hanya setelah kualitas, privasi dan biaya per sukses lolos. Rollback per perubahan kode atau konfigurasi. Kolom tambahan tetap nullable.
 
 ## 11. Benchmark & Validation Strategy
 
-Jalankan lokal dari akar repo dengan encoding cl100k_base tersedia. Skrip tidak mengirim trace untuk inference. Output berisi agregat termasuk nama model. Periksa alias lokal sebelum membagikan.
+Jalankan lokal dari akar repo dengan encoding cl100k_base tersedia. Skrip tidak mengirim trace untuk inference. Label model dan jenis agent diberi nomor dalam setiap eksekusi. Simpan laporan penggunaan operasional di luar repositori.
 
 ```bash
 .venv/bin/python scripts/audit_inference.py --baseline
 .venv/bin/python scripts/audit_inference.py
 ```
 
-Gunakan `--root` ke snapshot direktori agents yang sama untuk perbandingan ketat. Saat audit, file aktif bertambah dari 27.788 menjadi 27.909 baris setelah tes. Jumlah dan total token sampel lolos tetap sama. SQL untuk mengulang sampel B pada database Token Monitor dalam mode read-only.
+Gunakan `--root` untuk membandingkan snapshot arsip yang sama. Ulangi sampel B dengan kueri baca saja berikut pada database Token Monitor.
 
 ```sql
 SELECT source, COUNT(*), SUM(prompt_tokens), SUM(completion_tokens)
@@ -203,13 +168,12 @@ GROUP BY source ORDER BY SUM(prompt_tokens) DESC;
 
 | Pengujian | Sebelum | Sesudah | Batas kesimpulan |
 |---|---:|---:|---|
-| Replay komponen tool cl100k | 92.702.691 | 92.293.960 | 408.731 lebih sedikit pada 148.400 kemunculan yang berubah. Termasuk history berulang. |
 | Prefix identik dua build prompt dasar | 21 | 444 | Total 453 token pada kedua versi, jam berselisih satu detik. |
 | Build daftar tool jalur normal tanpa prefetch | 2 | 1 | Hitungan jalur kode, bukan waktu server. |
 | Fixture HTTP Anthropic input biasa 20, read 1.200, creation 200 | 20 | 1.420 | Koreksi accounting. Output 8, total benar 1.428. |
 | Biaya, hit aktual, TTFT, VRAM, kualitas sesudah deploy | — | — | Belum diuji dengan live inference. |
 
-Replay hanya memvariasikan format hasil tool. Normalizer HTTP mengubah tanda kutip. Untuk replay saja, skrip mencoba membaliknya, memeriksa normalisasi kembali dan kesetaraan nilai JSON, lalu menormalisasi hasil. Rekonstruksi tidak unik sehingga angka ini estimasi lokal. Runtime memadatkan sebelum normalisasi. Uji prefix membandingkan fungsi asli pada commit basis dengan patch, static prompt `stable`, agen `audit-clock`, sandbox dan artifacts aktif, builtin nonaktif, portal kosong, 1 Desember 2026 pukul 12.00.01 dan 12.00.02. Hitung panjang prefix ID token identik. Tidak ada simulasi breakpoint server.
+Replay memvariasikan format hasil tool. Untuk menguji kesetaraan nilai JSON, balikkan normalisasi tanda kutip pada salinan lalu pastikan normalisasi ulang menghasilkan input semula. Rekonstruksi tidak selalu unik. Uji prefix memakai prompt sintetis tetap, artefak aktif, built-in nonaktif, portal kosong dan dua jam uji berselisih satu detik. Hitung prefix ID token yang identik tanpa menyimpulkan hit server.
 
 Regresi terarah lulus 172 tes core dan 12 tes plugin. Plugin diuji pada salinan sementara agar inisialisasi singleton dan migrasi tidak menulis ke database pengguna. Cakupan termasuk request budget, active context, sesi skill, pruning, prefetch, fallback client, provider, migrasi dan hit rate. Ini bukan seluruh suite atau evaluasi reasoning.
 
