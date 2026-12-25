@@ -16,7 +16,7 @@ Baseline P0 adalah kondisi sesudah patch awal dalam [audit](inference-audit.md),
 
 ## Uji live
 
-API resmi DeepSeek, model `deepseek-v4-pro`, `thinking.type=enabled`, nonstream. Endpoint llama.cpp yang dikonfigurasi tidak terjangkau. Saat pengujian API tidak mencantumkan alias default `deepseek-v4-flash`. Model Pro yang sudah dikonfigurasi dipakai pada kedua sisi. Hanya data sintetis dikirim, tanpa isi trace lokal. Endpoint mengelola KV sendiri. [Dokumentasi cache DeepSeek](https://api-docs.deepseek.com/guides/kv_cache/)
+Kedua varian menggunakan API DeepSeek `deepseek-v4-pro`, `thinking.type=enabled` dan respons nonstream. Hanya data sintetis yang dikirim. Provider mengelola KV. [Dokumentasi cache DeepSeek](https://api-docs.deepseek.com/guides/kv_cache/)
 
 Dua sesi A dan B memakai katalog 100 produk dengan harga berbeda, kode pengguna berbeda dan tiga turn. Setiap pertanyaan memerlukan pemilihan dua harga, perkalian, penjumlahan, pengurangan, pembacaan kode, waktu, mode dan status tugas. Exact match setelah trim. Skenario kedua mempertahankan state dan mengubah waktu, skenario ketiga juga mengubah plan menjadi execute serta pending menjadi done. Riwayat diisi jawaban acuan agar kegagalan satu turn tidak mencemari perbandingan berikutnya. Ini menguji inferensi pada payload hasil perakitan, bukan keseluruhan eksekusi tool di server produksi.
 
@@ -55,20 +55,20 @@ Perbedaan tiga input logis dapat timbul dari tokenisasi penanda uji. Penurunan i
 
 Sebelum uji utama, enam request per varian dijalankan tanpa penanda varian tambahan, baseline dahulu. Keduanya memakai 9.364 input dan menjawab 5/6 tepat. Satu kegagalan per varian mencapai 1.024 output. Kode sesi asing tidak muncul. Read 0 → 2.816, output 3.043 → 3.198, total durasi 44,48 → 52,53 detik. Batas uji utama dinaikkan pada kedua sisi karena pemotongan ini. Secara keseluruhan ada 24 request live berbayar di dua pengujian. Jangan menyamakan pengulangan kasus yang sama dengan tugas independen tambahan.
 
-## Replay lokal
+## Pengukuran panjang prefix
 
 | Prefix identik cl100k_base | Sebelum | Sesudah |
 |---|---:|---:|
 | Sintetis, jam berubah | 43 | 1.353 |
 | Sintetis, jam dan state berubah | 43 | 1.259 |
-| Rekonstruksi historis, median | 3.230 | 4.401 |
-| Rekonstruksi historis, p95 | 3.296 | 7.472 |
 
-Untuk kedua sesi sintetis, panjang system tetap 1.364, 1.364 dan 1.347 token. Replay historis memakai 1.724 dari 1.727 pasangan dengan perubahan jam saja pada pesan pertama dan tool sama. Filter membutuhkan tepat satu jam otomatis dan satu heading Agent State yang berurutan. Karena arsip menggabungkan system, estimasi baseline menempatkan jam sebelum heading dan kandidat di akhir teks system. Ini hanya simulasi dampak posisi jam. Tidak ada hit server yang diturunkan dari panjang prefix lokal.
+Untuk kedua sesi sintetis, panjang system tetap 1.364, 1.364 dan 1.347 token.
+
+Untuk replay opsional, pilih pasangan dengan tool tetap dan perubahan jam saja pada pesan pertama. Filter membutuhkan tepat satu jam otomatis dan satu heading Agent State yang berurutan. Untuk system gabungan, tempatkan jam sebelum heading pada baseline dan di akhir teks pada kandidat. Ukur median dan p95 panjang prefix identik. Ini simulasi posisi jam, bukan pengukuran hit server.
 
 ## Pemeriksaan regresi dan batas isolasi
 
-419 tes terarah dan 6 subtes lulus. Sebanyak 418 tes dijalankan bersama, satu tes fallback HTTP menggunakan server tiruan loopback dijalankan terpisah karena pembatasan sandbox. Cakupan meliputi state, pergantian sesi, pemilik DB lintas agen, chat/state, legacy, clear, epoch, prefetch, skill unload, tool pairing, goal, CMP, budget, fallback dan template provider. Lihat [tes prefix](../unit_tests/test_turn_prefix.py) dan [tes loop berselang-seling](../unit_tests/test_skill_session_persistence.py).
+Pengujian mencakup state, pergantian sesi, pemilik DB lintas agen, chat/state, legacy, clear, epoch, prefetch, skill unload, tool pairing, goal, CMP, budget, fallback dan template provider. Lihat [tes prefix](../unit_tests/test_turn_prefix.py) dan [tes loop berselang-seling](../unit_tests/test_skill_session_persistence.py).
 
 Tes kode sesi mendeteksi kebocoran yang terlihat pada jawaban sintetis. Itu tidak memeriksa memori internal provider. Tidak ada pembersihan otomatis baris lama yang sudah telanjur disalin ke session_state oleh versi lama karena asalnya tidak dapat dibedakan dengan pasti. Baris global lama tanpa pemilik perlu ditinjau sebelum pemulihan manual bila mengandung rencana yang masih diperlukan.
 
@@ -82,4 +82,4 @@ Tes kode sesi mendeteksi kebocoran yang terlihat pada jawaban sintetis. Itu tida
 
 Untuk pengulangan berbayar, `scripts/benchmark_turn_prefix.py --live` memerlukan `DEEPSEEK_API_KEY` di environment dan mengirim 12 request sintetis ke DeepSeek. Versi skrip menambahkan nonce per run di depan penanda XA/YB/YA/XB agar hasil lama tidak ikut hangat. Hal ini bisa mengubah beberapa token terhadap tabel. Tidak ada mode live otomatis.
 
-Sebelum rollout luas, lakukan canary per endpoint pada kasus tool berat, perubahan state, penulisan kode, long-context recall dan konkurensi. Pantau hit berdasarkan token per turn, tingkat sukses, biaya per sukses, p95 TTFT dan request yang kehabisan output. Ulangi pengujian khusus llama.cpp ketika server tersedia. Perubahan state yang nyata tetap harus terlihat segera meski reuse gagal.
+Sebelum rollout luas, lakukan canary per endpoint pada kasus tool berat, perubahan state, penulisan kode, long-context recall dan konkurensi. Pantau hit berdasarkan token per turn, tingkat sukses, biaya per sukses, p95 TTFT dan request yang kehabisan output. Ulangi pengujian pada setiap backend target. Perubahan state yang nyata tetap harus terlihat segera meski reuse gagal.

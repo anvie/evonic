@@ -35,7 +35,7 @@ Pada 11 pasangan tugas sintetis DeepSeek Pro, total token turun **43,27%**, esti
 
 Hit dihitung dari `usage.prompt_cache_hit_tokens` dibagi `usage.prompt_tokens` dan dari jumlah request dengan hit positif. Pada semua request, token hit ditambah miss sama dengan input. Rasio hit naik meskipun jumlah absolut token cache yang dibaca berkurang. DeepSeek membutuhkan kecocokan unit prefix yang telah disimpan dan memberi layanan cache secara best effort. Memori KV, eviction, komputasi prefill aktual dan TTFT tidak diukur. [DeepSeek Context Caching](https://api-docs.deepseek.com/guides/kv_cache/)
 
-Seluruh request berlangsung pada 25 Desember 2026 pukul 04 UTC, di luar jam sibuk. Estimasi USD dihitung dari (0,022 × hit + 0,66 × miss + 1,98 × output) / 1.000.000. Tidak ada biaya tulis KV terpisah yang ditambahkan. Total estimasi kedua varian USD 0,079829. Angka ini dihitung dari pemakaian dan tarif publik, tanpa rekonsiliasi tagihan. [DeepSeek Models & Pricing](https://api-docs.deepseek.com/quick_start/pricing/)
+Perhitungan memakai tarif luar jam sibuk yang berlaku saat eksperimen. Data publik menyimpan durasi tanpa waktu absolut. Estimasi USD dihitung dari (0,022 × hit + 0,66 × miss + 1,98 × output) / 1.000.000. Tidak ada biaya tulis KV terpisah yang ditambahkan. Total estimasi kedua varian USD 0,079829. Angka ini dihitung dari pemakaian dan tarif publik, tanpa rekonsiliasi tagihan. [DeepSeek Models & Pricing](https://api-docs.deepseek.com/quick_start/pricing/)
 
 ### Kontrol terhadap kegagalan baseline
 
@@ -52,19 +52,11 @@ Jika hanya menghitung sembilan pasangan yang berhasil di kedua sisi, total token
 
 Urutan pertama menjalankan baseline kemudian kandidat untuk lima kasus teks. Urutan kedua menjalankan kandidat kemudian baseline dengan kasus dibalik dan satu kasus tabel tambahan. Data ditetapkan dengan seed yang sama per kasus. Penanda acak di awal pesan system membedakan percobaan, sedangkan prefix dalam satu percobaan dipertahankan. Reuse sebagian pada sisi provider tetap mungkin. Model memilih laporan dari tiga pilihan, mengambil harga dan zona, menghitung perkalian serta pengurangan, memilih fungsi biaya sesuai zona, lalu menambahkan biaya. Jawaban dibandingkan setelah normalisasi spasi. Tes memakai renderer yang sama dengan runtime dan schema pembaca sintetis `slice_report`. Angka berlaku untuk harness ini. Pengujian integrasi loop Evonic dilakukan terpisah dengan executor tiruan.
 
-## Replay lokal
+## Metode replay
 
-[Skrip replay](../scripts/replay_result_pages.py) membaca hasil dari arsip sesi lokal satu kali per hasil. Kedua jalur memakai filter RTK dan Base64, batas 25.000 karakter, normalisasi kutip dan estimasi `cl100k_base`. Ejaan reference dalam perhitungan offline dinormalisasi dengan seed tetap. Runtime memakai ID acak.
+[Skrip replay](../scripts/replay_result_pages.py) menghitung setiap hasil dari arsip sesi sekali. Kedua jalur memakai filter RTK dan Base64, batas 25.000 karakter, normalisasi kutip dan estimasi `cl100k_base`. Ejaan reference dalam perhitungan offline dinormalisasi dengan seed tetap. Runtime memakai ID acak.
 
-| Metrik | Sebelum | Sesudah |
-|---|---:|---:|
-| Hasil tool | 12.355 | 12.355 |
-| Estimasi token isi hasil | 9.017.905 | 7.289.153 |
-| Hasil terkena pemotongan akhir | 227 | 26 |
-| Reference baru | 0 | 261 |
-| Tabel yang dipadatkan | 0 | 20 |
-
-Penghematan isi hasil sebesar **19,17%**. Sebanyak 94 segmen turn menerima setidaknya satu reference. Ini adalah proyeksi pada arsip mentah yang tersedia. Arsip tidak merekonstruksi seluruh pengaturan agent, status izin, sisa iterasi dan gate. Angka lokal tidak menghitung schema pembaca, pembacaan susulan, pengulangan history, atau output model. Pengukuran API di atas mencakup biaya tersebut di dalam skenario sintetisnya.
+Bandingkan total token isi hasil, jumlah pemotongan akhir, jumlah reference dan tabel yang dipadatkan. Catat juga jumlah segmen turn dengan pembaca aktif. Arsip tidak merekonstruksi seluruh pengaturan agent, status izin, sisa iterasi dan gate. Replay tidak mencakup schema pembaca, pembacaan susulan, pengulangan history atau output model. Pengukuran API di atas mencakup biaya tersebut untuk skenario sintetisnya.
 
 ## Implementasi dan batas
 
@@ -78,7 +70,7 @@ Penghematan isi hasil sebesar **19,17%**. Sebanyak 94 segmen turn menerima setid
 
 ## Validasi dan reproduksi
 
-Sebanyak 491 tes terpilih lulus. Satu tes lama dilewati karena `read_file.toml` tidak tersedia. [Tes khusus](../unit_tests/test_result_pages.py) mencakup rekonstruksi halaman Unicode, akses di tengah, batas memori, pemadatan tabel, otorisasi, pergantian sesi, reset epoch dan stabilitas schema. [Filter Base64](../backend/token_compressor/base64_filter.py) kini menjaga escape JSON sebelum blob. Dua kegagalan tes lama direproduksi pada kode awal. Pemeriksaan format RIFF kini membedakan WebP dan WAV, sedangkan tes filter cat menguji batas 8.000 karakter yang dikonfigurasi.
+[Tes khusus](../unit_tests/test_result_pages.py) mencakup rekonstruksi halaman Unicode, akses di tengah, batas memori, pemadatan tabel, otorisasi, pergantian sesi, reset epoch dan stabilitas schema. [Filter Base64](../backend/token_compressor/base64_filter.py) kini menjaga escape JSON sebelum blob. Dua kegagalan tes lama direproduksi pada kode awal. Pemeriksaan format RIFF kini membedakan WebP dan WAV, sedangkan tes filter cat menguji batas 8.000 karakter yang dikonfigurasi.
 
 Perintah lokal dari root repositori berikut tidak memanggil model.
 

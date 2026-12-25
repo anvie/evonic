@@ -1,11 +1,14 @@
-from backend.channels import discord, telegram, text_utils, whatsapp, whatsapp_dispatcher
+from backend.channels import (
+    attachment_protection, discord, telegram, text_utils, whatsapp, whatsapp_dispatcher,
+)
 
 
 def test_adapters_reuse_the_shared_helpers():
-    assert discord._human_size is text_utils.human_size
-    assert telegram._human_size is text_utils.human_size
-    assert discord._sanitize_filename is text_utils.sanitize_filename
-    assert telegram._sanitize_filename is text_utils.sanitize_filename
+    # Both adapters delegate filename and size handling to shared ingestion.
+    assert discord.ingest_file is attachment_protection.ingest_file
+    assert telegram.ingest_file is attachment_protection.ingest_file
+    assert attachment_protection.human_size is text_utils.human_size
+    assert attachment_protection.sanitize_filename is text_utils.sanitize_filename
     assert whatsapp._split_message is text_utils.split_message
     assert whatsapp_dispatcher._split_message is text_utils.split_message
 

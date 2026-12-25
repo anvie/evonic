@@ -44,6 +44,11 @@ def clock_layouts(value, pattern):
             base + marker + tail + clock)
 
 
+def report_role(message):
+    role = message.get("role")
+    return role if role in ("system", "developer", "user", "assistant", "tool", "function") else "other"
+
+
 def audit(root, compact):
     encoding = tiktoken.get_encoding("cl100k_base")
 
@@ -57,6 +62,10 @@ def audit(root, compact):
 
     totals = Counter()
     groups = defaultdict(Counter)
+    # Deployment aliases and custom agent labels may identify a tenant.
+    # Keep independent groups without exporting names or stable identifiers.
+    labels = {'model': {}, 'kind': {}}
+
     sizes = Counter()
     transitions = Counter()
     samples = defaultdict(list)
@@ -93,8 +102,10 @@ def audit(root, compact):
                 if timing.get("prompt_ms") is not None and timing.get("prompt_n") is not None:
                     counts.update(timed=1, prefill_ms=timing["prompt_ms"], prefill_n=timing["prompt_n"])
                 totals.update(counts)
-                groups["model " + row["model"]].update(counts)
-                groups["kind " + row["agent_kind"]].update(counts)
+                for key, value in (('model', row['model']), ('kind', row['agent_kind'])):
+                    mapping = labels[key]
+                    index = mapping.setdefault(value, len(mapping) + 1)
+                    groups[f"{key} {index}"].update(counts)
                 samples["duration_ms"].append(duration)
                 samples["prompt"].append(prompt)
                 tools = json.dumps(req.get("tools") or [])
@@ -103,7 +114,7 @@ def audit(root, compact):
                 for msg in messages:
                     content = msg.get("content")
                     if isinstance(content, str):
-                        role = msg["role"]
+                        role = report_role(msg)
                         sizes[role] += tokens(content)
                         if role == "tool":
                             new = replay(content)
@@ -161,7 +172,7 @@ def audit(root, compact):
                         reason = "shorter"
                         for a, b in zip(old_messages, messages):
                             if a != b:
-                                reason = a["role"]
+                                reason = report_role(a)
                                 if reason == "system":
                                     content = str(a.get("content"))
                                     for marker in ("## Agent State", "## Skill Context:", "Current date/time:"):
