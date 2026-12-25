@@ -22,8 +22,11 @@ Usage:
 from __future__ import annotations
 
 import ast
+import base64
+import binascii
 import logging
 import re
+import shlex
 from typing import Any
 
 from backend.tools.lib.safety_base import SafetyCheckerBase, CheckResult
@@ -423,6 +426,45 @@ def _startup_write(call: ast.Call) -> bool:
                for n in ast.walk(target))
 
 
+def _encoded_sql_matches(code: str):
+    """Inspect literal Base64 pipelines without expanding shell input or retaining SQL."""
+    if "base64" not in code or "|" not in code or len(code) > 12_000:
+        return
+    lexer = shlex.shlex(code, posix=True, punctuation_chars="|;&()\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    stages = [[]]
+    try:
+        for token in lexer:
+            if token == "|":
+                stages.append([])
+            elif token and token[0] in ";&|()\n":
+                stages = [[]]
+            else:
+                stages[-1].append(token)
+                if len(stages) < 3 or len(stages[-1]) != 1:
+                    continue
+                source, decoder = stages[-3:-1]
+                if (token.rsplit("/", 1)[-1] not in {"sqlite3", "psql", "mysql", "mariadb"}
+                        or not decoder or decoder[0].rsplit("/", 1)[-1] != "base64"
+                        or not {"-d", "-D", "--decode"}.intersection(decoder)):
+                    continue
+                if not source or source[0].rsplit("/", 1)[-1] not in {"echo", "printf"}:
+                    continue
+                try:
+                    sql = base64.b64decode(source[-1], validate=True).decode("utf-8")
+                except (binascii.Error, ValueError):
+                    continue
+                for rule in _SQL_DESTRUCTIVE_COMPILED:
+                    if rule["compiled"].search(sql):
+                        yield {**rule, "encoded_sql": True,
+                               "description": "Destructive SQL in Base64 pipeline: " + rule["description"]}
+    except ValueError:
+        # Incomplete shell quoting must not suppress ordinary pattern checks.
+        return
+
+
 def static_effects(code: str, tool: str) -> str:
     """Supply bounded, locally derived observations, never a verdict or raw matches."""
     if tool == "bash" and _shell_pattern_text(code) == "cat" and "\n" in code:
@@ -441,6 +483,10 @@ def static_effects(code: str, tool: str) -> str:
         "public_listener": "System change exposing a network port",
     }
     matches = _layer1_pattern_matching(code, tool)["matched_patterns"]
+    for match in matches:
+        if match.get("encoded_sql"):
+            # Only the fixed rule description, never the decoded bytes or identifiers.
+            descriptions["sql_destructive"] = match["description"]
     categories = {m["category"] for m in matches if m["weight"] >= 8}
     if tool == "python":
         categories.update(c.get("category") for c in _layer2_ast_analysis(code)["function_calls"])
@@ -467,6 +513,8 @@ def _layer1_pattern_matching(code: str, tool_type: str = 'python') -> dict:
     # Select pre-compiled patterns based on tool type
     if tool_type == 'bash':
         code = _shell_pattern_text(code)
+        for match in _encoded_sql_matches(code):
+            matched_patterns.append({k: v for k, v in match.items() if k != "compiled"})
         patterns = _BASH_DANGEROUS_COMPILED + _SQLITE_COMPILED + _SQL_DESTRUCTIVE_COMPILED
     else:
         # Python: combine all pre-compiled pattern lists
