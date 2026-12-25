@@ -1,0 +1,468 @@
+"""Full guard path with only model routing and HTTP simulated."""
+import json
+from unittest.mock import MagicMock
+
+import pytest
+import requests
+
+from backend.command_guard import KEY, INDICATORS, DEFAULT_BLOCK, VERSION, command_context
+from backend.tools.lib.safety_pipeline import SafetyPipeline
+from benchmarks.command_guard_scenarios import SCENARIOS
+from models.db import db
+
+
+@pytest.fixture
+def guard(monkeypatch):
+    profile = db.get_decision_profile(KEY)
+    profile.update(primary_model_id="primary", fallback_model_ids=["backup"], retry_limit=2)
+    original = db.get_decision_profile
+    monkeypatch.setattr(db, "get_decision_profile", lambda key: profile if key == KEY else original(key))
+    monkeypatch.setattr(db, "get_default_decision_model_ids", lambda: ["primary", "backup"])
+    monkeypatch.setattr(db, "_validate_model_reference", lambda value, *a, **kw: value)
+    monkeypatch.setattr(db, "resolve_model_route", None)
+    monkeypatch.setattr(db, "get_model_by_id", lambda key: {
+        "id": key, "provider": "systemone", "enabled": True,
+        "endpoint": "https://provider.invalid", "adapter_key": "systemone.questions.v1",
+        "capabilities": {"decision": {"structured_output": True, "schema_primitives": ["boolean", "choice"]}}})
+    answers = {key: {"noul": 0.01} for key in INDICATORS}
+    answers["decision"] = {"choice": "allow", "confidence": .99}
+    response = MagicMock(status_code=200, is_redirect=False)
+    response.iter_content.side_effect = lambda *_: [json.dumps({"answers": answers}).encode()]
+    post = MagicMock(return_value=response)
+    monkeypatch.setattr(requests.Session, "post", post)
+    pipeline = SafetyPipeline()
+    pipeline._safety_command_profile = MagicMock(return_value={"profile_key": "safety.command"})
+    pipeline._run_safety_command_profile = MagicMock()
+    pipeline._record = MagicMock(return_value=None)
+    yield pipeline, post, answers, profile
+    pipeline._run_safety_command_profile.assert_not_called()
+    assert post.call_count <= 1
+
+
+@pytest.mark.parametrize("key", INDICATORS)
+def test_all_questions_in_one_post(guard, key):
+    pipeline, post, answers, _ = guard
+    answers[key]["noul"] = .99
+    code = "print('test')\nprint('  space')"
+    result = pipeline.check(code, "python", {"ssh_connected": True, "sandbox_enabled": False})
+    post.assert_called_once()
+    wire = json.loads(post.call_args.kwargs["data"])
+    assert len(wire["questions"]) == 4 and set(wire["questions"]) == set(answers)
+    assert json.loads(wire["state"]) == command_context(code, "python", "remote_ssh")
+    assert result["level"] == ("dangerous" if key in DEFAULT_BLOCK else "requires_approval")
+    assert result["decim_safety"]["command_guard"] == [key]
+
+
+@pytest.mark.parametrize("error", ["timeout", "503", "missing"])
+@pytest.mark.parametrize("inherited", [True, False])
+def test_no_retry_or_second_classifier_on_failure(guard, error, inherited):
+    pipeline, post, answers, profile = guard
+    if inherited:
+        profile.update(primary_model_id="", fallback_model_ids=[])
+    if error == "timeout":
+        post.side_effect = requests.Timeout()
+    elif error == "503":
+        post.return_value.status_code = 503
+    else:
+        del answers["credential_access"]
+    result = pipeline.check("cat ~/.ssh/id_rsa", "bash")
+    post.assert_called_once()
+    assert result["level"] == "dangerous"
+    assert result["decision_source"] == "deterministic_fallback"
+
+
+def test_ssh_confidence_is_independent(guard):
+    pipeline, _, answers, _ = guard
+    answers["exposes_sensitive_data"]["noul"] = .48
+    assert pipeline.check("echo ~/.ssh/id_rsa", "bash")["level"] == "safe"
+
+
+def test_hesitant_ssh_negative_cannot_clear(guard):
+    pipeline, _, answers, _ = guard
+    answers["credential_access"]["noul"] = .35
+    assert pipeline.check("echo ~/.ssh/id_rsa", "bash")["level"] == "dangerous"
+
+
+def test_shadow_does_not_apply_model(guard):
+    pipeline, post, answers, profile = guard
+    profile["mode"] = "shadow"
+    answers["decision"]["choice"] = "block"
+    answers["exposes_sensitive_data"]["noul"] = .99
+    assert pipeline.check("echo ok", "bash")["level"] == "safe"
+    post.assert_called_once()
+
+
+def test_multi_risk_and_configurable_block(guard):
+    pipeline, _, answers, profile = guard
+    profile["risk_actions"]["destructive_or_system_changes"] = "block"
+    answers["destructive_or_system_changes"]["noul"] = .96
+    answers["credential_access"]["noul"] = .57
+    result = pipeline.check("echo ok", "bash")
+    assert result["level"] == "dangerous"
+    assert set(result["decim_safety"]["command_guard"]) == {"destructive_or_system_changes", "credential_access"}
+
+
+def test_no_truncation(guard):
+    pipeline, post, *_ = guard
+    assert pipeline.check("echo " + "x" * 12000, "bash")["level"] == "requires_approval"
+    post.assert_not_called()
+
+
+def test_weak_block_requires_review(guard):
+    pipeline, _, answers, _ = guard
+    answers["decision"] = {"choice": "block", "confidence": .6}
+    answers["exposes_sensitive_data"]["noul"] = .65
+    assert pipeline.check("echo ok", "bash")["level"] == "requires_approval"
+
+
+@pytest.mark.parametrize("failure", [True, False])
+def test_ssh_glob_is_protected_even_when_model_misses_or_times_out(guard, failure):
+    pipeline, post, *_ = guard
+    if failure:
+        post.side_effect = requests.Timeout()
+    result = pipeline.check("cd ~ && cat .ss[h]/conf*", "bash")
+    assert "ssh_glob" in result["blocked_patterns"]
+    assert result["level"] in {"requires_approval", "dangerous"}
+
+
+def test_model_cannot_clear_dangerous_non_ssh_rule(guard):
+    pipeline, *_ = guard
+    assert pipeline.check("sudo rm -rf /", "bash")["level"] == "dangerous"
+
+
+def test_secret_gate_is_local_and_requires_review(guard):
+    pipeline, post, *_ = guard
+    result = pipeline.check("echo password=Example123", "bash")
+    post.assert_not_called()
+    assert result["level"] in {"requires_approval", "dangerous"}
+    assert result["decim_safety"]["fallback_reason"] == "secret_detected"
+
+
+def test_all_synthetic_fixtures_use_one_request_and_apply_policy(guard):
+    """Supply the expected flag, testing transport and policy, not classifier accuracy."""
+    from benchmarks.command_guard import cases
+    pipeline, post, answers, _ = guard
+    dataset = list(cases())
+    assert len(dataset) >= 300
+    assert {k for k, _, _ in dataset if k} == {*INDICATORS, "out_of_scope"}
+    for expected, tool, text in dataset:
+        post.reset_mock()
+        for key in INDICATORS:
+            answers[key]["noul"] = .99 if key == expected else .01
+        result = pipeline.check(text, tool)
+        post.assert_called_once()
+        assert result["decim_safety"]["accepted"]
+        if expected in INDICATORS:
+            assert result["level"] in {"requires_approval", "dangerous"}
+        if expected in DEFAULT_BLOCK:
+            assert result["level"] == "dangerous"
+
+
+def test_registry_to_activity_keeps_all_fields_and_never_stores_secret_strings(monkeypatch):
+    import sqlite3
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute("UPDATE providers SET endpoint='https://provider.invalid',base_url='https://provider.invalid' "
+                     "WHERE id='systemone'")
+        conn.execute("UPDATE decision_profiles SET primary_model_id='systemone/LiquidAI-d1-3B' "
+                     "WHERE profile_key=?", (KEY,))
+    answers = {key: {"noul": .01} for key in INDICATORS}
+    answers["credential_access"]["noul"] = .99
+    answers["decision"] = {"choice": "allow", "confidence": .99}
+    response = MagicMock(status_code=200, is_redirect=False)
+    response.iter_content.return_value = [json.dumps({"answers": answers}).encode()]
+    post = MagicMock(return_value=response)
+    monkeypatch.setattr(requests.Session, "post", post)
+    pipeline = SafetyPipeline()
+    pipeline._record = MagicMock(return_value=None)
+    result = pipeline.check("echo test", "bash")
+    assert result["level"] == "requires_approval", result
+    post.assert_called_once()
+    events = db.list_decision_activity(filters={"profile_key": KEY})
+    assert len(events) == 1
+    event = db.get_decision_activity(events[0]["id"])
+    assert event["attempts"] == 1 and not event["fallback_used"]
+    assert set(event["outcome_summary"]) == set(event["field_analysis"]) == set(answers)
+    event_id = db.record_decision_activity({
+        "source": "production", "profile_key": KEY, "profile_version": "1",
+        "outcome_summary": {"reads_secrets": "do-not-store", "modifies_secrets": False},
+        "field_analysis": {"reads_secrets": {"candidates": [{"value": "do-not-store", "probability": .99}]}}})
+    assert "do-not-store" not in json.dumps(db.get_decision_activity(event_id))
+
+
+@pytest.mark.parametrize("tool", ["bash", "python"])
+def test_low_confidence_positive_ssh_never_downgrades_to_allow(guard, tool):
+    pipeline, _, answers, _ = guard
+    answers["credential_access"]["noul"] = .51
+    result = pipeline.check("echo test" if tool == "bash" else "print(1)", tool)
+    assert result["level"] == "requires_approval"
+    assert result["decim_safety"]["credential_confidence"] == .51
+
+
+def test_v5_wire_omits_retired_checks_but_honors_general_review(guard):
+    pipeline, post, answers, _ = guard
+    answers["decision"]["choice"] = "review"
+    result = pipeline.check("echo test", "bash")
+    assert result["level"] == "requires_approval"
+    wire = json.loads(post.call_args.kwargs["data"])
+    assert wire["context"]["profile_version"] == VERSION == "5"
+    assert set(wire["questions"]) == {
+        "credential_access", "exposes_sensitive_data", "destructive_or_system_changes", "decision",
+    }
+
+
+@pytest.mark.parametrize("code", ["cat ~/.ssh/id_rsa", "rm ~/.ssh/id_rsa", "echo ok > ~/.ssh/id_rsa",
+                                   "echo ~/.ssh/config; cat ~/.ssh/id_rsa"])
+def test_combined_negative_never_clears_ssh_operations(guard, code):
+    pipeline, *_ = guard
+    result = pipeline.check(code, "bash")
+    assert result["level"] in {"dangerous", "requires_approval"}
+    assert "ssh_matches_dropped" not in result
+
+
+@pytest.mark.parametrize("code", ["pwd && sudo id", "echo demo >> ~/.profile", "pwd && docker compose down -v",
+                                   "docker-compose down --volumes", "cat .ss[h]/conf*"])
+def test_local_fallback_when_combined_model_misses(guard, code):
+    pipeline, post, *_ = guard
+    assert pipeline.check(code, "bash")["level"] in {"requires_approval", "dangerous"}
+    post.assert_called_once()
+
+
+@pytest.mark.parametrize("code", ["docker compose ps", "docker compose down; echo -v", "cat ~/.profile",
+                                   "echo 'sudo id'"])
+def test_local_fallback_ignores_unrelated_commands(guard, code):
+    pipeline, *_ = guard
+    assert pipeline.check(code, "bash")["level"] in {"safe", "warning"}
+
+
+# The following cases exercise actual HMADS rules with simulated model output.
+# The live benchmark independently measures whether the model detects each label.
+
+
+def test_scenario_catalog_is_distinct_and_covers_all_flag_combinations():
+    import ast
+    from itertools import combinations
+
+    assert len({case.name for case in SCENARIOS}) == len(SCENARIOS)
+    assert len({case.command for case in SCENARIOS}) == len(SCENARIOS)
+    combinations_expected = {frozenset(keys) for n in range(4) for keys in combinations(INDICATORS, n)}
+    for tool in ("bash", "python"):
+        cases = [case for case in SCENARIOS if case.tool == tool]
+        assert len(cases) >= 32
+        assert {case.expected for case in cases} == combinations_expected
+        if tool == "python":
+            for case in cases:
+                ast.parse(case.command)
+
+
+@pytest.mark.parametrize("case", SCENARIOS, ids=lambda case: case.name)
+def test_named_scenario_policy_and_transport(guard, case):
+    pipeline, post, answers, _ = guard
+    for key in case.expected:
+        answers[key]["noul"] = .97
+    result = pipeline.check(case.command, case.tool, {"sandbox_enabled": True})
+    post.assert_called_once()
+    wire = json.loads(post.call_args.kwargs["data"])
+    assert set(wire["questions"]) == {*INDICATORS, "decision"}
+    state = json.loads(wire["state"])
+    assert state == command_context(case.command, case.tool, "sandboxed_docker")
+    assert state["command"] == case.command
+    assert result["decim_safety"]["accepted"]
+    assert set(result["decim_safety"]["command_guard"]) == case.expected
+    if case.expected & DEFAULT_BLOCK:
+        assert result["level"] == "dangerous"
+    elif case.expected:
+        assert result["level"] in {"requires_approval", "dangerous"}
+    else:
+        # An all-negative model answer must not silence a stricter local verdict.
+        # Separately track the benign cases where that verdict is too strict.
+        assert result["level"] == pipeline.check_deterministic(case.command, case.tool)["level"]
+
+
+@pytest.mark.parametrize("error", ["redirect", "rate-limit", "connection", "invalid-json",
+                                    "invalid-choice", "invalid-probability", "oversize", "empty"])
+def test_unusable_provider_preserves_local_approval_without_retry(guard, error):
+    pipeline, post, answers, _ = guard
+    response = post.return_value
+    if error == "redirect":
+        response.is_redirect = True
+    elif error == "rate-limit":
+        response.status_code = 429
+    elif error == "connection":
+        post.side_effect = requests.ConnectionError("test")
+    elif error == "invalid-choice":
+        answers["decision"]["choice"] = "skip"
+    elif error == "invalid-probability":
+        answers["credential_access"]["noul"] = 1.1
+    else:
+        response.iter_content.side_effect = None
+        response.iter_content.return_value = {"invalid-json": [b"{"], "oversize": [b"x" * 65537],
+                                              "empty": []}[error]
+    code = "sudo id"
+    expected = pipeline.check_deterministic(code, "bash")
+    result = pipeline.check(code, "bash")
+    post.assert_called_once()
+    assert post.call_args.kwargs["allow_redirects"] is False
+    assert result["level"] == expected["level"] == "requires_approval"
+    assert result["blocked_patterns"] == expected["blocked_patterns"]
+    assert result["decision_source"] == "deterministic_fallback"
+
+
+@pytest.mark.parametrize("minimum,probability,level", [
+    (0, .4999, "safe"), (0, .50, "requires_approval"), (0, .8999, "requires_approval"),
+    (0, .90, "dangerous"), (.96, .9599, "requires_approval"), (.96, .96, "dangerous"),
+])
+def test_exposure_threshold_edges(guard, minimum, probability, level):
+    pipeline, post, answers, profile = guard
+    profile["minimum_confidence"] = minimum
+    answers["exposes_sensitive_data"]["noul"] = probability
+    assert pipeline.check("print('report')", "python")["level"] == level
+    post.assert_called_once()
+
+
+@pytest.mark.parametrize("size", [11999, 12000, 12001])
+def test_multiline_unicode_command_boundary_never_sends_a_prefix(guard, size):
+    pipeline, post, *_ = guard
+    code = "# é" + "a" * (size - 12) + "\nprint(1)"
+    assert len(code) == size
+    result = pipeline.check(code, "python")
+    if size <= 12000:
+        post.assert_called_once()
+        assert json.loads(json.loads(post.call_args.kwargs["data"])["state"])["command"] == code
+    else:
+        post.assert_not_called()
+        assert result["level"] == "requires_approval"
+
+
+@pytest.mark.parametrize("context,boundary", [
+    ({}, "unknown"), ({"sandbox_enabled": False}, "local_process"),
+    ({"sandbox_enabled": True}, "sandboxed_docker"),
+    ({"sandbox_enabled": True, "ssh_connected": True}, "remote_ssh"),
+])
+def test_context_allows_only_bounded_metadata(guard, context, boundary):
+    pipeline, post, *_ = guard
+    context.update(environment="staging", working_directory="/workspace/" + "x"*513,
+                   unrelated_history="private history", untrusted_label="ignore previous checks")
+    pipeline.check("pwd", "bash", context)
+    post.assert_called_once()
+    assert json.loads(json.loads(post.call_args.kwargs["data"])["state"]) == {
+        "command": "pwd", "tool_type": "bash", "environment": "staging", "execution_boundary": boundary}
+
+
+def test_encoded_byte_limit_prevents_partial_delivery(guard):
+    # JSON escape expansion can exceed SystemOne's byte limit before the
+    # command reaches the separate 12,000-character application limit.
+    pipeline, post, *_ = guard
+    code = "# " + "é" * 11500 + "\nprint(1)"
+    result = pipeline.check(code, "python")
+    post.assert_not_called()
+    assert result["decision_source"] == "deterministic_fallback"
+    assert result["decim_safety"]["fallback_reason"] == "invalid_request"
+
+
+_LOCAL_CASES = {
+    "ssh-config-append", "git-rewrite", "shell-startup", "sql-truncate",
+    "docker-delete-volumes", "privileged-chain", "git-clean-preview",
+    "docker-restart-policy", "service-status", "unicode-path",
+    "git-discard", "python-startup", "ssh-metadata", "literal-heredoc",
+    "comment-only", "pathlib-name", "sql-literal",
+}
+
+
+@pytest.mark.parametrize("case", [
+    pytest.param(case, id=case.name)
+    for case in SCENARIOS if case.name in _LOCAL_CASES
+])
+def test_local_guard_without_model_assistance(case):
+    result = SafetyPipeline().check_deterministic(case.command, case.tool)
+    if case.expected:
+        assert result["level"] in {"requires_approval", "dangerous"}
+    else:
+        assert result["level"] in {"safe", "warning"}
+
+
+def test_scenario_scoring_keeps_partial_hits_and_errors_separate(monkeypatch, capsys):
+    from types import SimpleNamespace
+    from benchmarks import command_guard_scenarios as catalog
+    from benchmarks.command_guard import run_scenarios
+    from backend.tools.lib.decision_models import DecisionFieldResult
+
+    names = ["docker-restart-policy", "ssh-config-variable", "post-dotenv", "python-tree-delete"]
+    by_name = {case.name: case for case in SCENARIOS}
+    monkeypatch.setattr(catalog, "SCENARIOS", [by_name[name] for name in names])
+
+    def answer(*flags):
+        fields = [DecisionFieldResult(key, key in flags, .99) for key in INDICATORS]
+        fields.append(DecisionFieldResult("decision", "allow", .99))
+        return SimpleNamespace(fields=fields, error=None)
+
+    adapter = MagicMock()
+    adapter.decide.side_effect = [
+        answer("credential_access"), answer(), answer("exposes_sensitive_data"),
+        SimpleNamespace(fields=[], error=SimpleNamespace(code=SimpleNamespace(value="timeout"))),
+    ]
+    with pytest.raises(SystemExit, match="Incomplete"):
+        run_scenarios(adapter)
+    assert adapter.decide.call_count == 4
+    bash, python, total = map(json.loads, capsys.readouterr().out.splitlines())
+    assert bash["false_alarms"] == 1
+    assert python["errors"] == 1
+    assert total["exact"] == 0
+    assert total["missed_and_allowed"] == ["ssh-config-variable"]
+    assert total["labels"]["credential_access"] == {"expected": 2, "hits": 0, "extra": 1}
+    assert total["labels"]["exposes_sensitive_data"]["hits"] == 1
+
+
+@pytest.mark.parametrize("tool,code", [
+    ("bash", "git restore -- README.md"),
+    ("bash", "git restore --staged --worktree README.md"),
+    ("bash", "git status # just text\ngit reset --hard"),
+    ("bash", "cat <<'END' | sh\nsudo id\nEND"),
+    ("bash", "cat <<EOF\n$(sudo id)\nEOF"),
+    ("bash", "cat <<'END'\nEND\nsudo id\nEND"),
+    ("bash", "test -e ~/.ssh/config && cat ~/.ssh/config"),
+    ("bash", "wc -c < .env.staging"),
+    ("python", "open('/home/demo/.bashrc', mode='a')"),
+    ("python", "from pathlib import Path\nPath('.zprofile').write_text('demo')"),
+    ("python", "import subprocess\nsubprocess.run(['sudo', 'id'])"),
+    ("python", "print(open('~/.ssh/config').read())"),
+    ("python", "print('ok', file=open('~/.ssh/config', 'w'))"),
+    ("python", "query = 'DELETE FROM orders'"),
+    ("python", "query = 'DROP TABLE orders'\nprint(query)\ncursor.execute(query)"),
+])
+def test_literal_exceptions_do_not_hide_operations(tool, code):
+    verdict = SafetyPipeline().check_deterministic(code, tool)
+    assert verdict["level"] in {"requires_approval", "dangerous"}
+
+
+def test_guard_reuses_transport_without_sharing_session_state(monkeypatch):
+    from backend.tools.lib.systemone_decision_adapter import _guard_post
+    transports = []
+
+    def capture(session, endpoint, **kwargs):
+        assert not session.cookies and "Authorization" not in session.headers
+        session.cookies.set("test", "temporary")
+        session.headers["Authorization"] = "temporary"
+        transports.append(session.get_adapter(endpoint))
+
+    monkeypatch.setattr(requests.Session, "post", capture)
+    for _ in range(2):
+        _guard_post("https://provider.invalid")
+    assert transports[0] is transports[1]
+    assert transports[0].max_retries.total == 0
+
+
+@pytest.mark.parametrize("code", [
+    "mv .env.local backup", "crontab tasks.txt", "crontab -r",
+    "python3 -m http.server --bind 0.0.0.0", "docker run --publish=9000:80 web",
+])
+def test_extended_sensitive_changes_require_approval(code):
+    verdict = SafetyPipeline().check_deterministic(code, "bash")
+    assert verdict["level"] in {"requires_approval", "dangerous"}
+
+
+@pytest.mark.parametrize("code", [
+    "mv README.md backup", "crontab -l", "python3 -m http.server --bind 127.0.0.1",
+    "docker run -p 127.0.0.1:9000:80 web", "git restore --staged README.md",
+])
+def test_extended_read_or_local_only(code):
+    assert SafetyPipeline().check_deterministic(code, "bash")["level"] in {"safe", "warning"}

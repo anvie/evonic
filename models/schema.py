@@ -1586,6 +1586,8 @@ class SchemaMixin:
             # Optional example input_context, shown prefilled when the profile is opened in the Playground.
             cursor.execute("PRAGMA table_info(decision_profiles)")
             _profile_columns = {row[1] for row in cursor.fetchall()}
+            if "risk_actions_json" not in _profile_columns:
+                cursor.execute("ALTER TABLE decision_profiles ADD COLUMN risk_actions_json TEXT")
             if "sample_input_json" not in _profile_columns:
                 cursor.execute("ALTER TABLE decision_profiles ADD COLUMN sample_input_json TEXT")
             # Ordered fallback chain (JSON list); fallback_model_id mirrors its first entry.
@@ -1723,7 +1725,12 @@ class SchemaMixin:
                     (group_description, json.dumps(previous_prompt), json.dumps(group_reply.fields[0]["description"]),
                      WHATSAPP_GROUP_REPLY, json.dumps(previous_prompt)),
                 )
-            # SSH guard (DMSS complement for bash/runpy): enabled from the start
+            from backend import command_guard
+            guard_description = (
+                f"Checks {len(command_guard.INDICATORS)} risks in one request. Replaces Command Safety and legacy DMSS "
+                "while configured. No retries or fallback models. Shadow mode leaves enforcement to HMADS."
+            )
+            # Command Guard (one request for Bash and Python): enabled from the start
             # but names no model, so it runs on the default decision models and
             # does nothing until one is available. minimum_confidence stays 0.0 on
             # purpose: the pipeline weighs its answers by confidence itself.
@@ -1732,18 +1739,20 @@ class SchemaMixin:
                     profile_key, display_name, description, enabled, mode,
                     schema_version, policy_version, schema_json, primary_model_id,
                     fallback_model_id, timeout_ms, retry_limit, minimum_confidence
-                ) VALUES (?, ?, ?, 1, 'enforce', 'decision-schema/v1', '1', ?, '', NULL, 3000, 0, 0.0)""",
+                ) VALUES (?, ?, ?, 1, 'enforce', 'decision-schema/v1', ?, ?, '', NULL, 3000, 0, 0.0)""",
                 (
-                    "safety.ssh_guard",
-                    "SSH Guard",
-                    "Detects bash and Python commands that read or overwrite files inside the ~/.ssh directory, including obfuscated or indirect paths the HMADS patterns miss.",
-                    json.dumps(BUILTIN_DECISION_SPECS["safety.ssh_guard"].schema,
+                    "safety.command_guard",
+                    "Command Guard",
+                    guard_description,
+                    command_guard.VERSION,
+                    json.dumps(BUILTIN_DECISION_SPECS["safety.command_guard"].schema,
                                sort_keys=True, separators=(",", ":")),
                 ),
             )
-            # Renamed twice (safety.ssh_read, then ssh.guard): carry an existing
+            new_guard = cursor.rowcount == 1
+            # Earlier SSH profiles: carry an existing
             # row's configuration over once, newest name last so it wins, then drop it.
-            for old_key in ("safety.ssh_read", "ssh.guard"):
+            for old_key in ("safety.ssh_read", "ssh.guard", "safety.ssh_guard"):
                 cursor.execute(
                     """UPDATE decision_profiles SET
                            enabled = (SELECT enabled FROM decision_profiles WHERE profile_key = ?1),
@@ -1753,8 +1762,10 @@ class SchemaMixin:
                            fallback_model_ids_json = (SELECT fallback_model_ids_json FROM decision_profiles WHERE profile_key = ?1),
                            timeout_ms = (SELECT timeout_ms FROM decision_profiles WHERE profile_key = ?1),
                            retry_limit = (SELECT retry_limit FROM decision_profiles WHERE profile_key = ?1),
+                           minimum_confidence = (SELECT minimum_confidence FROM decision_profiles WHERE profile_key = ?1),
+                           revision = (SELECT revision + 1 FROM decision_profiles WHERE profile_key = ?1),
                            sample_input_json = (SELECT sample_input_json FROM decision_profiles WHERE profile_key = ?1)
-                       WHERE profile_key = 'safety.ssh_guard'
+                       WHERE profile_key = 'safety.command_guard'
                          AND EXISTS (SELECT 1 FROM decision_profiles WHERE profile_key = ?1)""",
                     (old_key,),
                 )
@@ -1817,14 +1828,37 @@ class SchemaMixin:
                 ),
             )
 
-            # The SSH guard's definition changed (wording, then a second measure).
+            # Installations without a default decision model can still have an
+            # active command classifier. Adopt its route only at first install.
+            if new_guard:
+                settings = dict(cursor.execute(
+                    "SELECT key, value FROM app_settings WHERE key IN "
+                    "('decision_default_model_ids','decim_safety.enabled','decim_safety.mode','decim_safety.model_id')"
+                ).fetchall())
+                if (settings.get("decision_default_model_ids") or "").strip() in ("", "[]"):
+                    route = cursor.execute(
+                        "SELECT primary_model_id, mode FROM decision_profiles "
+                        "WHERE profile_key='safety.command' AND enabled=1 AND mode!='off'"
+                    ).fetchone()
+                    if not route and settings.get("decim_safety.enabled") in ("1", "true"):
+                        route = (settings.get("decim_safety.model_id"), settings.get("decim_safety.mode"))
+                    if route and route[0] and route[1] in ("shadow", "enforce"):
+                        cursor.execute(
+                            "UPDATE decision_profiles SET primary_model_id=?, mode=?, revision=revision+1 "
+                            "WHERE profile_key='safety.command_guard' AND enabled=1 AND mode='enforce' "
+                            "AND primary_model_id='' AND EXISTS (SELECT 1 FROM llm_models WHERE id=? AND enabled=1)",
+                            (route[0], route[1], route[0]),
+                        )
+            # Keep the reviewed Command Guard schema synchronized.
             # Built-in definitions are read-only, so existing rows are brought in line.
-            ssh_schema = json.dumps(BUILTIN_DECISION_SPECS["safety.ssh_guard"].schema,
+            guard_schema = json.dumps(BUILTIN_DECISION_SPECS["safety.command_guard"].schema,
                                     sort_keys=True, separators=(",", ":"))
             cursor.execute(
-                "UPDATE decision_profiles SET schema_json = ?, revision = revision + 1 "
-                "WHERE profile_key = 'safety.ssh_guard' AND schema_json != ?",
-                (ssh_schema, ssh_schema),
+                "UPDATE decision_profiles SET schema_json = ?, description = ?, policy_version = ?, "
+                "revision = revision + 1 WHERE profile_key = 'safety.command_guard' "
+                "AND (schema_json != ? OR description != ? OR policy_version != ?)",
+                (guard_schema, guard_description, command_guard.VERSION,
+                 guard_schema, guard_description, command_guard.VERSION),
             )
 
             # Clears an execute-mode task list that the user's new message has moved
@@ -1855,7 +1889,7 @@ class SchemaMixin:
             # keeps the backfill idempotent and never overwrites an edited sample.
             from backend.dmss_decision_profile import SAFETY_COMMAND_SPEC
             samples = {key: BUILTIN_DECISION_SPECS[key].playground_preset
-                       for key in ("cmp.path_route", "safety.ssh_guard", "agent.task_relevance",
+                       for key in ("cmp.path_route", "safety.command_guard", "agent.task_relevance",
                                    "agent.goal_completion")}
             samples["safety.command"] = SAFETY_COMMAND_SPEC["playground_preset"]
             cursor.executemany(

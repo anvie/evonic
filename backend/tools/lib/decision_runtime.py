@@ -277,6 +277,9 @@ class DecisionRuntime:
                 if not model_ids:
                     raise DecisionRuntimeError(DecisionRuntimeErrorCode.PROFILE_INVALID, "Decision profile has no model and no default decision models are set.")
                 max_attempts = len(model_ids)
+            if request.profile_key == "safety.command_guard":
+                # Hard request budget, including inherited default chains and errors.
+                max_attempts = 1
             last: DecisionResult | None = None
             for attempt in range(max_attempts):
                 model_id = model_ids[min(attempt, len(model_ids) - 1)]

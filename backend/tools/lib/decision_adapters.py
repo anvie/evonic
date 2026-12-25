@@ -182,7 +182,8 @@ class OpenAIStructuredDecisionAdapter(DecisionAdapter):
                 headers["x-opencode-session"] = uuid.uuid4().hex
                 # Cloudflare in front of OpenCode rejects python-requests user agents (error 1010).
                 headers["User-Agent"] = BROWSER_USER_AGENT
-            response = requests.post(f"{base_url}/chat/completions", json=payload, headers=headers, timeout=timeout)
+            options = {"allow_redirects": False} if invocation.profile.key == "safety.command_guard" else {}
+            response = requests.post(f"{base_url}/chat/completions", json=payload, headers=headers, timeout=timeout, **options)
             if response.status_code >= 400:
                 return self._error(invocation, DecisionErrorCode.PROVIDER_UNAVAILABLE, f"Provider returned HTTP {response.status_code}.", retryable=response.status_code >= 500)
             body = response.json()

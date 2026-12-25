@@ -196,6 +196,20 @@ def _usage(body: Mapping[str, Any]) -> Mapping[str, int] | None:
     return out or None
 
 
+# Share only the HTTPS connection pool. Cookies, headers and auth remain per request.
+_GUARD_HTTPS = requests.adapters.HTTPAdapter(max_retries=0)
+
+
+def _guard_post(endpoint, **kwargs):
+    with requests.Session() as session:
+        session.mount("https://", _GUARD_HTTPS)
+        try:
+            return session.post(endpoint, **kwargs)
+        finally:
+            # Session.close must not tear down the shared pool.
+            session.adapters.pop("https://")
+
+
 @dataclass
 class SystemOneQuestionsDecisionAdapter:
     """Bounded native SystemOne decision client with normalized provenance."""
@@ -228,9 +242,11 @@ class SystemOneQuestionsDecisionAdapter:
             # Cloudflare in front of OpenCode rejects python-requests UAs; the gateway requires a session id.
             headers["User-Agent"] = BROWSER_USER_AGENT
             headers["x-opencode-session"] = uuid.uuid4().hex
+        post = _guard_post if invocation.profile.key == "safety.command_guard" else requests.post
+        response = None
         try:
-            response = requests.post(endpoint, data=encoded, headers=headers,
-                                     timeout=float(self.model.get("timeout") or 60), allow_redirects=False, stream=True)
+            response = post(endpoint, data=encoded, headers=headers,
+                            timeout=float(self.model.get("timeout") or 60), allow_redirects=False, stream=True)
             if response.is_redirect:
                 return _error(invocation, DecisionErrorCode.PROVIDER_UNAVAILABLE, "SystemOne redirected the request.")
             if response.status_code >= 400:
@@ -287,3 +303,6 @@ class SystemOneQuestionsDecisionAdapter:
             return _error(invocation, DecisionErrorCode.PROVIDER_UNAVAILABLE, "SystemOne provider is unavailable.", retryable=True)
         except (ValueError, TypeError, KeyError, json.JSONDecodeError, ContractValidationError):
             return _error(invocation, DecisionErrorCode.PROVIDER_RESPONSE_INVALID, "SystemOne returned invalid decision output.")
+        finally:
+            if response is not None:
+                response.close()

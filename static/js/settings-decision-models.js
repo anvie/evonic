@@ -92,7 +92,7 @@ window.decisionModels = {
         </article>`;
     },
 
-    isBuiltin(key) { return ["whatsapp.group_reply", "safety.command", "safety.ssh_guard", "agent.task_complexity", "cmp.path_route", "agent.task_relevance", "agent.goal_completion", "agent.goal_abandonment", "agent.skill_worthiness"].includes(key); },
+    isBuiltin(key) { return ["whatsapp.group_reply", "safety.command", "safety.command_guard", "agent.task_complexity", "cmp.path_route", "agent.task_relevance", "agent.goal_completion", "agent.goal_abandonment", "agent.skill_worthiness"].includes(key); },
     escape(value) { const el = document.createElement("div"); el.textContent = value == null ? "" : String(value); return el.innerHTML; },
 
     // Label with the model name only; ids and upstream names stay out of pickers.
@@ -112,6 +112,7 @@ window.decisionModels = {
         document.getElementById("decision-profile-revision").value = "";
         document.getElementById("decision-profile-key").disabled = false;
         this.lockDefinition(false);
+        this.guardEditor(null);
         document.getElementById("decision-profile-primary").innerHTML = this.modelOptions(null, "Use default decision models");
         document.getElementById("decision-profile-fallback").innerHTML = this.modelOptions(null, "No fallback");
         this.showMoreFallbacks([]);
@@ -129,6 +130,7 @@ window.decisionModels = {
         Object.entries(fields).forEach(([id, field]) => document.getElementById(id).value = profile[field] || "");
         document.getElementById("decision-profile-key").disabled = true;
         this.lockDefinition(this.isBuiltin(key));
+        this.guardEditor(profile.risk_actions);
         document.getElementById("decision-profile-enabled").checked = profile.enabled;
         document.getElementById("decision-profile-primary").innerHTML = this.modelOptions(profile.primary_model_id, "Use default decision models");
         document.getElementById("decision-profile-fallback").innerHTML = this.modelOptions(profile.fallback_model_id, "No fallback");
@@ -156,6 +158,20 @@ window.decisionModels = {
         el.classList.toggle("hidden", !rest.length);
     },
 
+    guardEditor(actions) {
+        const panel = document.getElementById("decision-guard-policy");
+        panel.hidden = !actions;
+        panel.open = false;
+        for (const name of ["fallback", "retries"]) {
+            document.getElementById("decision-profile-" + name).disabled = !!actions;
+        }
+        document.getElementById("decision-guard-actions").innerHTML = Object.entries(actions || {}).map(([key, action]) =>
+            `<label class="flex items-center justify-between gap-2 text-xs">${this.escape(key.replaceAll("_", " "))}
+                <select class="rounded p-1 dark:bg-gray-700" data-guard-risk="${this.escape(key)}">
+                    <option value="review">Review</option><option value="block" ${action === "block" ? "selected" : ""}>Block</option>
+                </select></label>`).join("");
+    },
+
     payload() {
         return {profile_key: document.getElementById("decision-profile-key").value.trim(), display_name: document.getElementById("decision-profile-name").value.trim(), description: document.getElementById("decision-profile-description").value.trim(), enabled: document.getElementById("decision-profile-enabled").checked, mode: document.getElementById("decision-profile-mode").value, schema_version: "decision-schema/v1", policy_version: document.getElementById("decision-profile-policy").value.trim(), schema: JSON.parse(document.getElementById("decision-profile-schema").value), primary_model_id: document.getElementById("decision-profile-primary").value, fallback_model_id: document.getElementById("decision-profile-fallback").value || null, timeout_ms: Number(document.getElementById("decision-profile-timeout").value), retry_limit: Number(document.getElementById("decision-profile-retries").value), minimum_confidence: Number(document.getElementById("decision-profile-confidence").value)};
     },
@@ -164,6 +180,10 @@ window.decisionModels = {
         event.preventDefault();
         let data;
         try { data = this.payload(); } catch (error) { this.showError("schema: must be valid JSON."); return; }
+        if (data.profile_key === "safety.command_guard") {
+            data.risk_actions = Object.fromEntries(Array.from(document.querySelectorAll("#decision-guard-actions select"),
+                el => [el.dataset.guardRisk, el.value]));
+        }
         const revision = document.getElementById("decision-profile-revision").value;
         try {
             const response = revision ? await apiPut("/api/admin/decision-profiles/" + encodeURIComponent(data.profile_key), {...data, revision: Number(revision)}) : await apiPost("/api/admin/decision-profiles", data);
@@ -288,18 +308,27 @@ window.decisionModels = {
     playgroundReset() { this.playgroundSetSchema(this.playgroundDefaultSchema()); document.getElementById("playground-input").value = "{}"; document.getElementById("playground-result").innerHTML = `<div class="dp-empty">No test has run yet.<br>Results appear here. Inputs and raw provider responses are not retained.</div>`; this.playgroundError(""); },
     playgroundError(message) { const el = document.getElementById("playground-error"); if (!message) { el.textContent = ""; el.classList.add("hidden"); return; } el.textContent = message; el.classList.remove("hidden"); },
     async playgroundRun() { let schema, input; try { schema = this.playgroundSchema(); input = JSON.parse(document.getElementById("playground-input").value); if (!input || Array.isArray(input) || typeof input !== "object") throw new Error("input_context must be a JSON object"); } catch (error) { this.playgroundError(error.message || "Schema and input must be valid JSON objects."); return; } const direct = document.getElementById("playground-mode").value === "direct"; const payload = {mode: direct ? "direct" : "profile", input_context: input}; if (direct) Object.assign(payload, {model_id: document.getElementById("playground-model").value, schema}); else payload.profile_key = document.getElementById("playground-profile").value; const button = document.getElementById("playground-run"); button.disabled = true; button.textContent = "Running…"; this.playgroundError(""); try { const response = await apiPost("/api/admin/decision-playground/run", payload); if (!response.success) { this.playgroundError((response.error && ((response.error.path ? response.error.path + ": " : "") + response.error.message)) || "Test could not run."); return; } this.renderPlaygroundResult(response.result); } catch (_) { this.playgroundError("Test could not run. Refresh and try again."); } finally { button.disabled = false; button.textContent = "Run safe test"; } },
+    decisionCards(profile, items, value, render) {
+        if (profile !== "safety.command_guard") return items.map(render).join("");
+        const hidden = items.filter(item => value(item) === false);
+        const hits = items.filter(item => value(item) === true);
+        return `<p class="dp-meta">${hits.length} of ${hits.length + hidden.length} risks flagged · Model output before local policy</p>`
+            + items.filter(item => value(item) !== false).map(render).join("")
+            + (hidden.length ? `<details><summary class="cursor-pointer">${hidden.length} unflagged checks</summary>${hidden.map(render).join("")}</details>` : "");
+    },
     renderPlaygroundResult(result) {
         const root = document.getElementById("playground-result"), error = result.error;
         this.lastPlaygroundResult = result;
         if (error) { root.innerHTML = `<div class="dp-banner bad"><strong>${this.escape(error.code)}</strong><span>${this.escape(error.message)}${error.retryable ? " You can try again." : ""}</span></div>`; return; }
         const pct = n => Math.round(n * 1000) / 10 + "%";
-        const fields = (result.fields || []).map(field => {
+        const renderField = field => {
             const cands = (field.candidates || []).slice().sort((x, y) => y.probability - x.probability);
             const conf = field.confidence == null ? "" : `<div class="dp-conf"><span>Confidence</span><div class="dp-bar"><i style="width:${Math.max(0, Math.min(1, field.confidence)) * 100}%"></i></div><b>${this.escape(Math.round(field.confidence * 100) + "%")}</b></div>`;
             const bars = cands.length ? `<div class="dp-cands">${cands.map((c, i) => `<div class="dp-cand ${i === 0 ? "top" : ""}"><b title="${this.escape(String(c.value))}">${this.escape(String(c.value))}</b><div class="dp-bar"><i style="width:${Math.max(0, Math.min(1, c.probability)) * 100}%"></i></div><span>${this.escape(pct(c.probability))}</span></div>`).join("")}</div>` : "";
             const logits = field.provider_logits && field.provider_logits.length ? "" : `<p class="dp-meta">Provider logits unavailable (not supplied by adapter).</p>`;
             return `<div class="dp-out"><div class="dp-out-top"><span class="dp-out-key">${this.escape(field.key)}</span><span class="dp-val">${this.escape(JSON.stringify(field.value))}</span></div>${conf}${bars}${logits}</div>`;
-        }).join("");
+        };
+        const fields = this.decisionCards(result.profile?.key, result.fields || [], f => f.value, renderField);
         const chips = [result.provider && result.provider.model_id, result.timing && result.timing.total_ms != null ? result.timing.total_ms + " ms" : "", result.attempts ? result.attempts + (result.attempts === 1 ? " attempt" : " attempts") : "", result.fallback && result.fallback.used ? "fallback used" : ""].filter(Boolean).map(c => `<span class="dp-chip">${this.escape(c)}</span>`).join("");
         const details = {profile: result.profile, provider: result.provider, timing: result.timing, attempts: result.attempts, fallback: result.fallback, warnings: result.warnings, candidate_scores: result.display && result.display.candidate_scores, provider_logits: result.display && result.display.provider_logits};
         root.innerHTML = `<div class="dp-banner ok">✓ Decision completed</div><div class="dp-chips">${chips}</div>${fields}<details class="dp-details"><summary>Execution details</summary><pre>${this.escape(JSON.stringify(details, null, 2))}</pre></details><details class="dp-details"><summary>Normalized JSON</summary><pre>${this.escape(JSON.stringify(result, null, 2))}</pre></details>`;
@@ -387,12 +416,13 @@ window.decisionModels = {
         const keys = Object.keys(summary);
         const analysis = event.field_analysis || {}, clamp = (n) => Math.max(0, Math.min(1, n));
         const pct = (n) => Math.round(n * 1000) / 10 + "%";
-        const cards = keys.map((key) => {
+        const renderCard = (key) => {
             const info = analysis[key] || {}, cands = (info.candidates || []).slice().sort((x, y) => y.probability - x.probability);
             const conf = info.confidence == null ? "" : `<div class="dp-conf"><span>Confidence</span><div class="dp-bar"><i style="width:${clamp(info.confidence) * 100}%"></i></div><b>${this.escape(Math.round(info.confidence * 100) + "%")}</b></div>`;
             const bars = cands.length ? `<div class="dp-cands">${cands.map((c, i) => `<div class="dp-cand ${i === 0 ? "top" : ""}"><b title="${this.escape(String(c.value))}">${this.escape(String(c.value))}</b><div class="dp-bar"><i style="width:${clamp(c.probability) * 100}%"></i></div><span>${this.escape(pct(c.probability))}</span></div>`).join("")}</div>` : "";
             return `<div class="dp-out"><div class="dp-out-top"><span class="dp-out-key">${this.escape(key)}</span><span class="dp-val">${this.escape(typeof summary[key] === "string" ? summary[key] : JSON.stringify(summary[key]))}</span></div>${conf}${bars}</div>`;
-        }).join("");
+        };
+        const cards = this.decisionCards(event.profile_key, keys, key => summary[key], renderCard);
         const fallbackConf = !Object.keys(analysis).length && event.confidence != null ? `<div class="dp-out"><div class="dp-conf"><span>Confidence</span><div class="dp-bar"><i style="width:${clamp(event.confidence) * 100}%"></i></div><b>${this.escape(Math.round(event.confidence * 100) + "%")}</b></div></div><p class="dp-meta">Per-option probabilities were not recorded for this older event.</p>` : "";
         const output = event.error_code
             ? `<div class="dp-banner bad mt-2"><strong>${this.escape(event.error_code)}</strong><span>No answer was produced.</span></div>`

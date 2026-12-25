@@ -306,13 +306,16 @@ _DMSS_SOURCES = ("decim", "decision_profile")
 
 def decided_by(decision_source: str | None, model_decision: str | None,
                final_level: str | None) -> str:
+    if decision_source in {"command_guard", "ssh_guard"}:
+        return "dmss"
     if decision_source in _DMSS_SOURCES and _FINAL_TO_LEVEL.get(model_decision) == final_level:
         return "dmss"
     return "hmads"
 
 
 _DECIDED_BY_SQL = (
-    "(CASE WHEN e.decision_source IN ('decim', 'decision_profile') AND e.final_level = "
+    "(CASE WHEN e.decision_source IN ('command_guard', 'ssh_guard') THEN 'dmss' "
+    "WHEN e.decision_source IN ('decim', 'decision_profile') AND e.final_level = "
     "(CASE e.model_decision WHEN 'allow' THEN 'safe' WHEN 'review' THEN 'requires_approval' "
     "WHEN 'block' THEN 'dangerous' END) THEN 'dmss' ELSE 'hmads' END)"
 )

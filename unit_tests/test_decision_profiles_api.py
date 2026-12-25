@@ -102,7 +102,7 @@ def test_api_crud_disable_conflict_and_secret_free_model_reference(client):
     assert stale.status_code == 409
     assert stale.get_json()["error"]["code"] == "conflict"
     enabled = client.get("/api/admin/decision-profiles?enabled_only=1").get_json()["profiles"]
-    assert [profile["profile_key"] for profile in enabled] == ["agent.goal_abandonment", "agent.skill_worthiness", "safety.ssh_guard", "whatsapp.group_reply"]
+    assert [profile["profile_key"] for profile in enabled] == ["agent.goal_abandonment", "agent.skill_worthiness", "safety.command_guard", "whatsapp.group_reply"]
 
 
 def test_api_rejects_invalid_values_and_unknown_model_with_actionable_errors(client):
@@ -386,7 +386,7 @@ def test_new_builtin_profiles_ship_playground_samples():
     from backend.agent_decisions import BUILTIN_DECISION_SPECS
     from backend.dmss_decision_profile import SAFETY_COMMAND_SPEC
     db._init_tables()
-    keys = ("cmp.path_route", "safety.ssh_guard", "agent.task_relevance", "agent.goal_completion",
+    keys = ("cmp.path_route", "safety.command_guard", "agent.task_relevance", "agent.goal_completion",
             "safety.command", "whatsapp.group_reply")
     for key in keys:
         sample = db.get_decision_profile(key)["sample_input"]
@@ -407,22 +407,22 @@ def test_ssh_guard_definition_follows_the_spec_and_an_old_row_is_brought_in_line
     import sqlite3
     from backend.agent_decisions import BUILTIN_DECISION_SPECS
     db._init_tables()
-    expected = BUILTIN_DECISION_SPECS["safety.ssh_guard"].schema
-    field = db.get_decision_profile("safety.ssh_guard")["schema"]["fields"][0]
+    expected = BUILTIN_DECISION_SPECS["safety.command_guard"].schema
+    field = db.get_decision_profile("safety.command_guard")["schema"]["fields"][0]
     assert field["description"] == expected["fields"][0]["description"]
     assert "Merely naming a path does NOT count" in field["description"]
 
     with sqlite3.connect(db.db_path) as conn:  # a row seeded with the older wording
         conn.execute("UPDATE decision_profiles SET schema_json = replace(schema_json, 'READ THE CONTENTS of', 'read') "
-                     "WHERE profile_key = 'safety.ssh_guard'")
-    stale = db.get_decision_profile("safety.ssh_guard")
+                     "WHERE profile_key = 'safety.command_guard'")
+    stale = db.get_decision_profile("safety.command_guard")
     assert stale["schema"]["fields"][0]["description"] != expected["fields"][0]["description"]
     db._init_tables()
-    fixed = db.get_decision_profile("safety.ssh_guard")
+    fixed = db.get_decision_profile("safety.command_guard")
     assert fixed["schema"]["fields"][0]["description"] == expected["fields"][0]["description"]
     assert fixed["revision"] == stale["revision"] + 1
     db._init_tables()
-    assert db.get_decision_profile("safety.ssh_guard")["revision"] == fixed["revision"]
+    assert db.get_decision_profile("safety.command_guard")["revision"] == fixed["revision"]
 
 
 def test_renamed_ssh_profiles_carry_their_configuration_to_safety_ssh_guard():
@@ -438,7 +438,7 @@ def test_renamed_ssh_profiles_carry_their_configuration_to_safety_ssh_guard():
             (key, model, timeout))
 
     with sqlite3.connect(db.db_path) as conn:
-        conn.execute("DELETE FROM decision_profiles WHERE profile_key = 'safety.ssh_guard'")
+        conn.execute("DELETE FROM decision_profiles WHERE profile_key = 'safety.command_guard'")
         old_row(conn, "safety.ssh_read", "oldest-model", 1000)
         old_row(conn, "ssh.guard", "newer-model", 2000)  # the intermediate name: the newest wins
 
@@ -447,15 +447,15 @@ def test_renamed_ssh_profiles_carry_their_configuration_to_safety_ssh_guard():
 
     with sqlite3.connect(db.db_path) as conn:
         keys = {row[0] for row in conn.execute("SELECT profile_key FROM decision_profiles WHERE profile_key LIKE '%ssh%'")}
-    assert keys == {"safety.ssh_guard"}
-    profile = db.get_decision_profile("safety.ssh_guard")
+    assert not keys
+    profile = db.get_decision_profile("safety.command_guard")
     assert (profile["primary_model_id"], profile["timeout_ms"], profile["enabled"]) == ("newer-model", 2000, True)
-    assert [f["key"] for f in profile["schema"]["fields"]] == ["reads_ssh", "overwrite_ssh"]
+    assert [f["key"] for f in profile["schema"]["fields"][:1]] == ["credential_access"]
     assert profile["minimum_confidence"] == 0.0
 
     with sqlite3.connect(db.db_path) as conn:  # leave the shared test database unconfigured
         conn.execute("UPDATE decision_profiles SET primary_model_id = '', timeout_ms = 3000 "
-                     "WHERE profile_key = 'safety.ssh_guard'")
+                     "WHERE profile_key = 'safety.command_guard'")
 
 
 @pytest.mark.parametrize("previous_prompt", [
@@ -503,3 +503,96 @@ def test_whatsapp_follow_up_prompt_upgrade_preserves_operational_settings(previo
     assert updated['sample_input'] == {'custom': True}
     db._init_tables()
     assert db.get_decision_profile(WHATSAPP_GROUP_REPLY)['revision'] == updated['revision']
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_command_guard_adopts_active_classifier_only_without_an_ssh_route(explicit):
+    _model()
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute("UPDATE decision_profiles SET profile_key='safety.ssh_guard', primary_model_id=?, "
+                     "timeout_ms=4100, retry_limit=2, minimum_confidence=.94, sample_input_json=? "
+                     "WHERE profile_key='safety.command_guard'",
+                     ("custom/ssh" if explicit else "", '{"command":"ls","tool_type":"bash"}'))
+        conn.executemany("INSERT OR REPLACE INTO app_settings (key,value) VALUES (?,?)", [
+            ("decim_safety.enabled", "1"), ("decim_safety.mode", "enforce"),
+            ("decim_safety.model_id", "test/profile-primary")])
+    db._init_tables()
+    profile = db.get_decision_profile("safety.command_guard")
+    assert profile["primary_model_id"] == ("custom/ssh" if explicit else "test/profile-primary")
+    assert profile["minimum_confidence"] == .94
+    assert (profile["timeout_ms"], profile["retry_limit"]) == (4100, 2)
+    assert profile["sample_input"]["command"] == "ls"
+    assert db.get_decision_profile("safety.ssh_guard") is None
+    db._init_tables()
+    assert db.get_decision_profile("safety.command_guard") == profile
+
+
+def test_guard_risk_actions_round_trip_and_cannot_allow(client):
+    _model()
+    route = "/api/admin/decision-profiles/safety.command_guard"
+    profile = client.get(route).get_json()["profile"]
+    assert len(profile["risk_actions"]) == 3
+    assert profile["risk_actions"]["exposes_sensitive_data"] == "block"
+    payload = dict(revision=profile["revision"], primary_model_id="test/profile-primary")
+    for bad in ({"unknown": "review"}, {"credential_access": "allow"}):
+        assert client.put(route, json=dict(payload, risk_actions=bad)).status_code == 400
+    response = client.put(route, json=dict(payload, risk_actions={"destructive_or_system_changes": "block"}))
+    assert response.status_code == 200
+    assert client.get(route).get_json()["profile"]["risk_actions"]["destructive_or_system_changes"] == "block"
+    assert client.put(route, json=dict(payload, risk_actions={"destructive_or_system_changes": "review"})).status_code == 409
+
+
+def test_guard_v5_upgrades_merged_controls_with_strictest_action(client):
+    _model()
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute("""UPDATE decision_profiles SET policy_version='1',
+                     description='Checks 16 risks', primary_model_id='test/profile-primary',
+                     risk_actions_json='{"destructive_git":"block","destructive_filesystem":"review",
+                     "creates_persistence":"block","modifies_secrets":"block","executes_remote_code":"block"}'
+                     WHERE profile_key='safety.command_guard'""")
+    db._init_tables()
+    profile = db.get_decision_profile("safety.command_guard")
+    assert profile["policy_version"] == "5"
+    assert "3 risks" in profile["description"]
+    assert len(profile["schema"]["fields"]) == 4
+    actions = profile["risk_actions"]
+    assert len(actions) == 3
+    for key in ("destructive_or_system_changes", "credential_access"):
+        assert actions[key] == "block"
+    route = "/api/admin/decision-profiles/safety.command_guard"
+    assert client.put(route, json={"revision": profile["revision"],
+                                  "risk_actions": {"destructive_or_system_changes": "review"}}).status_code == 200
+    db._init_tables()
+    updated = db.get_decision_profile("safety.command_guard")
+    assert updated["revision"] == profile["revision"] + 1
+    assert updated["risk_actions"]["destructive_or_system_changes"] == "review"
+
+def test_guard_v5_migrates_v2_without_reassigning_retired_risks():
+    import json
+    old = {"reads_ssh": "review", "overwrite_ssh": "block", "destructive_workspace": "review",
+           "destructive_database": "block", "disables_security": "block", "unsafe_execution": "block",
+           "disrupts_infrastructure": "block"}
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute("UPDATE decision_profiles SET policy_version='2', risk_actions_json=? "
+                     "WHERE profile_key='safety.command_guard'", (json.dumps(old),))
+    db._init_tables()
+    profile = db.get_decision_profile("safety.command_guard")
+    assert profile["policy_version"] == "5"
+    assert profile["risk_actions"] == {
+        "destructive_or_system_changes": "block", "credential_access": "block",
+        "exposes_sensitive_data": "block",
+    }
+
+@pytest.mark.parametrize("stricter", ["ssh_access", "credential_access", "system_changes", "destructive_data"])
+def test_v5_inherits_strictest_v3_action(stricter):
+    import json
+    old = dict.fromkeys(("credential_access", "ssh_access", "system_changes", "destructive_data"), "review")
+    old[stricter] = "block"
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute("UPDATE decision_profiles SET policy_version='3', risk_actions_json=? "
+                     "WHERE profile_key='safety.command_guard'", (json.dumps(old),))
+    db._init_tables()
+    actions = db.get_decision_profile("safety.command_guard")["risk_actions"]
+    assert len(actions) == 3
+    assert actions["credential_access"] == ("block" if stricter.endswith("_access") else "review")
+    assert actions["destructive_or_system_changes"] == ("review" if stricter.endswith("_access") else "block")
