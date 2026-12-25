@@ -18,7 +18,9 @@ from backend import agent_factory
 from backend.agent_portability import AgentPortabilityError, export_agent, import_agent, preflight_import
 from backend.reasoning_effort import InvalidReasoningEffort, normalize_reasoning_effort
 from backend.audit_logger import audit
-from backend.channels.whatsapp_group_reply import GROUP_REQUIRE_MENTION_OR_REPLY, add_group_reply_warning
+from backend.channels.whatsapp_group_reply import (
+    AGENT_GROUP_RULE, LEGACY_CHANNEL_RULE, add_group_reply_warnings, group_reply_warning, requires_group_mention,
+)
 from backend.tools import tool_registry
 from backend.tools.agent_messaging import get_agent_messaging_tool_defs
 from backend.tools.super_agent_tools import _sync_skill_tools
@@ -69,9 +71,16 @@ def _normalize_active_goal(goal: Any) -> Optional[Dict[str, Any]]:
 
 def _sanitize_agent(agent: Dict[str, Any]) -> Dict[str, Any]:
     """Strip sensitive fields (workspace) from an agent dict before API response."""
+    if AGENT_GROUP_RULE in agent:
+        agent[AGENT_GROUP_RULE] = requires_group_mention(agent)
     for key in _SENSITIVE_AGENT_KEYS:
         agent.pop(key, None)
     return agent
+
+
+def _agent_group_warning(agent):
+    if not agent.get('dm_only') and not requires_group_mention(agent):
+        return group_reply_warning(db)
 
 
 def _sanitize_agents(agents: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -253,6 +262,7 @@ def agent_detail(agent_id):
             workspace_invalid = True
     g.agent_id = agent_id
     return render_template('agent_detail.html', agent=agent,
+                           group_reply_warning=_agent_group_warning(agent),
                            DEFAULT_SUMMARIZE_PROMPT=DEFAULT_SUMMARIZE_PROMPT,
                            workspace_invalid=workspace_invalid,
                            workspace_path=ws if ws else '(not set)',
@@ -386,6 +396,8 @@ def api_create_agent():
     if not isinstance(data, dict):
         return jsonify({'error': 'Request body must be a JSON object.'}), 400
 
+    if AGENT_GROUP_RULE in data and not isinstance(data[AGENT_GROUP_RULE], bool):
+        return jsonify({'error': f'{AGENT_GROUP_RULE} must be a boolean'}), 400
     raw_id = data.get('id', '')
     agent_id = raw_id.strip().lower() if isinstance(raw_id, str) else ''
     if not agent_id or not SLUG_RE.match(agent_id):
@@ -449,6 +461,8 @@ def api_update_agent(agent_id):
     if not existing:
         return jsonify({'error': 'Agent not found'}), 404
     data = request.get_json()
+    if AGENT_GROUP_RULE in data and not isinstance(data[AGENT_GROUP_RULE], bool):
+        return jsonify({'error': f'{AGENT_GROUP_RULE} must be a boolean'}), 400
     # Super agent cannot be disabled
     if existing.get('is_super') and data.get('enabled') is False:
         return jsonify({'error': 'Super agent cannot be disabled.'}), 403
@@ -518,7 +532,10 @@ def api_update_agent(agent_id):
             logger.warning("Failed to add workplace switch note for agent %s", agent_id, exc_info=True)
     agent['system_prompt'] = _read_system_prompt(agent_id, fallback=agent.get('system_prompt', ''))
     audit.log_agent_crud(user_id='admin', agent_id=agent_id, action='update', ip=_audit_ip())
-    return jsonify({'success': True, 'agent': _sanitize_agent(agent)})
+    response = {'success': True, 'agent': _sanitize_agent(agent)}
+    if AGENT_GROUP_RULE in data:
+        response['group_reply_warning'] = _agent_group_warning(agent)
+    return jsonify(response)
 
 
 @agents_bp.route('/api/agents/<agent_id>', methods=['DELETE'])
@@ -1423,10 +1440,10 @@ def api_list_channels(agent_id):
     from backend.channels.registry import channel_manager
     channels = db.get_channels(agent_id)
     primary_cid = db.get_primary_channel_id(agent_id)
+    add_group_reply_warnings(channels, db, channel_manager)
     for ch in channels:
         ch['running'] = channel_manager.is_running(ch['id'])
         ch['is_primary'] = ch['id'] == primary_cid
-        add_group_reply_warning(ch, db, channel_manager)
         if ch.get('type') in ('whatsapp', 'whatsapp_shared') and ch['running']:
             instance = channel_manager.get_channel_instance(ch['id'])
             if instance:
@@ -1494,8 +1511,8 @@ def api_channel_debug_listen(agent_id, channel_id):
 def _whatsapp_config_error(config):
     if not isinstance(config, dict):
         return jsonify({'error': 'config must be an object'}), 400
-    if not isinstance(config.get(GROUP_REQUIRE_MENTION_OR_REPLY, True), bool):
-        return jsonify({'error': f'config.{GROUP_REQUIRE_MENTION_OR_REPLY} must be a boolean'}), 400
+    if LEGACY_CHANNEL_RULE in config or AGENT_GROUP_RULE in config:
+        return jsonify({'error': 'Configure WhatsApp group mentions on the agent.'}), 400
 
 
 @agents_bp.route('/api/agents/<agent_id>/channels', methods=['POST'])
@@ -1511,7 +1528,6 @@ def api_create_channel(agent_id):
         error = _whatsapp_config_error(config)
         if error:
             return error
-        config.setdefault(GROUP_REQUIRE_MENTION_OR_REPLY, True)
     try:
         chan_id = db.create_channel(data)
     except ValueError as e:
@@ -1539,7 +1555,7 @@ def api_update_channel(agent_id, channel_id):
             error = _whatsapp_config_error(config)
             if error:
                 return error
-            # The group toggle sends only its own field. Keep routes and approvals.
+            # Preserve routes and approvals on partial updates.
             data['config'] = {**(channel.get('config') or {}), **config}
     try:
         db.update_channel(channel_id, data)
