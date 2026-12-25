@@ -78,20 +78,9 @@ def ensure_workplace_file(local_path: str, agent: dict) -> str:
 
     expected_size = os.path.getsize(local_path)
 
-    # Resolve the execution backend
-    if workplace_id:
-        from backend.workplaces.manager import workplace_manager
-        try:
-            backend = workplace_manager.get_backend(
-                workplace_id, sandbox_enabled=sandbox_enabled
-            )
-        except RuntimeError as e:
-            raise RuntimeError(f"Workplace error: {e}")
-    else:
-        # Sandbox with no workplace: resolve through execution registry
-        from backend.tools.lib.exec_backend import registry as exec_registry
-        session_id = agent.get('session_id', 'default')
-        backend = exec_registry.get_backend(session_id, agent)
+    # Follow the same session overrides and workplace selection as bash.
+    from backend.tools.lib.exec_backend import registry
+    backend = registry.get_backend(agent.get('session_id') or 'default', agent)
 
     # Stage the copy in the execution environment's per-agent scratchpad.
     # The name is content-derived, so repeated calls for the same attachment
@@ -111,8 +100,14 @@ def ensure_workplace_file(local_path: str, agent: dict) -> str:
         existing = backend.file_stat(resolved_dest)
     except Exception:
         existing = None
+    verify_photo = (expected_size <= 10 * 1024 * 1024 and
+                    local_path.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')))
     if isinstance(existing, dict) and existing.get('size', -1) == expected_size:
-        return resolved_dest
+        if not verify_photo:
+            return resolved_dest
+        with open(local_path, 'rb') as source:
+            if backend.cat_file_bytes(resolved_dest).get('bytes') == source.read():
+                return resolved_dest
 
     # Read file bytes from the host filesystem only when a transfer is needed
     with open(local_path, 'rb') as f:
@@ -136,6 +131,9 @@ def ensure_workplace_file(local_path: str, agent: dict) -> str:
             f"Size mismatch after transferring {os.path.basename(local_path)}: "
             f"expected {len(data)} bytes, got {file_stat.get('size', -1)} bytes"
         )
+
+    if verify_photo and backend.cat_file_bytes(resolved_dest).get('bytes') != data:
+        raise RuntimeError("Staged photo failed read-back verification.")
 
     # Return the backend-visible path: the host path is meaningless inside the sandbox
     return resolved_dest
