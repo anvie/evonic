@@ -45,15 +45,21 @@ def _safe_scalar(value: Any) -> Any:
     return None
 
 
-def _summary(value: Any) -> dict[str, Any]:
+# These two reviewed outputs are booleans, never actual credential values.
+_GUARD_FLAGS = frozenset({"reads_secrets", "modifies_secrets"})
+
+
+def _summary(value: Any, guard_flags=frozenset()) -> dict[str, Any]:
     """Keep only bounded normalized field values; never provider candidates/logits."""
     if not isinstance(value, Mapping):
         return {}
     result: dict[str, Any] = {}
     for key in sorted(value):
         if (len(result) >= _MAX_SUMMARY_FIELDS or not isinstance(key, str)
-                or not _SAFE_KEY.fullmatch(key) or _SECRET_KEY.search(key)
+                or not _SAFE_KEY.fullmatch(key) or (_SECRET_KEY.search(key) and key not in guard_flags)
                 or _UNSAFE_SNAPSHOT_KEY.search(key)):
+            continue
+        if key in guard_flags and not isinstance(value[key], bool):
             continue
         scalar = _safe_scalar(value[key])
         if scalar is not None and (not isinstance(scalar, str) or not _SECRET_VALUE.search(scalar)):
@@ -61,7 +67,7 @@ def _summary(value: Any) -> dict[str, Any]:
     return result
 
 
-def _analysis(value: Any) -> dict[str, Any]:
+def _analysis(value: Any, guard_flags=frozenset()) -> dict[str, Any]:
     """Per-field confidence and the probability of each option the model weighed (what the Playground draws as bars).
 
     Only the schema's own option values and numbers are kept; provider logits and any other payload are never accepted.
@@ -72,7 +78,7 @@ def _analysis(value: Any) -> dict[str, Any]:
     for key in sorted(value):
         item = value[key]
         if (len(result) >= _MAX_SUMMARY_FIELDS or not isinstance(key, str) or not isinstance(item, Mapping)
-                or not _SAFE_KEY.fullmatch(key) or _SECRET_KEY.search(key) or _UNSAFE_SNAPSHOT_KEY.search(key)):
+                or not _SAFE_KEY.fullmatch(key) or (_SECRET_KEY.search(key) and key not in guard_flags) or _UNSAFE_SNAPSHOT_KEY.search(key)):
             continue
         entry: dict[str, Any] = {}
         confidence = item.get("confidence")
@@ -83,6 +89,8 @@ def _analysis(value: Any) -> dict[str, Any]:
             if not isinstance(candidate, Mapping):
                 continue
             option, probability = _safe_scalar(candidate.get("value")), candidate.get("probability")
+            if key in guard_flags and not isinstance(option, bool):
+                continue
             if (option is None or isinstance(option, str) and _SECRET_VALUE.search(option) or isinstance(probability, bool)
                     or not isinstance(probability, (int, float)) or not 0 <= probability <= 1):
                 continue
@@ -156,7 +164,8 @@ class DecisionActivityMixin:
         if not profile_key or not profile_version:
             raise ValueError("decision activity requires profile identity")
         event_id = str(uuid.uuid4())
-        summary = _summary(event.get("outcome_summary"))
+        guard_flags = _GUARD_FLAGS if profile_key == "safety.command_guard" else frozenset()
+        summary = _summary(event.get("outcome_summary"), guard_flags)
         if self.get_setting(RECORD_INPUT_SETTING, "1") == "0":
             input_json, input_status = None, ("off" if event.get("input_context") is not None else None)
         else:
@@ -183,7 +192,7 @@ class DecisionActivityMixin:
         if len(json.dumps(raw, separators=(",", ":")).encode()) > _MAX_ROW_BYTES:
             raw["outcome_json"] = "{}"
         raw["input_json"], raw["input_status"] = input_json, input_status
-        analysis = json.dumps(_analysis(event.get("field_analysis")), sort_keys=True, separators=(",", ":"))
+        analysis = json.dumps(_analysis(event.get("field_analysis"), guard_flags), sort_keys=True, separators=(",", ":"))
         raw["analysis_json"] = analysis if len(analysis.encode()) <= _MAX_ROW_BYTES else None
         with self._connect() as conn:
             conn.execute("""INSERT INTO decision_activity

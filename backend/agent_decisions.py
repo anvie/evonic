@@ -15,6 +15,7 @@ import logging
 import time
 from typing import Any, Callable, Mapping
 
+from backend import command_guard
 from backend.tools.lib.decision_models import DecisionCancellation, FieldKind
 from backend.tools.lib.decision_runtime import DecisionRuntime, DecisionRuntimeError, RuntimeRequest
 
@@ -188,6 +189,18 @@ BUILTIN_DECISION_SPECS = {
 }
 
 
+BUILTIN_DECISION_SPECS[command_guard.KEY] = BuiltinDecisionSpec(
+    command_guard.KEY,
+    tuple(
+        {"key": key, "kind": "boolean", "description": description}
+        for key, description in command_guard.RISKS.items()
+    ) + (command_guard.DECISION,),
+    ("command", "tool_type", "execution_boundary", "environment", "working_directory"),
+    {"command": "docker compose down -v", "tool_type": "bash", "execution_boundary": "sandboxed_docker",
+     "environment": "development", "working_directory": "/workspace"},
+)
+
+
 def _compact(value: Any, limit: int = MAX_TEXT_CHARS) -> str:
     text = " ".join(str(value or "").split())
     return text[:limit]
@@ -300,7 +313,7 @@ class BuiltinDecisionRunner:
                 reason = "profile_shadow"
                 return None
             result = self._runtime().invoke(RuntimeRequest(
-                profile_key=profile_key, profile_version=PROFILE_VERSION,
+                profile_key=profile_key, profile_version=command_guard.VERSION if profile_key == command_guard.KEY else PROFILE_VERSION,
                 input_context={key: input_context[key] for key in spec.input_fields if key in input_context},
                 cancellation=DecisionCancellation(deadline_unix_ms=int(time.time() * 1000) + self.timeout_ms),
                 channel="agent_builtin", rate_limit_key=profile_key,

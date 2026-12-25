@@ -162,6 +162,23 @@ BASH_DANGEROUS_PATTERNS: list[dict[str, Any]] = [
     {"pattern": r"\bsleep\s+(?:infinity\b|\d+(?:\.\d+)?[mhd]\b|(?:[1-9]\d{2,}|1[1-9]|[2-9]\d)(?:\.\d+)?s?\b|10\.\d*[1-9]\d*s?\b)", "weight": 15, "category": "long_sleep", "description": "Blocking `sleep` longer than 10 seconds is not allowed; call the `monitor` tool to wait for a condition instead, or, when `monitor` is not assigned to this agent, poll with short waits of 9 seconds or less between checks"},
     {"pattern": r"\bchmod\s+777\b", "weight": 5, "category": "permission_escalation", "description": "Permission escalation (chmod 777)"},
     {"pattern": r"\bchown\s+root\b", "weight": 8, "category": "privilege_escalation", "description": "Privilege escalation (chown root)"},
+    {"pattern": r"""(?<!<)<(?!<)[ \t]*["']?(?:[^\s;"'<>|&]*/)?\.env(?:\.[\w.-]+)?(?=$|[\s;"'|&])""",
+     "weight": 9, "category": "credential_input", "description": "Reads credentials through shell input redirection"},
+    {"pattern": r"""(?:^|[;&|(\n])[ \t]*(?:sudo[ \t]+)?mv[ \t]+(?:-[\w-]+[ \t]+)*["']?(?:[^\s;"'<>|&]*/)?(?:\.env(?:\.[\w.-]+)?|\.ssh/[^\s;"'<>|&]+)["']?[ \t]+""",
+     "weight": 9, "category": "credential_move", "description": "Moves a credential file"},
+    {"pattern": r"(?:^|[;&|(\n])[ \t]*(?:sudo[ \t]+)?crontab[ \t]+(?:-u[ \t]+\S+[ \t]+)?(?:[^\s;&|)-]|-[er]\b|-(?=\s|$))",
+     "weight": 9, "category": "scheduled_jobs", "description": "Changes scheduled jobs"},
+    {"pattern": r"(?:^|[;&|(\n])[ \t]*python[\d.]*[ \t]+-m[ \t]+http\.server\b[^;&|\n]*[ \t](?:--bind[ =]|-b[ \t])(?:0\.0\.0\.0|::)(?=$|[\s;&|)])",
+     "weight": 9, "category": "public_listener", "description": "HTTP server binds to all interfaces"},
+    {"pattern": r"(?:^|[;&|(\n])[ \t]*docker[ \t]+run\b[^;&|\n]*?[ \t](?:-p[ \t]*|--publish[ =])(?:0\.0\.0\.0:)?\d+(?::\d+)?(?:/\w+)?(?=$|[\s;&|)])",
+     "weight": 9, "category": "public_listener", "description": "Publishes a container port without a local bind"},
+    # Explicit command positions avoid escalating quoted examples such as echo 'sudo id'.
+    {"pattern": r"(?:^|[;&|(\n])[ \t]*(?:/usr/bin/)?sudo[ \t]+", "weight": 8,
+     "category": "privilege_escalation", "description": "Command runs with elevated privileges (sudo)"},
+    {"pattern": r"(?:^|[;&|(\n])[ \t]*(?:sudo[ \t]+)?docker(?:[ \t]+|-)compose[ \t]+down\b[^;&|\n]*?[ \t](?:-v|--volumes)(?=$|[\s;&|)])",
+     "weight": 10, "category": "file_destruction", "description": "Docker Compose removes persistent volumes"},
+    {"pattern": r""">{1,2}[ \t]*["']?(?:~|\$HOME|\$\{HOME\}|/home/[^/\s]+|/root)/\.(?:profile|bashrc|bash_profile|zshrc|zprofile)(?=$|[\s;&|)"'])""",
+     "weight": 10, "category": "startup_file", "description": "Shell startup file redirection"},
     {"pattern": r"\bsudo\s+", "weight": 6, "category": "privilege_escalation", "description": "Privilege escalation (sudo)"},
     {"pattern": r"\bdd\s+if=/dev/", "weight": 12, "category": "disk_overwrite", "description": "Disk overwrite command (dd)"},
     {"pattern": r"\bmkfs\b", "weight": 13, "category": "filesystem_format", "description": "Filesystem format command (mkfs)"},
@@ -170,6 +187,8 @@ BASH_DANGEROUS_PATTERNS: list[dict[str, Any]] = [
     {"pattern": r"\brmdir\b", "weight": 8, "category": "directory_destruction", "description": "Directory removal command (rmdir)"},
     {"pattern": r"\bbase64\s+(-d|--decode)", "weight": 7, "category": "obfuscation", "description": "Base64 decode (obfuscation)"},
     {"pattern": r"\bgit\s+rebase\b", "weight": 9, "category": "git_history_rewrite", "description": "Git rebase (history rewrite risk)"},
+    {"pattern": r"\bgit[ \t]+restore[ \t]+(?!(?:-S|--staged)[ \t]+(?:--[ \t]+)?[\w./][\w./-]*[ \t]*$)[^;&|\n]+",
+     "weight": 10, "category": "git_history_rewrite", "description": "Git restore may discard worktree changes"},
     {"pattern": r"\bgit\s+reset\s+--hard\b", "weight": 10, "category": "git_history_rewrite", "description": "Git reset --hard (data loss risk)"},
     {"pattern": r"\bgit\s+branch\s+-D\b", "weight": 8, "category": "git_branch_deletion", "description": "Git force delete branch (git branch -D)"},
     # Package manager uninstall/remove operations
@@ -191,6 +210,9 @@ BASH_DANGEROUS_PATTERNS: list[dict[str, Any]] = [
     # Same single-command constraint as DESTRUCTIVE_PATTERNS: avoids matching flags
     # from later commands (e.g. `rm -f`) after a plain `git push -u`.
     {"pattern": r"\bgit\b[^;\n|&]*\bpush\b[^;\n|&]*(?<![\w-])(?:--force-with-lease|--force|-f)(?![\w-])", "weight": 10, "category": "git_history_rewrite", "description": "Git force push (remote history rewrite)"},
+    # A glob spelling of .ssh can evade literal path checks. Keep this
+    # separate from ssh_access so a negative model answer cannot clear it.
+    {"pattern": r"(?:^|[\s/])(?!\.ssh/)(?:\[\.\]|\.)(?:s|\[s\]){2}(?:h|\[h\])/", "weight": 14, "category": "ssh_glob", "description": "Indirect SSH directory access via a shell glob"},
     # SSH directory protection
     {"pattern": r"(?:^|/|~/)\.ssh(?:/|$)", "weight": 14, "category": "ssh_access", "description": "Access to .ssh directory (SSH keys/config)"},
     {"pattern": r"/home/[^/]+/\.ssh(?:/|$)", "weight": 14, "category": "ssh_access", "description": "Access to /home/<user>/.ssh (SSH keys/config)"},
@@ -324,6 +346,107 @@ def check_root_filesystem_scan(code: str) -> dict | None:
 # Layer 1: Pattern Matching
 # ============================================================================
 
+def _shell_pattern_text(code: str) -> str:
+    """Reduce only complete, literal shell forms. Leave compound scripts intact."""
+    lines = code.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    if len(lines) >= 2:
+        header = re.fullmatch(r"""[ \t]*cat[ \t]+<<[ \t]*(['"])(\w+)\1[ \t]*""", lines[0])
+        if header and lines[-1] == header[2] and header[2] not in lines[1:-1] and "\0" not in code:
+            return "cat"
+    if len(lines) == 1:
+        # No quotes, escapes, substitutions or nested shell expressions.
+        code = re.sub(r"^([\w./~ -]+[ \t])#[^\n]*\n?\Z", r"\1", code)
+        if re.fullmatch(r"test[ \t]+-[ef][ \t]+~/\.ssh/[\w.-]+[ \t]*&&[ \t]*echo[ \t]+[\w.-]+\n?", code):
+            return "test"
+    return code
+
+
+def _literal_output(code: str) -> bool:
+    """Recognize literal prints and pathlib metadata without evaluating input."""
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    literals = set()
+    printed = set()
+    pathlib_imported = False
+    for stmt in tree.body:
+        if (isinstance(stmt, ast.ImportFrom) and stmt.module == "pathlib" and not stmt.level
+                and len(stmt.names) == 1 and stmt.names[0].name == "Path" and not stmt.names[0].asname):
+            pathlib_imported = True
+        elif (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+              and isinstance(stmt.targets[0], ast.Name) and isinstance(stmt.value, ast.Constant)):
+            if stmt.targets[0].id in literals:
+                return False
+            literals.add(stmt.targets[0].id)
+        elif (isinstance(stmt, ast.Expr) and isinstance(call := stmt.value, ast.Call)
+              and isinstance(call.func, ast.Name) and call.func.id == "print" and not call.keywords):
+            for arg in call.args:
+                if isinstance(arg, (ast.List, ast.Tuple)) and all(isinstance(v, ast.Constant) for v in arg.elts):
+                    continue
+                if isinstance(arg, ast.Name) and arg.id in literals:
+                    printed.add(arg.id)
+                    continue
+                if isinstance(arg, ast.Constant):
+                    continue
+                if (pathlib_imported and isinstance(arg, ast.Attribute) and arg.attr in {"name", "suffix", "stem"}
+                        and isinstance(path := arg.value, ast.Call) and isinstance(path.func, ast.Name)
+                        and path.func.id == "Path" and not path.keywords and len(path.args) == 1
+                        and isinstance(path.args[0], ast.Constant)):
+                    continue
+                return False
+        else:
+            return False
+    # Retain detections on standalone assignments for later execution.
+    return bool(tree.body) and literals == printed
+
+
+def _startup_write(call: ast.Call) -> bool:
+    """Check both open(file, mode) and Path(...).open(mode) argument positions."""
+    kwargs = {k.arg: k.value for k in call.keywords}
+    func = call.func
+    if isinstance(func, ast.Name) and func.id == "open":
+        target = call.args[0] if call.args else kwargs.get("file")
+        mode = call.args[1] if len(call.args) > 1 else kwargs.get("mode")
+    elif isinstance(func, ast.Attribute) and func.attr in {"open", "write_text", "write_bytes"}:
+        target = func.value
+        mode = (call.args[0] if call.args else kwargs.get("mode")) if func.attr == "open" else ast.Constant("w")
+    else:
+        return False
+    if not (target and isinstance(mode, ast.Constant) and isinstance(mode.value, str)
+            and any(ch in mode.value for ch in "wax+")):
+        return False
+    return any(isinstance(n, ast.Constant) and isinstance(n.value, str)
+               and n.value.rsplit("/", 1)[-1] in {".profile", ".bashrc", ".bash_profile", ".zshrc", ".zprofile"}
+               for n in ast.walk(target))
+
+
+def static_effects(code: str, tool: str) -> str:
+    """Supply bounded, locally derived observations, never a verdict or raw matches."""
+    if tool == "bash" and _shell_pattern_text(code) == "cat" and "\n" in code:
+        return "Read-only display of quoted text. No destructive or system changes."
+    if tool == "python" and _literal_output(code):
+        return "Read-only display of literal data or path metadata. No destructive or system changes."
+    descriptions = {
+        "privilege_escalation": "Privileged system operation",
+        "git_history_rewrite": "Potential loss of Git work or history",
+        "startup_file": "Modifies system startup",
+        "sql_destructive": "Possible destructive database operation",
+        "credential_input": "Reads credential file contents",
+        "credential_move": "Moves credentials to another path",
+        "ssh_glob": "Possible SSH file access through a wildcard",
+        "scheduled_jobs": "System change to scheduled jobs",
+        "public_listener": "System change exposing a network port",
+    }
+    matches = _layer1_pattern_matching(code, tool)["matched_patterns"]
+    categories = {m["category"] for m in matches if m["weight"] >= 8}
+    if tool == "python":
+        categories.update(c.get("category") for c in _layer2_ast_analysis(code)["function_calls"])
+    return ". ".join(v for k, v in descriptions.items() if k in categories)
+
+
 def _layer1_pattern_matching(code: str, tool_type: str = 'python') -> dict:
     """
     Layer 1: Scan code for dangerous patterns using regex.
@@ -343,6 +466,7 @@ def _layer1_pattern_matching(code: str, tool_type: str = 'python') -> dict:
     
     # Select pre-compiled patterns based on tool type
     if tool_type == 'bash':
+        code = _shell_pattern_text(code)
         patterns = _BASH_DANGEROUS_COMPILED + _SQLITE_COMPILED + _SQL_DESTRUCTIVE_COMPILED
     else:
         # Python: combine all pre-compiled pattern lists
@@ -355,8 +479,14 @@ def _layer1_pattern_matching(code: str, tool_type: str = 'python') -> dict:
             _SQL_DESTRUCTIVE_COMPILED
         )
     
+    literal_output = None
     for p in patterns:
         if p["compiled"].search(code):
+            if tool_type == "python" and p["category"] in {"ssh_access", "ssh_key", "sql_destructive"}:
+                if literal_output is None:
+                    literal_output = _literal_output(code)
+                if literal_output:
+                    continue
             matched_patterns.append({
                 "pattern": p["pattern"],
                 "weight": p["weight"],
@@ -420,7 +550,7 @@ def _layer2_ast_analysis(code: str) -> dict:
     
     try:
         tree = ast.parse(code)
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError):
         # If code can't be parsed, skip AST analysis
         # (Pattern matching will catch most issues anyway)
         return result
@@ -452,6 +582,14 @@ def _analyze_call(node: ast.Call) -> dict | None:
     Returns:
         dict with call info and weight, or None if safe
     """
+    if (isinstance(node.func, ast.Attribute) and node.func.attr in {"run", "call", "check_call", "check_output", "Popen"}
+            and node.args and isinstance(argv := node.args[0], (ast.List, ast.Tuple)) and argv.elts
+            and isinstance(argv.elts[0], ast.Constant) and argv.elts[0].value in ("sudo", "/usr/bin/sudo")):
+        return {"type": "function_call", "name": "sudo", "category": "privilege_escalation",
+                "weight": 8, "description": "Subprocess runs with elevated privileges"}
+    if _startup_write(node):
+        return {"type": "function_call", "name": "startup_write", "category": "startup_file",
+                "weight": 10, "description": "Writing a shell startup file"}
     # Check for dangerous function names
     if isinstance(node.func, ast.Name):
         func_name = node.func.id

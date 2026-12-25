@@ -1,29 +1,30 @@
-"""The safety.ssh_guard profile inside the parallel HMADS / DMSS vote."""
-import time
+"""The safety.command_guard profile inside the parallel HMADS / DMSS vote."""
+import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from backend.agent_decisions import BuiltinDecision
-from backend.tools.lib.decim_safety import DecimDecision, DecimResolution, DecimSettings
+from backend.command_guard import GuardOutcome, KEY
+from backend.tools.lib.decim_safety import DecimSettings
 from backend.tools.lib.safety_pipeline import SafetyPipeline, verdict_provenance
 
 # No literal ".ssh" or key filename, so HMADS alone rates it safe.
-INDIRECT = "cd ~ && cat .ss[h]/conf*"
+INDIRECT = "d=.ss; cat ~/${d}h/conf*"
 # HMADS alone rates a bare path mention dangerous (any .ssh path matches).
 PATH_ONLY = "echo ~/.ssh/id_ed25519"
 
 
 def _guard(reads=False, overwrite=False, confidence=0.98):
-    runner = MagicMock()
-    runner.decide_detailed.return_value = BuiltinDecision(
-        {"reads_ssh": reads, "overwrite_ssh": overwrite}, confidence)
-    return patch("backend.agent_decisions.get_builtin_decision_runner", return_value=runner), runner
+    flags = ("credential_access",) if reads or overwrite else ()
+    runner = MagicMock(return_value=GuardOutcome(True, "enforce", decision="allow", flagged=flags, credential_confidence=confidence,
+                                                ssh_clear=not flags and confidence >= .9))
+    return patch("backend.command_guard.evaluate", runner), runner
 
 
 def _pipeline():
     pipeline = SafetyPipeline()
-    pipeline._safety_command_profile = lambda: None  # isolate from the dev database
+    pipeline._command_guard_profile = lambda: {"profile_key": KEY, "mode": "enforce"}
+    pipeline._safety_command_profile = lambda: None
     pipeline._record = lambda *a, **k: None
     return pipeline
 
@@ -40,8 +41,8 @@ def test_hmads_alone_misses_the_indirect_read_and_flags_a_bare_path():
     with patched:
         assert _check(INDIRECT)["level"] == "safe"
     none = MagicMock()
-    none.decide_detailed.return_value = None
-    with patch("backend.agent_decisions.get_builtin_decision_runner", return_value=none):
+    none.return_value = None
+    with patch("backend.command_guard.evaluate", none):
         assert _check(PATH_ONLY)["level"] == "dangerous"
 
 
@@ -52,10 +53,10 @@ def test_a_read_raises_to_approval_at_any_confidence(tool_type, confidence):
     with patched:
         result = _check(INDIRECT, tool_type)
 
-    assert runner.decide_detailed.call_args[0][0] == "safety.ssh_guard"
-    assert runner.decide_detailed.call_args.kwargs["confidence_floor"] == 0.0
+    assert runner.call_args.args[1]["profile_key"] == KEY
+    assert runner.call_args.args[2:4] == (INDIRECT, tool_type)
     assert result["level"] == "requires_approval" and result["requires_approval"] is True
-    assert result["decision_source"] == "ssh_guard"
+    assert result["decision_source"] == "command_guard"
     assert "read" in result["reasons"][-1]
     provenance = verdict_provenance(result)
     assert (provenance["source"], provenance["level"]) == ("guard", "requires_approval")
@@ -88,14 +89,14 @@ def test_a_confident_negative_never_touches_non_ssh_findings():
     with patched:
         result = _check("echo ~/.ssh/id_rsa; sudo rm -rf /tmp/build")
     assert result["level"] != "safe"
-    assert "ssh_access" not in result["blocked_patterns"]
+    assert "ssh_access" in result["blocked_patterns"]  # compound input retains both findings
     assert "privilege_escalation" in result["blocked_patterns"]
 
 
 def test_a_failing_guard_abstains():
     runner = MagicMock()
-    runner.decide_detailed.side_effect = RuntimeError("boom")
-    with patch("backend.agent_decisions.get_builtin_decision_runner", return_value=runner):
+    runner.side_effect = RuntimeError("boom")
+    with patch("backend.command_guard.evaluate", runner):
         assert _check(INDIRECT)["level"] == "safe"
         assert _check(PATH_ONLY)["level"] == "dangerous"
 
@@ -105,48 +106,40 @@ def test_a_verdict_that_is_already_stricter_is_not_lowered_or_relabelled():
     with patched:
         result = _check("sudo rm -rf /")
     assert result["level"] == "dangerous"
-    assert result["decision_source"] != "ssh_guard"
+    assert result["decision_source"] != "command_guard"
 
 
 def test_other_tool_types_are_out_of_scope():
     patched, runner = _guard(reads=True)
     with patched:
         assert _check(INDIRECT, "read_file")["level"] == "safe"
-    runner.decide_detailed.assert_not_called()
-
-
-class _Resolver:
-    """A legacy DMSS provider that answers after a delay."""
-
-    def __init__(self, decision, confidence, delay=0.0):
-        self.args = (decision, confidence, delay)
-
-    def resolve(self, code, tool_type, agent_context, settings):
-        decision, confidence, delay = self.args
-        time.sleep(delay)
-        return DecimResolution(True, DecimDecision(decision, confidence, "m", "systemone", "decim-v1", "c", 5),
-                               confident=confidence >= settings.minimum_confidence)
+    runner.assert_not_called()
 
 
 def test_a_flagged_guard_raises_even_a_confident_dmss_allow():
     pipeline = _pipeline()
-    pipeline._decim_resolver = _Resolver("allow", 0.99)
+    pipeline._decim_resolver = MagicMock()
     patched, _ = _guard(reads=True)
     with patched:
         result = _check(INDIRECT, pipeline=pipeline, settings=DecimSettings(enabled=True, mode="enforce"))
     assert result["level"] == "requires_approval"
+    pipeline._decim_resolver.resolve.assert_not_called()
 
 
-def test_hmads_dmss_and_the_guard_run_in_parallel():
+def test_hmads_and_the_combined_guard_run_in_parallel():
     pipeline = _pipeline()
-    pipeline._decim_resolver = _Resolver("allow", 0.99, delay=0.3)
-    runner = MagicMock()
+    barrier = threading.Barrier(2, timeout=3)
+    original = pipeline._timed_deterministic
 
-    def slow(*args, **kwargs):
-        time.sleep(0.3)
-        return BuiltinDecision({"reads_ssh": False, "overwrite_ssh": False}, 0.98)
-    runner.decide_detailed.side_effect = slow
-    started = time.perf_counter()
-    with patch("backend.agent_decisions.get_builtin_decision_runner", return_value=runner):
-        _check("echo hi", pipeline=pipeline, settings=DecimSettings(enabled=True, mode="enforce"))
-    assert time.perf_counter() - started < 0.55  # sequentially this would take 0.6s+
+    def det(*args):
+        barrier.wait()
+        return original(*args)
+
+    def guard(*args):
+        barrier.wait()
+        return GuardOutcome(True, "enforce", decision="allow")
+
+    pipeline._timed_deterministic = det
+    with patch("backend.command_guard.evaluate", side_effect=guard) as runner:
+        assert _check("echo hi", pipeline=pipeline)["level"] == "safe"
+        runner.assert_called_once()

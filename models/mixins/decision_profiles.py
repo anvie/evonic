@@ -48,6 +48,13 @@ def _public(row: Mapping[str, Any]) -> Dict[str, Any]:
     profile["schema"] = json.loads(profile.pop("schema_json"))
     profile["fallback_model_ids"] = _stored_fallback_ids(profile.pop("fallback_model_ids_json", None),
                                                          profile.get("fallback_model_id"))
+    raw_actions = profile.pop("risk_actions_json", None)
+    if profile["profile_key"] == "safety.command_guard":
+        from backend.command_guard import risk_actions
+        try:
+            profile["risk_actions"] = risk_actions(json.loads(raw_actions or "{}"))
+        except ValueError:
+            profile["risk_actions"] = risk_actions({})
     raw_sample = profile.pop("sample_input_json", None)
     try:
         sample = json.loads(raw_sample) if raw_sample else None
@@ -230,6 +237,13 @@ class DecisionProfilesMixin:
             _fail("invalid_boolean", "enabled", "must be true or false")
         if merged.get("mode") not in VALID_MODES:
             _fail("invalid_mode", "mode", "must be one of: off, shadow, enforce")
+        if "risk_actions" in data:
+            from backend.command_guard import INDICATORS, KEY, risk_actions
+            actions = data["risk_actions"]
+            if (key != KEY or not isinstance(actions, dict)
+                    or any(k not in INDICATORS or v not in ("block", "review") for k, v in actions.items())):
+                _fail("invalid_actions", "risk_actions", "use review or block for Command Guard indicators")
+            merged["risk_actions"] = risk_actions({**(existing or {}).get("risk_actions", {}), **actions})
         raw_schema = merged.get("schema")
         try:
             schema = parse_schema(raw_schema)
@@ -321,11 +335,15 @@ class DecisionProfilesMixin:
                 if profile[field] != current[field]:
                     _fail("builtin_profile", field,
                           "built-in profiles are read-only; only enablement, mode, models and limits can be changed")
+            # Preserve the reviewed schema's field order and optional defaults
+            # so saving operational settings cannot trigger a startup migration.
+            if profile_key == "safety.command_guard":
+                profile["schema"] = existing["schema"]
         with self._connect() as conn:
             cursor = conn.execute("""UPDATE decision_profiles SET
                 display_name = ?, description = ?, enabled = ?, mode = ?, schema_version = ?,
                 policy_version = ?, schema_json = ?, primary_model_id = ?, fallback_model_id = ?,
-                fallback_model_ids_json = ?, timeout_ms = ?, retry_limit = ?, minimum_confidence = ?, sample_input_json = ?, revision = revision + 1,
+                fallback_model_ids_json = ?, timeout_ms = ?, retry_limit = ?, minimum_confidence = ?, sample_input_json = ?, risk_actions_json = ?, revision = revision + 1,
                 updated_at = CURRENT_TIMESTAMP
                 WHERE profile_key = ? AND revision = ?""", (
                 profile["display_name"], profile["description"], int(profile["enabled"]), profile["mode"],
@@ -335,6 +353,7 @@ class DecisionProfilesMixin:
                 json.dumps(profile["fallback_model_ids"]), profile["timeout_ms"],
                 profile["retry_limit"], profile["minimum_confidence"],
                 json.dumps(profile["sample_input"], ensure_ascii=False) if profile["sample_input"] else None,
+                json.dumps(profile["risk_actions"]) if "risk_actions" in profile else None,
                 profile_key, revision,
             ))
             if not cursor.rowcount:

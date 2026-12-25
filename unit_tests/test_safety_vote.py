@@ -2,7 +2,7 @@
 import pytest
 
 from backend.tools.lib.safety_pipeline import (
-    _GuardVote, _raise_for_ssh_guard, _vote, _without_ssh_matches,
+    _GuardVote, _raise_for_credential_guard, _vote, _without_ssh_matches,
 )
 
 
@@ -49,10 +49,10 @@ def test_without_ssh_matches_keeps_other_findings_and_user_rules():
     assert _without_ssh_matches({"matched_patterns": [], "score": 3}, "code") == {"matched_patterns": [], "score": 3}
 
 
-def test_raise_for_ssh_guard_only_raises():
-    flagged = _GuardVote(["reads_ssh"], 0.5)
-    assert _raise_for_ssh_guard(_verdict("safe"), flagged)["level"] == "requires_approval"
-    assert _raise_for_ssh_guard(_verdict("warning"), flagged)["level"] == "requires_approval"
-    assert _raise_for_ssh_guard(_verdict("dangerous"), flagged)["level"] == "dangerous"
-    assert _raise_for_ssh_guard(_verdict("safe"), _GuardVote([], 0.99))["level"] == "safe"
-    assert _raise_for_ssh_guard(_verdict("safe"), None)["level"] == "safe"
+def test_raise_for_credential_guard_only_raises():
+    flagged = _GuardVote(["credential_access"], 0.5)
+    assert _raise_for_credential_guard(_verdict("safe"), flagged)["level"] == "requires_approval"
+    assert _raise_for_credential_guard(_verdict("warning"), flagged)["level"] == "requires_approval"
+    assert _raise_for_credential_guard(_verdict("dangerous"), flagged)["level"] == "dangerous"
+    assert _raise_for_credential_guard(_verdict("safe"), _GuardVote([], 0.99))["level"] == "safe"
+    assert _raise_for_credential_guard(_verdict("safe"), None)["level"] == "safe"
