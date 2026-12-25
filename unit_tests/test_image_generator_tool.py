@@ -196,3 +196,116 @@ def test_generate_image_enforces_provider_enablement_and_capabilities(image_tool
     )
     assert invalid_size["error"]["code"] == "invalid_request"
     assert "size" in invalid_size["error"]["message"].lower()
+
+
+@pytest.fixture
+def banner_photos(tmp_path, monkeypatch):
+    from PIL import Image
+    photos = {}
+    for num, color in [(101, 'red'), (102, 'blue')]:
+        path = tmp_path / f'{num}.jpg'
+        Image.new('RGB', (64, 96), color).save(path)
+        photos[num] = dict(agent_id='banner', session_id='group', file_path=str(path), mime_type='image/jpeg')
+    monkeypatch.setattr('models.db.db.get_attachment', photos.get)
+    return photos
+
+
+def test_original_photo_banner(image_tool, banner_photos, tmp_path, monkeypatch):
+    from PIL import Image, ImageOps
+    monkeypatch.setattr(image_tool.provider_registry, 'generate', lambda *a, **k: pytest.fail('external call'))
+    args = dict(original_attachment_id=102, prompt='Selamat Hari Sains',
+                organization='DEMO', size='1080x1350')
+    result = image_tool.execute(dict(id='banner', session_id='group'), args)
+    assert result['provider'] == 'local-layout'
+    artifact = result['artifacts'][0]
+    file = tmp_path / 'shared' / 'agents' / 'banner' / 'artifacts' / artifact['filename']
+    with Image.open(file) as output, Image.open(banner_photos[102]['file_path']) as photo:
+        assert output.size == (1080, 1350)
+        region = output.crop(artifact['photo_box'])
+        expected = ImageOps.contain(photo.convert('RGBA'), region.size, method=Image.Resampling.LANCZOS)
+        assert region.tobytes() == expected.convert('RGB').tobytes()
+        colors = output.crop((0, 100, 1080, 606)).getcolors(100000)
+        assert {color for n, color in colors} >= {(255, 255, 240), (241, 202, 121)}
+
+
+@pytest.mark.parametrize('problem', ['session', 'agent', 'corrupt', 'mime', 'oversize', 'invalid_id', 'missing'])
+def test_reject_invalid_photo(image_tool, banner_photos, problem):
+    row = banner_photos[102]
+    if problem == 'session':
+        row['session_id'] = 'other'
+    if problem == 'agent':
+        row['agent_id'] = 'other'
+    if problem == 'corrupt':
+        Path(row['file_path']).write_bytes(b'not jpeg')
+    if problem == 'mime':
+        row['mime_type'] = 'image/png'
+    if problem == 'oversize':
+        Path(row['file_path']).write_bytes(b'x' * 5242881)
+    photo = {'invalid_id': True, 'missing': 9}.get(problem, 102)
+    result = image_tool.execute(dict(id='banner', session_id='group'),
+                                dict(original_attachment_id=photo, prompt='Greeting', organization='Org'))
+    assert result['error']['code'] == 'invalid_request'
+
+
+def test_no_silent_reference_fallback(image_tool, banner_photos):
+    result = image_tool.execute(dict(id='banner', session_id='group'),
+                                dict(reference_image_ids=[102], prompt='Draw'))
+    assert result['error']['code'] == 'invalid_request'
+
+
+@pytest.mark.parametrize('model', ['gemini-2.5-flash-image', 'gemini-3.1-flash-image'])
+def test_gemini_reference_payload(image_tool, banner_photos, monkeypatch, model):
+    import base64
+    monkeypatch.setattr('backend.skills_manager.skills_manager.get_skill_config',
+                        lambda _: dict(default_provider='google-gemini', google_gemini_enabled=True,
+                                       google_gemini_api_key='fake'))
+    provider = image_tool.provider_registry.get('google-gemini')
+    sent = []
+    class Client:
+        def json(self, method, path, payload=None, **kwargs):
+            parts = payload['contents'][0]['parts']
+            sent.extend(parts)
+            return {'candidates': [{'content': {'parts': parts[1:2]}}]}
+    monkeypatch.setattr(provider, '_client', lambda _: Client())
+    result = image_tool.execute(dict(id='banner', session_id='group'),
+                                dict(reference_image_ids=[102, 101], prompt='Draw', model=model))
+    assert result['status'] == 'success', result
+    assert sent[0] == {'text': 'Draw'}
+    for part, num in zip(sent[1:], (102, 101), strict=True):
+        assert part['inlineData']['mimeType'] == 'image/jpeg'
+        assert base64.b64decode(part['inlineData']['data']) == Path(banner_photos[num]['file_path']).read_bytes()
+
+
+def test_banner_delivery_through_self_artifacts(image_tool, banner_photos, tmp_path, monkeypatch):
+    from backend.agent_runtime import agent_runtime
+    from backend.agent_runtime.turn_completion import TurnCompletion
+    from backend.tools import send_file
+    from PIL import Image
+
+    monkeypatch.setattr('backend.tools.lib.simulation_scope._SHARED_AGENTS_DIR',
+                        str(tmp_path / 'shared' / 'agents'))
+    sent = []
+
+    def deliver(session, path, caption, mime):
+        with Image.open(path) as banner:
+            banner.load()
+            sent.append((session, banner.format, banner.size))
+        return True
+
+    monkeypatch.setattr(agent_runtime, 'send_file_as_bot', deliver)
+    agent = dict(id='banner', session_id='group', sandbox_enabled=True)
+    guard = TurnCompletion([dict(role='user', content='Buat banner selamat dari DEMO pakai foto ini '
+                                                      '[Attached: photo.jpg (image/jpeg) id=102]')])
+    args = dict(original_attachment_id=102, prompt='Selamat Hari Sains',
+                organization='DEMO', size='1080x1350')
+    assert not guard.block('generate_image', args)
+    result = image_tool.execute(agent, args)
+    guard.observe('generate_image', args, result)
+    assert guard.artifact, result
+    delivery = dict(file_path=guard.artifact)
+    assert not guard.block('send_file', delivery)
+    receipt = send_file.execute(agent, delivery)
+    guard.observe('send_file', delivery, receipt)
+    assert guard.sent, receipt
+    assert guard.block('send_file', delivery)
+    assert sent == [('group', 'PNG', (1080, 1350))]
