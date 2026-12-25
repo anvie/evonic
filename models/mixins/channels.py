@@ -6,6 +6,28 @@ import string
 from typing import Dict, Any, List, Optional
 
 
+def whatsapp_group_agent_ids(channel_type, owner, config):
+    """Only explicit shared routes can receive groups. Exclude known DM routes."""
+    if channel_type == 'whatsapp':
+        return {owner} if owner else set()
+    if channel_type != 'whatsapp_shared' or not isinstance(config, dict):
+        return set()
+    routes = config.get('routes')
+    if not isinstance(routes, dict):
+        return set()
+    # Manually entered routes may have no learned JID until the first message.
+    learned = config.get('jid_routes')
+    agents = set()
+    for key, agent_id in routes.items():
+        route = learned.get(key) if isinstance(learned, dict) else None
+        jid = route.get('primary') if isinstance(route, dict) else None
+        if isinstance(jid, str) and jid and not jid.endswith('@g.us'):
+            continue
+        if isinstance(agent_id, str) and agent_id:
+            agents.add(agent_id)
+    return agents
+
+
 class ChannelMixin:
     """Channel CRUD operations. Requires self._connect() from the host class."""
 

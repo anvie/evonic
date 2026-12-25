@@ -11,7 +11,8 @@ const { extractInboundText } = require('./inbound-document');
 const { deliverInbound } = require('./inbound-delivery');
 const { extractInboundLocation } = require('./inbound-location');
 const { extractQuotedMessage, unwrapMessage } = require('./quoted-message');
-const { normalizeRecipientJid } = require('./jid');
+const { GroupDirectory } = require('./group-directory');
+const { normalizeRecipientJid, groupMentions } = require('./jid');
 const { OutboundLifecycle } = require('./outbound-lifecycle');
 const { SessionRecoveryPolicy, resetAuthState } = require('./session-recovery');
 
@@ -259,25 +260,6 @@ async function resolveWaVersion(baileys) {
     throw new Error('failed to resolve a WhatsApp Web client version');
 }
 
-// Group/sender context caches (in-memory; repopulate after restart)
-const groupMetaCache = new Map(); // groupJid -> { subject, ts }
-const GROUP_META_TTL_MS = 60 * 60 * 1000;
-const pushNameCache = new Map(); // senderDigits -> pushName
-
-async function getGroupSubject(jid) {
-    const cached = groupMetaCache.get(jid);
-    if (cached && Date.now() - cached.ts < GROUP_META_TTL_MS) return cached.subject;
-    try {
-        const meta = await sock.groupMetadata(jid);
-        const subject = meta?.subject || null;
-        groupMetaCache.set(jid, { subject, ts: Date.now() });
-        return subject;
-    } catch (e) {
-        console.error('[whatsapp-bridge] Failed to fetch group metadata for %s: %s', jid, e.message);
-        return cached ? cached.subject : null;
-    }
-}
-
 function pushStatus() {
     if (!CALLBACK_URL || isShuttingDown) return;
     if (connectionStatus === lastPushedStatus) return;
@@ -407,6 +389,8 @@ async function startBaileys() {
         logger,
     });
 
+    const directory = new GroupDirectory(sock);
+    const pushNameCache = new Map(); // group and sender -> pushName
     sock.ev.on('creds.update', () => {
         queueCredsSave(saveCreds).catch((e) => {
             console.error('[whatsapp-bridge] Failed to persist credentials:', e.message);
@@ -586,7 +570,8 @@ async function startBaileys() {
             // Remember display names of group members so quoted authors resolve
             if (isGroup && msg.pushName && sender) {
                 if (pushNameCache.size > 2000) pushNameCache.clear();
-                pushNameCache.set(sender, msg.pushName);
+                pushNameCache.set(`${jid}:${sender}`, msg.pushName);
+                if (altSender) pushNameCache.set(`${jid}:${altSender}`, msg.pushName);
             }
 
             // Extract text, including document captions wrapped by WhatsApp.
@@ -607,7 +592,7 @@ async function startBaileys() {
             if (isGroup) {
                 console.log('[whatsapp-bridge] GROUP MSG keys:', JSON.stringify(Object.keys(msg.message || {})),
                     'unwrapped:', JSON.stringify(Object.keys(content || {})));
-                console.log('[whatsapp-bridge] GROUP MSG from:', sender, 'text:', text?.substring(0, 100));
+                console.log('[whatsapp-bridge] GROUP MSG from:', sender, 'text length:', text?.length);
             }
 
             // Extract reply/quoted context (contextInfo lives on whichever message type is present)
@@ -628,33 +613,19 @@ async function startBaileys() {
                     quotedIsBot = (botId && areJidsSameUser(quotedParticipant, botId))
                         || (botLid && areJidsSameUser(quotedParticipant, botLid));
                     quotedSender = quotedParticipant.split('@')[0].split(':')[0];
-                    quotedSenderName = pushNameCache.get(quotedSender) || '';
+                    quotedSenderName = pushNameCache.get(`${jid}:${quotedSender}`) || '';
                 } else {
-                    console.log('[whatsapp-bridge] WARNING: quoted message without participant:', JSON.stringify(contextInfo));
+                    console.log('[whatsapp-bridge] WARNING: quoted message without participant');
                 }
             }
 
-            // Check if bot is @mentioned
-            const mentionedJids = contextInfo?.mentionedJid || [];
-            let botMentioned = mentionedJids.some(
-                m => (botId && areJidsSameUser(m, botId))
-                    || (botLid && areJidsSameUser(m, botLid))
+            const { botMentioned, otherMentioned } = groupMentions(
+                contextInfo?.mentionedJid, isGroup ? text : '', botId, botLid, areJidsSameUser,
             );
-            // Fallback: check text for @bot_number if contextInfo didn't have mentions.
-            // In LID-addressed groups the mention text carries the LID digits, not the phone.
-            if (!botMentioned && isGroup && text) {
-                const botPhone = botId ? botId.split(':')[0].split('@')[0] : '';
-                const botLidDigits = botLid ? botLid.split(':')[0].split('@')[0] : '';
-                if ((botPhone && text.includes('@' + botPhone)) ||
-                    (botLidDigits && text.includes('@' + botLidDigits))) {
-                    botMentioned = true;
-                }
-            }
-            if (isGroup) {
-                console.log('[whatsapp-bridge] mentionedJids:', JSON.stringify(mentionedJids), 'botMentioned:', botMentioned, 'quotedIsBot:', quotedIsBot, 'botId:', botId, 'botLid:', botLid);
-            }
 
-            const groupName = isGroup ? await getGroupSubject(jid) : null;
+            const group = isGroup
+                ? await directory.context(jid, text, [botId, botLid])
+                : { group_name: null };
 
             const payload = {
                 from: sender, jid, message_id: messageId, text, location,
@@ -670,10 +641,11 @@ async function startBaileys() {
                 quoted_message: quotedDetails,
                 is_group: isGroup,
                 bot_mentioned: botMentioned,
+                other_mentioned: isGroup && otherMentioned,
                 quoted_is_bot: quotedIsBot,
                 quoted_sender: quotedSender,
                 quoted_sender_name: quotedSenderName,
-                group_name: groupName,
+                ...group,
                 pushName: msg.pushName || '',
             };
             await deliverInbound({

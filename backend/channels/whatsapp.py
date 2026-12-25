@@ -15,7 +15,7 @@ from typing import Dict, Any, Optional
 from backend.channels.base import BaseChannel, strip_system_tags
 from backend.tools.lib.decision_runtime import redact_decision_text
 from backend.channels.whatsapp_group_reply import (
-    GROUP_REQUIRE_MENTION_OR_REPLY, GroupReplyDecision, decide_group_reply,
+    GroupMembers, GroupReplyDecision, addresses_member, decide_group_reply, requires_group_mention,
 )
 from backend.channels.whatsapp_dispatcher import WhatsAppOutboundDispatcher
 from backend.channels.attachment_protection import (
@@ -423,6 +423,7 @@ class WhatsAppChannel(BaseChannel):
         self._llm_thinking_handler = None
         # Per-channel secret for authenticating sidecar → server callbacks
         self._callback_secret: str = secrets.token_urlsafe(32)
+        self._group_members = GroupMembers()
         self.last_group_decision: Optional[GroupReplyDecision] = None
         # Last status pushed by the bridge ('connected' | 'qr_pending' | 'disconnected')
         self._last_bridge_status: Optional[str] = None
@@ -455,8 +456,8 @@ class WhatsAppChannel(BaseChannel):
                 self._alternate_jids[str(user_id)] = alternate
 
     def _remember_jid_route(self, user_id: str, primary: str,
-                            alternate: str = '') -> Optional[dict]:
-        """Remember reply JIDs and return the latest channel config for this message."""
+                            alternate: str = '') -> None:
+        """Remember reply JIDs for this conversation across restarts."""
         if not user_id or not primary:
             return
         self._jid_map[user_id] = primary
@@ -478,7 +479,7 @@ class WhatsAppChannel(BaseChannel):
             if alternate and alternate != primary:
                 learned['alternate'] = alternate
             if routes.get(user_id) == learned:
-                return config
+                return
             routes[user_id] = learned
             # Bound persisted transport metadata independently from user routes.
             if len(routes) > 2000:
@@ -486,7 +487,6 @@ class WhatsAppChannel(BaseChannel):
             config['jid_routes'] = routes
             db.update_channel(self.channel_id, {'config': config})
             self.config = config
-            return config
         except Exception as exc:
             _logger.warning("WhatsApp JID route persistence failed for channel %s: %s",
                             self.channel_id, exc)
@@ -551,10 +551,9 @@ class WhatsAppChannel(BaseChannel):
         agent = db.get_agent(agent_id) if agent_id else None
         if not agent or not agent.get('enabled') or _reject_group_for_agent(agent, is_group):
             return denied
-        if is_group and not (payload.get('bot_mentioned') or payload.get('quoted_is_bot')):
-            channel = db.get_channel(self.channel_id) or {}
-            if (channel.get('config') or {}).get(GROUP_REQUIRE_MENTION_OR_REPLY) is not False:
-                return denied
+        if (is_group and requires_group_mention(agent)
+                and not (payload.get('bot_mentioned') or payload.get('quoted_is_bot'))):
+            return denied
         limits = media_limits(db)
         size = download_limit(db, agent_id, kind, limits, vision=agent.get('vision_enabled'))
         if size <= 0:
@@ -572,7 +571,7 @@ class WhatsAppChannel(BaseChannel):
 
         Unlike DMs, no pairing code is sent into the group — the admin
         approves the group from the channel's Pending Approvals list. Once
-        approved, messages still follow the channel's mention/reply setting.
+        approved, messages still follow the agent's mention/reply setting.
         The pending entry lives 24h; each new group message recreates it
         after expiry so it stays visible while the group is active.
         """
@@ -951,8 +950,9 @@ class WhatsAppChannel(BaseChannel):
         self._process = None
         _logger.info("WhatsApp channel %s stopped", self.channel_id)
 
-    def _group_reply_allowed(self, db, agent, session_id, texts, *, before_id=None):
-        decision = decide_group_reply(db, agent, session_id, texts, before_id=before_id)
+    def _group_reply_allowed(self, db, agent, group, session_id, texts, *, before_id=None):
+        decision = decide_group_reply(db, agent, session_id, texts, before_id=before_id,
+                                      member_names=self._group_members.names(group))
         if decision.warning and decision != self.last_group_decision:
             _logger.warning("WhatsApp channel %s: %s", self.channel_id, decision.warning)
         self.last_group_decision = decision
@@ -980,9 +980,11 @@ class WhatsAppChannel(BaseChannel):
             return False
         if any(row['metadata']['whatsapp_group_direct'] for row in burst):
             return True
-        if (channel.get('config') or {}).get(GROUP_REQUIRE_MENTION_OR_REPLY) is not False:
+        if any(row['metadata'].get('whatsapp_group_other') for row in burst):
             return False
-        return self._group_reply_allowed(db, agent, ctx.session_id,
+        if requires_group_mention(agent):
+            return False
+        return self._group_reply_allowed(db, agent, group, ctx.session_id,
                                          [row['content'] for row in burst], before_id=first_id)
 
     def handle_callback(self, payload: dict):
@@ -1060,8 +1062,7 @@ class WhatsAppChannel(BaseChannel):
         alt_jid = payload.get('alt_jid') or ''
         alt_sender = payload.get('alt_sender') or ''
         if is_group:
-            # Reuse the fresh DB snapshot so edits apply without restarting the bridge.
-            group_config = self._remember_jid_route(jid.split('@')[0], jid) or {}
+            self._remember_jid_route(jid.split('@')[0], jid)
         elif sender and jid:
             self._remember_jid_route(sender, jid, alt_jid)
         if not is_group and jid.endswith('@lid'):
@@ -1163,8 +1164,22 @@ class WhatsAppChannel(BaseChannel):
             return
 
         addressed_to_bot = bot_mentioned or quoted_is_bot
-        if (is_group and not addressed_to_bot
-                and group_config.get(GROUP_REQUIRE_MENTION_OR_REPLY) is not False):
+        accept_group_messages = is_group and not requires_group_mention(agent)
+        other_mentioned = is_group and payload.get('other_mentioned') is True
+        if is_group:
+            group = jid.split('@')[0]
+            self._group_members.remember(group, sender, push_name)
+            if not quoted_is_bot:
+                self._group_members.remember(group, quoted_sender, quoted_sender_name)
+        if accept_group_messages and not addressed_to_bot and not other_mentioned:
+            # Match only the sender's own text, before adding quotes or attachment
+            # markers. Keep the result in the existing burst metadata, not a roster.
+            matches = payload.get('group_member_names')
+            names = self._group_members.names(group)
+            if isinstance(matches, list):
+                names.extend(matches[:64])
+            other_mentioned = addresses_member(text, names, agent.get('name') or agent_id)
+        if is_group and not addressed_to_bot and not accept_group_messages:
             _logger.info("WhatsApp group message dropped (not mentioned): sender=%s text=%s", sender, preview[:80])
             return
 
@@ -1204,8 +1219,7 @@ class WhatsAppChannel(BaseChannel):
             text = _format_location_text(location_data)
 
         # A mention by itself can call attention to a request we stored silently.
-        if (is_group and bot_mentioned and not text and not image_url
-                and group_config.get(GROUP_REQUIRE_MENTION_OR_REPLY) is False):
+        if accept_group_messages and bot_mentioned and not text and not image_url:
             text = '[Mentioned you without additional text. Refer to the recent group conversation.]'
 
         if not text and not image_url and not quoted_context:
@@ -1284,19 +1298,21 @@ class WhatsAppChannel(BaseChannel):
                 final_text = f"{final_text}\n{marker}" if final_text else marker
 
         start_turn = db.is_session_bot_enabled(session_id, agent_id=agent_id)
-        buffer_group = (is_group and not group_command
-                        and group_config.get(GROUP_REQUIRE_MENTION_OR_REPLY) is False
+        buffer_group = (accept_group_messages and not group_command
                         and agent and (agent.get('message_buffer_seconds') or 0) > 0)
         if start_turn and is_group and not addressed_to_bot:
             if not agent or not agent.get('enabled'):
                 start_turn = False
             elif not buffer_group:
-                start_turn = self._group_reply_allowed(db, agent, session_id, [final_text])
+                start_turn = not other_mentioned and self._group_reply_allowed(
+                    db, agent, session_user_id, session_id, [final_text])
 
         if not start_turn:
             _logger.info("WhatsApp message stored without a turn for session %s", session_id)
             stored = final_text or text or '[Attachment]'
             stored_meta = {'whatsapp_group_passive': True} if is_group else None
+            if other_mentioned:
+                stored_meta['whatsapp_group_other'] = True
             message_id = db.add_chat_message(
                 session_id, 'user', stored, agent_id=agent_id, metadata=stored_meta,
             )
@@ -1321,6 +1337,8 @@ class WhatsAppChannel(BaseChannel):
         options = {}
         if is_group and not group_command and (addressed_to_bot or buffer_group):
             inbound_metadata['whatsapp_group_direct'] = bool(addressed_to_bot)
+        if other_mentioned:
+            inbound_metadata['whatsapp_group_other'] = True
         if buffer_group:
             inbound_metadata['whatsapp_group_passive'] = not addressed_to_bot
             options['buffer_gate'] = self._allow_buffered_group

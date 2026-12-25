@@ -1,5 +1,7 @@
 """Exercise live WhatsApp group settings without starting the Baileys bridge."""
 
+import json
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -12,6 +14,7 @@ from models.db import db
 
 
 KEY = 'group_require_mention_or_reply'
+AGENT_KEY = 'whatsapp_group_require_mention_or_reply'
 AGENT = 'wa-support'
 GROUP = '120363000000000001'
 SENDER = '628111'
@@ -56,9 +59,7 @@ def channel(request, client, monkeypatch):
     monkeypatch.setattr(agent_runtime, 'handle_message', instance.handle)
 
     def save(value):
-        if shared:
-            return client.put(f'/api/shared-channels/{cid}', json={KEY: value})
-        return client.put(f'/api/agents/{AGENT}/channels/{cid}', json={'config': {KEY: value}})
+        return client.put(f'/api/agents/{AGENT}', json={AGENT_KEY: value})
 
     instance.save_rule = save
     return instance
@@ -89,7 +90,8 @@ def test_live_toggle_preserves_access_and_group_context(channel, decision):
     before = db.get_channel(channel.channel_id)['config']
     assert KEY not in before
     assert channel.save_rule(False).status_code == 200
-    assert db.get_channel(channel.channel_id)['config'] == {**before, KEY: False}
+    assert db.get_channel(channel.channel_id)['config'] == before
+    assert db.get_agent(AGENT)[AGENT_KEY] == 0
 
     channel.handle_callback(MESSAGE)
     channel.handle.assert_called_once()
@@ -159,15 +161,86 @@ def test_only_boolean_false_relaxes_rule(channel):
     channel.handle.assert_not_called()
 
 
-def test_rule_is_independent_per_channel(channel, decision):
+def test_agent_rule_applies_across_channels(channel, decision):
     original = db.get_channel(channel.channel_id)
     other_id = db.create_channel({**original, 'id': 'other', 'name': 'Other'})
     other = type(channel)(other_id, original['agent_id'], original['config'])
     assert channel.save_rule(False).status_code == 200
+    other.send_message = Mock()
     other.handle_callback(MESSAGE)
-    channel.handle.assert_not_called()
     channel.handle_callback(MESSAGE)
+    assert channel.handle.call_count == 2
+    assert decision.call_count == 2
+
+
+@pytest.mark.parametrize('channel', ['whatsapp_shared'], indirect=True)
+def test_shared_groups_follow_the_routed_agent_live(client, channel, decision):
+    db.create_agent({'id': 'other', 'name': 'Other', 'message_buffer_seconds': 0})
+    cfg = db.get_channel(channel.channel_id)['config']
+    cfg['routes']['999'] = 'other'
+    db.update_channel(channel.channel_id, {'config': cfg})
+    assert channel.save_rule(False).get_json()['agent'][AGENT_KEY] is False
+    other = {**MESSAGE, 'jid': '999@g.us'}
+    channel.handle_callback(MESSAGE)
+    channel.handle_callback(other)
+    decision.assert_called_once()
     channel.handle.assert_called_once()
+    assert channel.handle.call_args.args[:2] == (AGENT, GROUP)
+    channel.handle_callback({**other, 'bot_mentioned': True})
+    assert channel.handle.call_args.args[:2] == ('other', '999')
+    decision.assert_called_once()
+
+    # Reassign both groups while the same channel instance is running.
+    cfg = db.get_channel(channel.channel_id)['config']
+    cfg['routes'].update({GROUP: 'other', '999': AGENT})
+    db.update_channel(channel.channel_id, {'config': cfg})
+    channel.handle.reset_mock()
+    decision.reset_mock()
+    channel.handle_callback(MESSAGE)
+    channel.handle_callback(other)
+    decision.assert_called_once()
+    channel.handle.assert_called_once()
+    assert channel.handle.call_args.args[:2] == (AGENT, '999')
+
+
+def test_channel_cannot_override_agent_rule(client, channel):
+    if channel.get_channel_type() == 'whatsapp_shared':
+        url = f'/api/shared-channels/{channel.channel_id}'
+        payload = {KEY: False}
+    else:
+        url = f'/api/agents/{AGENT}/channels/{channel.channel_id}'
+        payload = {'config': {KEY: False}}
+    assert client.put(url, json=payload).status_code == 400
+    assert db.get_agent(AGENT)[AGENT_KEY] == 1
+
+
+def test_migration_preserves_opt_out_unless_channels_disagree():
+    from models.schema import _migrate_whatsapp_group_rule
+
+    with sqlite3.connect(':memory:') as conn:
+        cursor = conn.cursor()
+        cursor.execute("CREATE TABLE agents (id TEXT PRIMARY KEY)")
+        cursor.execute("CREATE TABLE channels (id TEXT, agent_id TEXT, type TEXT, config TEXT)")
+        cursor.executemany("INSERT INTO agents VALUES (?)",
+                           [(key,) for key in ('single', 'shared', 'mixed', 'dm', 'new', 'invalid')])
+        shared_config = {'routes': {'1': 'shared', '2': 'mixed', '3': 'dm'},
+                         'jid_routes': {'3': {'primary': '3@lid'}}, 'default_agent_id': 'new'}
+        cursor.executemany("INSERT INTO channels VALUES (?, ?, ?, ?)", [
+            ('a', 'single', 'whatsapp', json.dumps({KEY: False, 'mode': 'restricted'})),
+            ('b', None, 'whatsapp_shared', json.dumps({KEY: False, **shared_config})),
+            ('c', 'mixed', 'whatsapp', '{}'),
+            ('d', 'invalid', 'whatsapp', json.dumps({KEY: 'false'})),
+            ('e', 'invalid', 'whatsapp', '{'),
+        ])
+        _migrate_whatsapp_group_rule(cursor)
+        assert dict(cursor.execute(f"SELECT id, {AGENT_KEY} FROM agents")) == {
+            'single': 0, 'shared': 0, 'mixed': 1, 'dm': 1, 'new': 1, 'invalid': 1}
+        configs = dict(cursor.execute("SELECT id, config FROM channels"))
+        assert json.loads(configs['a']) == {'mode': 'restricted'}
+        assert json.loads(configs['b']) == shared_config
+        cursor.execute(f"UPDATE agents SET {AGENT_KEY} = 1 WHERE id = 'shared'")
+        _migrate_whatsapp_group_rule(cursor)
+        assert cursor.execute(f"SELECT {AGENT_KEY} FROM agents WHERE id = 'shared'").fetchone() == (1,)
 
 
 @pytest.mark.parametrize('shared', [False, True])
@@ -178,8 +251,9 @@ def test_create_default_and_validation(client, shared):
         payload = config if shared else {'type': 'whatsapp', 'config': config}
         return client.post(url, json={'name': name, **payload})
 
-    assert create('Default').get_json()['channel']['config'][KEY] is True
-    assert create('Opt out', **{KEY: False}).get_json()['channel']['config'][KEY] is False
+    assert KEY not in create('Default').get_json()['channel']['config']
+    assert db.get_agent(AGENT)[AGENT_KEY] == 1
+    assert create('Opt out', **{KEY: False}).status_code == 400
     assert create('Invalid', **{KEY: 'false'}).status_code == 400
 
 
@@ -202,7 +276,7 @@ def test_unnamed_follow_up_keeps_assistant_in_ten_message_window(channel, decisi
     request = decision.call_args.args[0]
     assert request.profile_key == 'whatsapp.group_reply'
     assert request.input_context == {
-        'agent_name': 'Support',
+        'agent_name': 'Support', 'member_names': ['Budi'],
         'messages': [{'role': 'assistant', 'content': 'Laporan bulan apa?'}] + [
             {'role': 'user', 'content': 'Budi: ' + text}
             for text in [*skipped, 'Maret saja']
@@ -229,8 +303,9 @@ def test_configuration_warning_and_direct_bypass(client, channel, monkeypatch, p
         profile['schema'] = {}
     monkeypatch.setattr(db, 'get_decision_profile', lambda key: profile)
     assert not _warning(client, channel)
-    channel.save_rule(False)
-    assert 'stored silently' in _warning(client, channel)
+    updated = channel.save_rule(False).get_json()
+    assert 'stored silently' in updated['group_reply_warning']
+    assert updated['group_reply_warning'] == _warning(client, channel)
     channel.handle_callback(MESSAGE)
     channel.handle.assert_not_called()
     channel.send_message.assert_not_called()
@@ -452,6 +527,15 @@ def test_buffered_groups_are_independent(channel, buffered):
     assert buffered.queue.call_args.args[0].ctx.external_user_id == '999'
 
 
+def test_mention_required_before_buffer_expires(channel, buffered):
+    channel.handle_callback(MESSAGE)
+    timer, = buffered.timers.values()
+    assert channel.save_rule(True).status_code == 200
+    timer.function(*timer.args)
+    buffered.decision.assert_not_called()
+    buffered.queue.assert_not_called()
+
+
 def test_group_disabled_before_expiry(channel, buffered):
     channel.handle_callback(MESSAGE)
     timer, = buffered.timers.values()
@@ -624,3 +708,139 @@ def test_monitor_prompts_are_not_group_dialogue(channel, decision):
         'Deployment sedang berjalan.', *(f'update {i}' for i in range(8)), 'Budi: sudah selesai?',
     ]
     assert not channel.last_group_decision.warning
+
+
+def test_only_another_member_mentioned_is_stored_without_model(channel, decision):
+    channel.save_rule(False)
+    channel.handle_callback({**MESSAGE, 'other_mentioned': True, 'text': '@987654 bisa bantu?'})
+    decision.assert_not_called()
+    channel.handle.assert_not_called()
+    channel.send_message.assert_not_called()
+    sid = db.get_session_id(AGENT, GROUP, channel.channel_id)
+    rows, _ = db.get_session_messages_full(sid, agent_id=AGENT)
+    assert rows[-1]['content'].endswith('@987654 bisa bantu?')
+    channel.handle_callback({**MESSAGE, 'text': 'sudah?'})
+    history = decision.call_args.args[0].input_context['messages']
+    assert history[0]['addressed_to_member'] is True
+    assert '987654' not in history[0]['content']
+
+
+@pytest.mark.parametrize('direct', ['bot_mentioned', 'quoted_is_bot'])
+def test_direct_bot_target_beats_member_mention(channel, buffered, direct):
+    channel.handle_callback({**MESSAGE, 'other_mentioned': True, 'text': '@987654 tolong'})
+    channel.handle_callback({**MESSAGE, direct: True, 'other_mentioned': True})
+    timer, = buffered.timers.values()
+    timer.function(*timer.args)
+    buffered.decision.assert_not_called()
+    buffered.queue.assert_called_once()
+
+
+def test_only_member_mentioned_in_buffer_does_not_trigger_agent(channel, buffered):
+    channel.handle_callback({**MESSAGE, 'other_mentioned': True, 'text': '@987654'})
+    channel.handle_callback({**MESSAGE, 'text': 'tolong cek pipeline'})
+    timer, = buffered.timers.values()
+    timer.function(*timer.args)
+    buffered.decision.assert_not_called()
+    buffered.queue.assert_not_called()
+
+
+def test_similar_member_name_is_not_agent_alias(channel, decision):
+    db.update_agent(AGENT, {'name': 'Miranda', 'description': 'DevOps, token=FakeValue123'})
+    channel.save_rule(False)
+    channel.handle_callback({**MESSAGE, 'text': '@Mira tolong cek'})
+    decision.assert_not_called()
+    # Learn a display name even if the member's earlier message needed no response.
+    decision.return_value.fields[0].value = False
+    channel.handle_callback({**MESSAGE, 'from': '789', 'pushName': 'Mira Example', 'text': 'pagi'})
+    decision.reset_mock()
+    decision.return_value.fields[0].value = True
+    for text in ('Mira, tolong cek pipeline', 'halo mira minta tolong', 'Mira Example: cek ini'):
+        channel.handle_callback({**MESSAGE, 'text': text})
+    decision.assert_not_called()
+    channel.handle.assert_not_called()
+    channel.handle_callback({**MESSAGE, 'text': 'Miranda, tolong cek pipeline Mira'})
+    decision.assert_called_once()
+    context = decision.call_args.args[0].input_context
+    assert context['agent_name'] == 'Miranda'
+    assert context['agent_description'] == 'DevOps, [REDACTED]'
+    assert 'Mira Example' in context['member_names']
+    assert '789' not in context['member_names']
+    channel.handle.assert_called_once()
+
+
+def test_member_name_cache_is_group_scoped(channel, buffered):
+    db.update_agent(AGENT, {'name': 'Miranda'})
+    cfg = db.get_channel(channel.channel_id)['config']
+    if 'routes' in cfg:
+        cfg['routes']['999'] = AGENT
+    else:
+        cfg['allowed_users'].append('999')
+    db.update_channel(channel.channel_id, {'config': cfg})
+    channel.handle_callback({**MESSAGE, 'from': '789', 'pushName': 'Mira', 'text': 'pagi'})
+    channel.handle_callback({**MESSAGE, 'text': 'Mira, tolong cek'})
+    channel.handle_callback({**MESSAGE, 'jid': '999@g.us', 'text': 'Mira, tolong cek'})
+    for timer in list(buffered.timers.values()):
+        timer.function(*timer.args)
+    buffered.decision.assert_called_once()
+    assert 'Mira' not in buffered.decision.call_args.args[0].input_context['member_names']
+    assert buffered.queue.call_args.args[0].ctx.external_user_id == '999'
+
+
+def test_directory_before_first_message_and_trailing_salutations(channel, decision):
+    db.update_agent(AGENT, {'name': 'Miranda'})
+    channel.save_rule(False)
+    # The bridge finds this participant via group metadata, before she speaks.
+    for text in ('Mira, tolong cek', 'halo, mira tolong cek', 'Bisa cek log, Mira?',
+                 'tolong cek ya Mira!', 'Tolong cek log Mira', 'boleh cek, Mbak Mira?',
+                 'Tolong cek, Mira Example.', 'Please check, Mira'):
+        channel.handle_callback({**MESSAGE, 'group_member_names': ['Mira Example'], 'text': text})
+    decision.assert_not_called()
+    channel.handle.assert_not_called()
+    sid = db.get_session_id(AGENT, GROUP, channel.channel_id)
+    rows, _ = db.get_session_messages_full(sid, agent_id=AGENT)
+    assert len(rows) == 8
+    for row in rows:
+        assert row['metadata']['whatsapp_group_other']
+        assert 'group_member_names' not in row['metadata']
+
+
+def test_directory_keeps_references_and_quotes_out_of_salutation_check(channel, decision):
+    db.update_agent(AGENT, {'name': 'Miranda'})
+    channel.save_rule(False)
+    for text in ('Miranda, tolong cek pipeline Mira', 'Miranda, cek hasil dari Mira.',
+                 'Tolong cek laporan dari Mira.', 'Tolong kirim ke Mira',
+                 'Miranda, bantu cek log', 'Tolong cek hasilnya, Miranda?'):
+        channel.handle_callback({**MESSAGE, 'text': text, 'group_member_names': ['Mira'],
+                                 'quoted_text': 'Mira, tolong cek', 'quoted_sender': '789'})
+    assert decision.call_count == 6
+    assert channel.handle.call_count == 6
+    channel.handle_callback({**MESSAGE, 'text': 'Cek lagi, Mira?', 'group_member_names': ['Mira'],
+                             'quoted_text': 'Barusan gagal', 'quoted_sender': '789'})
+    assert decision.call_count == 6
+
+
+def test_directory_target_survives_burst_without_persisting_name_list(channel, buffered):
+    db.update_agent(AGENT, {'name': 'Miranda'})
+    channel.handle_callback({**MESSAGE, 'text': 'Mira', 'group_member_names': ['Mira']})
+    channel.handle_callback({**MESSAGE, 'text': 'bisa tolong cek pipeline?'})
+    timer, = buffered.timers.values()
+    timer.function(*timer.args)
+    buffered.decision.assert_not_called()
+    buffered.queue.assert_not_called()
+    # Explicitly addressing the bot still overrides a member salutation.
+    channel.handle_callback({**MESSAGE, 'text': 'Cek, Mira?', 'group_member_names': ['Mira']})
+    channel.handle_callback({**MESSAGE, 'text': '@123', 'bot_mentioned': True})
+    timer, = buffered.timers.values()
+    timer.function(*timer.args)
+    buffered.decision.assert_not_called()
+    buffered.queue.assert_called_once()
+
+
+def test_trailing_name_learned_without_directory(channel, decision):
+    channel.save_rule(False)
+    channel.handle_callback({**MESSAGE, 'from': '789', 'pushName': 'Niko Example', 'text': 'pagi'})
+    decision.reset_mock()
+    channel.handle.reset_mock()
+    channel.handle_callback({**MESSAGE, 'text': 'Tolong cek pipeline, Niko?'})
+    channel.handle.assert_not_called()
+    decision.assert_not_called()

@@ -60,6 +60,7 @@ FULL_SPEC_VALUES = {
     "summarize_tail": 9,
     "summarize_prompt": "Summarize in five words.",
     "message_buffer_seconds": 4.5,
+    "whatsapp_group_require_mention_or_reply": 0,
     "inject_agent_id": 0,
     "inject_datetime": 0,
     "send_intermediate_responses": 0,

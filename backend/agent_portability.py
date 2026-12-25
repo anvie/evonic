@@ -19,7 +19,7 @@ MAX_TEXT_LENGTH = 102400
 MAX_KB_FILE_LENGTH = 1024 * 1024
 CONFIG_KEYS = frozenset({
     "enabled", "vision_enabled", "summarize_threshold", "summarize_tail",
-    "summarize_prompt", "message_buffer_seconds", "inject_agent_id",
+    "summarize_prompt", "message_buffer_seconds", "whatsapp_group_require_mention_or_reply", "inject_agent_id",
     "inject_datetime", "send_intermediate_responses", "outbound_buffer_seconds",
     "enable_agent_state", "sandbox_enabled", "attachments_enabled",
     "attachment_max_size_mb", "artifacts_enabled", "safety_checker_enabled",
