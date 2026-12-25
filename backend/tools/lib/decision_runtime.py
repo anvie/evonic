@@ -15,6 +15,7 @@ import re
 import time
 from typing import Any, Callable, Mapping, Protocol
 
+from backend.services.secret_redaction import REDACTED, redact_credential_literals
 from backend.tools.lib.decision_adapters import DecisionCompatibilityError, OpenAIStructuredDecisionAdapter, validate_decision_compatibility
 from backend.tools.lib.model_route_adapters import DEFAULT_ROUTE_ADAPTER_REGISTRY, RouteAdapterRegistry
 from backend.tools.lib.model_routing_contracts import (
@@ -40,10 +41,27 @@ MAX_TIMEOUT_MS = 120_000
 # character (digit, uppercase or symbol). Short numbers, short words and plain
 # lowercase prose in group chatter ("harga token: 5000", "token: keamanan") are
 # ordinary conversation and must not block the whole decision.
+_SECRET_LABEL = r"(?:api[_-]?key|authorization|password|secret|token)"
 _SECRET_PATTERN = re.compile(
-    r"(?i)(?:api[_-]?key|authorization|password|secret|token)\s*[:=]\s*(?:bearer\s+)?"
-    r"(?=[^\s,]{6,})(?=[^\s,]*[a-z])(?-i:(?=[^\s,]*[^a-z\s,]))[^\s,]+"
+    _SECRET_LABEL + r"\s*[:=]\s*(?:bearer\s+)?"
+    r"(?=[^\s,]{6,})(?=[^\s,]*[a-z])(?-i:(?=[^\s,]*[^a-z\s,]))[^\s,]+",
+    re.I,
 )
+# Quoted values and authorization schemes can span multiple words. Consume
+# the entire value before applying the runtime's single-word detector.
+_QUOTED_OR_AUTH = re.compile(
+    _SECRET_LABEL + r"""["'`]?\s*[:=]\s*(?:(?:bearer|basic|token)\s+[^\s,]+|"""
+    r"""(?P<quote>["'`])(?:\\.|(?!(?P=quote))[^\\])*(?P=quote))""",
+    re.I,
+)
+
+
+def redact_decision_text(text: str) -> str:
+    """Opt-in sanitization for free-text context. Invocation checks still apply."""
+    text = _QUOTED_OR_AUTH.sub(REDACTED, text)
+    # Replace the assignment including its separator: token=[REDACTED]
+    # itself looks like a credential to the runtime and activity recorder.
+    return _SECRET_PATTERN.sub(REDACTED, redact_credential_literals(text))
 
 
 

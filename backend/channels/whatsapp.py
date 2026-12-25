@@ -13,6 +13,7 @@ import uuid
 import requests
 from typing import Dict, Any, Optional
 from backend.channels.base import BaseChannel, strip_system_tags
+from backend.tools.lib.decision_runtime import redact_decision_text
 from backend.channels.whatsapp_group_reply import (
     GROUP_REQUIRE_MENTION_OR_REPLY, GroupReplyDecision, decide_group_reply,
 )
@@ -1079,10 +1080,11 @@ class WhatsAppChannel(BaseChannel):
             quoted_text, quoted_message, quoted_is_bot,
             quoted_sender_name, quoted_sender, is_group=is_group)
 
+        preview = redact_decision_text(text or '') if is_group else (text or '')
         _logger.info(
             "WhatsApp callback: sender=%s jid=%s group=%s mentioned=%s quoted_bot=%s text=%r",
             sender, jid, is_group, bot_mentioned, quoted_is_bot,
-            (text[:60] if text else ''))
+            preview[:60])
 
         # Determine message type for debug listener
         msg_type = payload.get('type') or 'text'
@@ -1118,7 +1120,7 @@ class WhatsAppChannel(BaseChannel):
             'is_group': is_group,
             'push_name': push_name,
             'group_name': group_name,
-            'text': (text[:200] if text else ''),
+            'text': preview[:200],
             'text_length': len(text or ''),
             'type': msg_type,
             'content_type': payload.get('content_type') or msg_type,
@@ -1151,7 +1153,7 @@ class WhatsAppChannel(BaseChannel):
         agent = db.get_agent(agent_id)
         if _reject_group_for_agent(agent, is_group):
             _logger.info("WhatsApp group message dropped (agent dm_only): agent=%s sender=%s text=%s",
-                         agent_id, sender, text[:80] if text else "")
+                         agent_id, sender, preview[:80])
             return
 
         # Allowlist check — groups use group ID, DMs use individual user ID.
@@ -1163,7 +1165,7 @@ class WhatsAppChannel(BaseChannel):
         addressed_to_bot = bot_mentioned or quoted_is_bot
         if (is_group and not addressed_to_bot
                 and group_config.get(GROUP_REQUIRE_MENTION_OR_REPLY) is not False):
-            _logger.info("WhatsApp group message dropped (not mentioned): sender=%s text=%s", sender, text[:80] if text else "")
+            _logger.info("WhatsApp group message dropped (not mentioned): sender=%s text=%s", sender, preview[:80])
             return
 
         # Strip the @mention tag from the message text

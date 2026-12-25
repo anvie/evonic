@@ -56,9 +56,8 @@ def _redact_flag(m: "re.Match[str]") -> str:
     return flag + REDACTED
 
 
+_ASSIGNMENT_PATTERN = re.compile(_KEY_ASSIGNMENT)
 _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    # password=..., PGPASSWORD=..., MYSQL_PWD=..., NPM_TOKEN=..., api_key=..., ...
-    (re.compile(_KEY_ASSIGNMENT), _redact_assignment),
     # --password value / --password=value / --npm-token value / --api-key=value
     (re.compile(
         r"(?i)(--[a-z0-9-]*(?:pass(?:word|wd)?|token|api[-_]?key|secret)[a-z0-9-]*(?:=|\s+))"
@@ -103,6 +102,11 @@ def _is_secret_key(key: str) -> bool:
 
 def redact_text(text: str) -> str:
     """Apply every credential pattern.  Idempotent."""
+    return redact_credential_literals(_ASSIGNMENT_PATTERN.sub(_redact_assignment, text))
+
+
+def redact_credential_literals(text: str) -> str:
+    """Mask flags, headers, URLs, private keys and tokens after assignment handling."""
     for pattern, repl in _SECRET_PATTERNS:
         text = pattern.sub(repl, text)
     return text
