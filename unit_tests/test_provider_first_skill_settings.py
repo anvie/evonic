@@ -18,6 +18,7 @@ def test_image_generator_declares_provider_first_settings_metadata():
     assert settings_ui["layout"] == "provider-first"
     assert {provider["id"] for provider in settings_ui["provider_selector"]["providers"]} == {
         "antigravity",
+        "atlascloud",
         "google-gemini",
         "automatic1111",
         "comfyui",
@@ -30,6 +31,7 @@ def test_image_generator_declares_provider_first_settings_metadata():
     assert variables["automatic1111_endpoint"]["provider"] == "automatic1111"
     assert variables["comfyui_endpoint"]["provider"] == "comfyui"
     assert variables["openrouter_api_key"]["provider"] == "openrouter"
+    assert variables["atlascloud_api_key"]["provider"] == "atlascloud"
     assert variables["comfyui_workflow_template"]["default"] == "default"
     assert variables["comfyui_timeout_seconds"]["advanced"] is True
     assert variables["comfyui_polling_interval_seconds"]["advanced"] is True

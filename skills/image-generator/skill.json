@@ -30,6 +30,10 @@
           "label": "OpenRouter"
         },
         {
+          "value": "atlascloud",
+          "label": "Atlas Cloud"
+        },
+        {
           "value": "automatic1111",
           "label": "AUTOMATIC1111"
         },
@@ -92,6 +96,14 @@
       "default": true,
       "description": "Enable OpenRouter image generation using the configured API key and model.",
       "provider": "openrouter"
+    },
+    {
+      "name": "atlascloud_enabled",
+      "label": "Enabled",
+      "type": "boolean",
+      "default": true,
+      "description": "Enable Atlas Cloud image generation using the configured API key and model.",
+      "provider": "atlascloud"
     },
     {
       "name": "mock_enabled",
@@ -234,6 +246,40 @@
       "advanced": true
     },
     {
+      "name": "atlascloud_api_key",
+      "label": "Atlas Cloud API Key",
+      "type": "secret",
+      "default": "",
+      "description": "Write-only Atlas Cloud API key used only by the Atlas Cloud provider. Get one at https://console.atlascloud.ai/api-keys?utm_source=github&utm_medium=link&utm_campaign=evonic",
+      "provider": "atlascloud"
+    },
+    {
+      "name": "atlascloud_model",
+      "label": "Atlas Cloud Model",
+      "type": "string",
+      "default": "z-image/turbo",
+      "description": "Image model used when the agent does not pick one, e.g. z-image/turbo, qwen/qwen-image-2.0/text-to-image. Sizes are sent as WIDTH*HEIGHT, so pick a model that accepts the sizes you allow.",
+      "provider": "atlascloud"
+    },
+    {
+      "name": "atlascloud_allowed_models",
+      "label": "Other Allowed Atlas Cloud Models",
+      "type": "string",
+      "default": "",
+      "description": "Comma-separated model IDs an agent may request besides the default. Leave empty to allow only the default model.",
+      "provider": "atlascloud",
+      "advanced": true
+    },
+    {
+      "name": "atlascloud_timeout_seconds",
+      "label": "Atlas Cloud Timeout (seconds)",
+      "type": "number",
+      "default": 90,
+      "description": "Bounded request and generation-wait timeout for Atlas Cloud, from 1 through 120 seconds.",
+      "provider": "atlascloud",
+      "advanced": true
+    },
+    {
       "name": "max_images_per_request",
       "label": "Maximum Images Per Request",
       "type": "number",
@@ -299,6 +345,11 @@
           "id": "openrouter",
           "label": "OpenRouter",
           "description": "Cloud image generation through OpenRouter (Gemini, GPT Image, FLUX, Seedream and more) with an administrator-approved model."
+        },
+        {
+          "id": "atlascloud",
+          "label": "Atlas Cloud",
+          "description": "Cloud image generation through Atlas Cloud (Z-Image, Qwen Image, Seedream and more) with an administrator-approved model."
         },
         {
           "id": "automatic1111",

@@ -11,6 +11,7 @@ from .base import (
     SafeErrorCode,
 )
 from .antigravity import AntigravityProvider
+from .atlascloud import AtlasCloudProvider
 from .automatic1111 import Automatic1111Provider
 from .comfyui import ComfyUiProvider
 from .google import GoogleGeminiProvider
@@ -20,6 +21,7 @@ from .registry import ImageProviderRegistry, provider_registry
 
 __all__ = [
     "AntigravityProvider",
+    "AtlasCloudProvider",
     "Automatic1111Provider",
     "ComfyUiProvider",
     "DeterministicMockProvider",
