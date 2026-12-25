@@ -125,6 +125,20 @@
     </section>
 </div>
 
+<dialog id="sc-agent-dialog" aria-labelledby="sc-agent-title" class="m-auto w-full max-w-md rounded-xl bg-white p-5 text-sm text-gray-900 shadow-2xl dark:bg-gray-800 dark:text-gray-100">
+    <h3 id="sc-agent-title" class="text-lg font-semibold">Change assigned agent</h3>
+    <p id="sc-agent-contact" class="mt-1 mb-4 break-words text-xs text-gray-500 dark:text-gray-400"></p>
+    <fieldset class="min-w-0">
+        <input type="search" class="sc-input" aria-label="Search agents" placeholder="Search by agent name or ID" autocomplete="off" autofocus>
+        <div id="sc-agent-options" class="mt-2 overflow-y-auto" role="radiogroup" aria-label="Enabled agents"></div>
+        <p role="alert" class="mt-2 text-xs text-red-600 dark:text-red-400 empty:hidden"></p>
+        <div class="mt-4 flex justify-end gap-2">
+            <button type="button" class="rounded-lg px-4 py-2 hover:bg-gray-100 dark:hover:bg-gray-700" onclick="this.closest('dialog').close()">Cancel</button>
+            <button type="button" id="sc-agent-save" class="btn-primary disabled:opacity-50" disabled>Save changes</button>
+        </div>
+    </fieldset>
+</dialog>
+
 <!-- Create number modal -->
 <div id="sc-create-modal" class="modal">
     <div class="bg-white dark:bg-gray-800 rounded-xl shadow-2xl w-full max-w-md mx-4 flex flex-col">
@@ -770,13 +784,92 @@
                         '<span class="block truncate whitespace-nowrap font-mono text-[11px] text-gray-600 dark:text-gray-300" title="' + sharedChannel.escAttr(route.userId) + '">' + sharedChannel.esc(route.formattedId) + '</span>' +
                     '</td>' +
                     '<td class="px-3 py-2">' +
-                        '<span class="block truncate font-medium text-gray-700 dark:text-gray-200" title="' + sharedChannel.escAttr(route.agentName) + '">' + sharedChannel.esc(route.agentName) + '</span>' +
+                        '<button type="button" class="flex w-full items-center gap-2 text-left font-medium text-indigo-600 hover:underline dark:text-indigo-400" aria-haspopup="dialog" ' +
+                            'data-user-id="' + sharedChannel.esc(route.userId) + '" onclick="sharedChannel.openAgentDialog(this.dataset.userId)" ' +
+                            'title="Change assigned agent" aria-label="' + sharedChannel.esc('Change assigned agent for ' + (route.name || route.userId) + ', currently ' + route.agentName) + '">' +
+                            '<span class="truncate">' + sharedChannel.esc(route.agentName) + '</span>' +
+                            '<svg aria-hidden="true" width="14" height="14" class="flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="m15 5 4 4M4 20l4-1L21 6l-4-4L4 15z"/></svg>' +
+                        '</button>' +
                     '</td>' +
                     '<td class="px-3 py-2 text-right">' +
                         '<button type="button" onclick="sharedChannel.removeRoute(\'' + sharedChannel.escAttr(route.userId) + '\')" aria-label="' + sharedChannel.escAttr(removeLabel) + '" class="rounded px-2 py-1 text-[11px] font-medium text-gray-500 transition-colors hover:bg-red-50 hover:text-red-600 focus:outline-none focus:ring-2 focus:ring-red-500/30 dark:text-gray-400 dark:hover:bg-red-900/20 dark:hover:text-red-400">Remove</button>' +
                     '</td>' +
                 '</tr>';
             }).join('');
+        },
+
+        openAgentDialog: function(userId) {
+            var ch = sharedChannel.active();
+            var current = ch.config.routes[userId];
+            var name = (ch.config.user_names || {})[userId];
+            var dialog = document.getElementById('sc-agent-dialog');
+            var fields = dialog.querySelector('fieldset');
+            var search = dialog.querySelector('input[type="search"]');
+            var options = document.getElementById('sc-agent-options');
+            var save = document.getElementById('sc-agent-save');
+            var error = dialog.querySelector('[role="alert"]');
+            document.getElementById('sc-agent-contact').textContent =
+                (name ? name + ' · ' : '') + sharedChannel.formatRouteIdentifier(userId);
+            var agents = Object.entries(sharedChannel.agentsById).sort(function(a, b) {
+                return a[1].localeCompare(b[1]);
+            });
+
+            function filterAgents() {
+                var query = search.value.trim().toLowerCase();
+                var selected = options.querySelector(':checked');
+                var selectedId = selected ? selected.value : current;
+                options.innerHTML = agents.filter(function([id, name]) {
+                    return name.toLowerCase().includes(query) || id.toLowerCase().includes(query);
+                }).map(function([id, name]) {
+                    return '<label class="flex cursor-pointer items-center gap-3 rounded-lg px-3 py-2 hover:bg-gray-50 dark:hover:bg-gray-700">' +
+                        '<input type="radio" name="sc-agent" value="' + sharedChannel.esc(id) + '"' + (id === selectedId ? ' checked' : '') + '>' +
+                        '<span class="min-w-0 flex-1 break-words">' + sharedChannel.esc(name) +
+                        '<span class="block text-xs text-gray-500 dark:text-gray-400">' + sharedChannel.esc(id) + '</span></span>' +
+                        (id === current ? '<span class="text-xs text-indigo-500">Current</span>' : '') + '</label>';
+                }).join('');
+                if (!options.children.length) options.textContent = agents.length ? 'No matching agents.' : 'No enabled agents.';
+                options.scrollTop = 0;
+                options.onchange();
+            }
+
+            search.value = '';
+            options.replaceChildren();
+            search.oninput = filterAgents;
+            options.onchange = function() {
+                var selected = options.querySelector(':checked');
+                save.disabled = !selected || selected.value === current;
+                error.textContent = '';
+            };
+            filterAgents();
+            dialog.oncancel = function(event) {
+                if (fields.disabled) event.preventDefault();
+            };
+            save.onclick = async function() {
+                var active = sharedChannel.active();
+                if (!active || active.id !== ch.id || active.config.routes?.[userId] !== current) {
+                    error.textContent = 'This route changed. Close and reopen it to continue.';
+                    return;
+                }
+                var agentId = options.querySelector(':checked').value;
+                fields.disabled = true;
+                try {
+                    var data = await apiPost('/api/shared-channels/' + ch.id + '/routes', {
+                        user_id: userId, agent_id: agentId
+                    });
+                    if (!data.success) {
+                        error.textContent = data.error || 'Unable to change the assigned agent.';
+                        return;
+                    }
+                    dialog.close();
+                    sharedChannel.showToast('Assigned agent updated.');
+                    sharedChannel.load();
+                } catch (err) {
+                    error.textContent = 'Unable to change the assigned agent. Please try again.';
+                } finally {
+                    fields.disabled = false;
+                }
+            };
+            dialog.showModal();
         },
 
         addRoute: function() {
