@@ -7,7 +7,7 @@ The **Image Generator** skill gives agents two tools:
 | `generate_image` | Generate validated image artifacts through an enabled provider. |
 | `list_providers` | List the providers that are currently available and enabled, with their capabilities. |
 
-Providers: `google-gemini` (default), `openrouter`, `antigravity` (signed-in `agy` CLI, no API key, off by default), `automatic1111` (local), `comfyui` (local), `mock`.
+Providers: `google-gemini` (default), `openrouter`, `atlascloud`, `antigravity` (signed-in `agy` CLI, no API key, off by default), `automatic1111` (local), `comfyui` (local), `mock`.
 
 ## Availability model
 
@@ -154,5 +154,5 @@ Known ComfyUI quirks handled automatically:
 
 * The endpoint must be an administrator-configured URL; agents cannot override it.
 * Local providers may use HTTP and private addresses directly.
-* Cloud providers (Google Gemini, OpenRouter) still require HTTPS and a publicly
+* Cloud providers (Google Gemini, OpenRouter, Atlas Cloud) still require HTTPS and a publicly
   routable host.
