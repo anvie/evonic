@@ -1,8 +1,8 @@
 """
-mcp_list_servers.py — list the MCP servers configured for this platform.
+mcp_list_servers.py — list the MCP servers available to the calling agent.
 
-Companion to mcp_list_tools and mcp_call. Reads the mcp_client plugin's
-MCP_SERVERS variable only; nothing is spawned or connected, and no commands,
+Companion to mcp_list_tools and mcp_call. Reads effective agent
+settings only; nothing is spawned or connected, and no commands,
 URLs or headers are exposed.
 """
 
@@ -19,7 +19,7 @@ def execute(agent: dict, args: dict) -> Any:
     from ._mcp_lib import MCPError, mcp_manager
 
     try:
-        servers = mcp_manager.list_servers()
+        servers = mcp_manager.for_agent(agent).list_servers()
     except MCPError as e:
         return {"error": str(e)}
 

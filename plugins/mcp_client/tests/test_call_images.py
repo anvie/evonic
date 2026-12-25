@@ -33,6 +33,9 @@ class FakeServer:
 
 
 class FakeManager:
+    def for_agent(self, agent):
+        return self
+
     def __init__(self, result: dict):
         self._result = result
 

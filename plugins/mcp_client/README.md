@@ -10,7 +10,7 @@ The plugin is fully self-contained: tool definitions live in `tools.json` (decla
 - **`mcp_list_tools(server?, names_only?, filter?, include_schema?)`** — list the tools exposed by one or all configured servers. Compact by default (see below).
 - **`mcp_call(server, tool, arguments, timeout_sec?)`** — invoke a tool on a server and return its text output.
 
-Server subprocesses are spawned lazily on first use, shared across agents, kept alive between calls, restarted automatically if they die, and terminated when Evonic exits. HTTP servers work the same way: one session per server, opened on first use and re-opened if the server forgets it.
+Each agent has its own subprocess or HTTP session per server, including when agents inherit the same global entry. Connections open on first use. The next MCP invocation for the agent retires changed, disabled or removed connections. Evonic checks for connections idle for 30 minutes every five minutes and closes remaining connections on exit.
 
 ## Compact tool listings
 
@@ -73,6 +73,22 @@ starts guessing tool names. `mcp_list_tools` therefore lists compactly by defaul
    Replies may be plain JSON or an SSE stream. Images in a tool result (png, jpeg, webp) are saved as session attachments: a model with vision sees them, and any model can read one with `describe_image`. Other non-text content shows as `[... content omitted]`.
 
 3. Assign the `mcp_list_servers`, `mcp_list_tools` and `mcp_call` tools to an agent in the agent's tool settings.
+
+## Per-agent configuration
+
+Enable MCP Client globally and assign the desired tools as usual. Open **Agent Settings → Plugins → MCP Client** to choose a mode.
+
+| Mode | Servers available to the agent |
+| --- | --- |
+| Use Global Configuration | The existing global settings apply to all agents without an override. No migration is required. |
+| Custom Configuration | Only entries in this agent's JSON are available. Use `{}` for no servers. Invalid JSON never grants access to global servers. |
+| Merge with Global | Agent entries replace entire global entries by name, including headers and environment. A complete entry with `"enabled": false` hides the matching global server. |
+
+Custom and Merge use the same JSON object format as global settings. Both accept positive timeouts in seconds. Leave either field blank to inherit its global value. **Validate Configuration** checks the configuration without saving or contacting servers. **Save Changes** commits the agent fields together. Switching back to Global keeps previously saved overrides inactive. Deleting the agent removes its saved MCP settings.
+
+The settings API masks URLs, argument values, headers and environment values as `********`. Keep the placeholder at the same server name, field and argument index to preserve the stored value. Enter fresh values when renaming a server or reordering arguments. Masking protects the settings display. The existing database stores the underlying settings in plain text.
+
+Restart Evonic once after installing this version to refresh the cached Python client. Subsequent configuration changes apply on the next invocation.
 
 ## Security
 

@@ -1215,13 +1215,27 @@ class PluginManager:
                     result[name] = stored
         return result
 
-    def set_agent_plugin_settings(self, plugin_id: str, agent_id: str, values: Dict[str, Any]) -> Dict[str, Any]:
+    def set_agent_plugin_settings(self, plugin_id: str, agent_id: str, values: Dict[str, Any],
+                                  *, validate_only=False) -> Dict[str, Any]:
         """Validate and save per-agent plugin settings to DB."""
         schema = self.get_agent_settings_schema(plugin_id)
         if not schema:
             return {'error': f'No agent_settings defined for plugin {plugin_id}'}
         var_map = {s['name']: s for s in schema}
         from models.db import db
+        if plugin_id == 'mcp_client':
+            from plugins.mcp_client.backend.config import MCPError, prepare_settings
+            try:
+                clean = prepare_settings(values, self.get_agent_plugin_settings(plugin_id, agent_id),
+                                         self.get_plugin_config(plugin_id))
+            except MCPError as exc:
+                return {'error': str(exc)}
+            if not validate_only:
+                db.set_settings_atomic({f'plugin_agent_setting:{plugin_id}:{agent_id}:{key}': str(value)
+                                        for key, value in clean.items()})
+            return {'success': True}
+        if validate_only:
+            return {'error': 'Validation unavailable for this plugin'}
         for name, val in values.items():
             if name not in var_map:
                 continue
@@ -1250,6 +1264,9 @@ class PluginManager:
             if not schema:
                 continue
             values = self.get_agent_plugin_settings(plugin_id, agent_id)
+            if plugin_id == 'mcp_client':
+                from plugins.mcp_client.backend.config import public_servers
+                values['MCP_SERVERS'] = public_servers(values.get('MCP_SERVERS'))
             settings = []
             for s in schema:
                 entry = dict(s)

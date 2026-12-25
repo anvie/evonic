@@ -78,6 +78,9 @@ class FakeServer:
 
 
 class FakeManager:
+    def for_agent(self, agent):
+        return self
+
     def __init__(self, servers: dict[str, list[dict]] | None = None):
         self.servers = {"demo-deck": _tools()} if servers is None else servers
 

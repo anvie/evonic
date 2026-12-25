@@ -61,6 +61,17 @@ class SettingsMixin:
             conn.commit()
         self._settings_cache[key] = value
 
+    def set_settings_atomic(self, values: dict):
+        """Commit related settings together so readers never see a partial update."""
+        with self._connect() as conn:
+            conn.executemany(
+                "INSERT INTO app_settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                values.items(),
+            )
+            conn.commit()
+        self._settings_cache.update(values)
+
     def consume_setting(self, key: str, default: str = None) -> Optional[str]:
         """Atomically return a setting value and clear it."""
         with self._connect() as conn:

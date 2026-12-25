@@ -214,7 +214,8 @@ def execute(agent: dict, args: dict) -> Any:
     want_schema = _flag(args.get("include_schema")) or matcher is not None
 
     try:
-        names = [server] if server else mcp_manager.server_names()
+        connections = mcp_manager.for_agent(agent)
+        names = [server] if server else connections.server_names()
     except MCPError as e:
         return {"error": str(e)}
 
@@ -224,11 +225,11 @@ def execute(agent: dict, args: dict) -> Any:
                      "MCP_SERVERS in the MCP Client plugin."
         }
 
-    call_timeout, startup_timeout = mcp_manager.get_timeouts()
+    call_timeout, startup_timeout = connections.get_timeouts()
     results = []
     for name in names:
         try:
-            srv = mcp_manager.get(name)
+            srv = connections.get(name)
             tools = srv.list_tools(call_timeout, startup_timeout)
             results.append(_render(name, tools, names_only, matcher, want_schema))
         except MCPError as e:
