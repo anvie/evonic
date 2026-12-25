@@ -95,8 +95,8 @@ def test_preflight_does_not_pair_or_capture_unknown_senders(channel, shared):
         assert ch.media_preflight({**group, 'quoted_is_bot': True})['max_bytes'] > 0
         assert ch.media_preflight({**group, 'bot_mentioned': True, 'jid': '333@g.us'})['max_bytes'] == 0
         assert ch.media_preflight({**CHECK, 'from': '999', 'jid': '999@lid'})['max_bytes'] == 0
-        cfg = db.get_channel(ch.channel_id)['config']
-        db.update_channel(ch.channel_id, {'config': {**cfg, 'group_require_mention_or_reply': False}})
+    db.update_agent(AGENT, {'whatsapp_group_require_mention_or_reply': False})
+    for ch in (channel, shared):
         assert ch.media_preflight(group)['max_bytes'] > 0
     assert db.get_pending_approvals(channel.channel_id) == []
     assert db.get_inbox(shared.channel_id) == []
