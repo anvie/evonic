@@ -4,11 +4,11 @@
   "description": "Read a user-uploaded file attachment that was delivered via a channel (e.g. Telegram).",
   "function": {
     "name": "read_attachment",
-    "description": "Read the content of a user-sent file attachment. Use the id=N value from the [Attached: ...] line in the user's message. Returns paginated text for text/code files, extracted Markdown for documents (PDF, Word, Excel, PowerPoint, OpenDocument, RTF, EPUB) using anydoc in the agent environment (sandbox and workplace PDFs can also use pypdf or pdftotext), with host anydoc as a fallback when no converter is installed there, or a metadata block for other binary files. Files are isolated per agent and expire after 7 days.",
+    "description": "Read the content of a user-sent file attachment. Use the id=N value from the [Attached: ...] line or find earlier uploads with list_attachments. Returns paginated text for text/code files, extracted Markdown for documents (PDF, Word, Excel, PowerPoint, OpenDocument, RTF, EPUB) using anydoc in the agent environment (sandbox and workplace PDFs can also use pypdf or pdftotext), with host anydoc as a fallback when no converter is installed there, or a metadata block for other binary files. Files are isolated per agent and expire after 7 days.",
     "parameters": {
       "properties": {
         "attachment_id": {
-          "description": "Numeric ID from the [Attached: id=N ...] line. Preferred over 'path'.",
+          "description": "Numeric ID from list_attachments or the [Attached: id=N ...] line. Preferred over 'path'.",
           "type": "integer"
         },
         "path": {

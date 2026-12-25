@@ -11,7 +11,7 @@ class AttachmentsMixin:
     """Attachments CRUD + retention + per-agent config resolution.
 
     Requires self._connect() from the host class.
-    Attachments back the Telegram (and future) attachment ingestion feature.
+    Attachments back the shared registry for channel and web uploads.
     Files live under data/attachments/<agent_id>/<session_id>/<ts>_<name>.
     """
 
@@ -27,7 +27,8 @@ class AttachmentsMixin:
                         mime_type: Optional[str] = None,
                         file_type: Optional[str] = None,
                         size_bytes: Optional[int] = None,
-                        telegram_file_id: Optional[str] = None) -> int:
+                        telegram_file_id: Optional[str] = None,
+                        description: Optional[str] = None) -> int:
         """Insert a new attachment row and return its id."""
         with self._connect() as conn:
             cursor = conn.cursor()
@@ -36,13 +37,13 @@ class AttachmentsMixin:
                 INSERT INTO attachments (
                     agent_id, session_id, external_user_id, channel_id, channel_type,
                     filename, original_filename, mime_type, file_type, size_bytes,
-                    file_path, telegram_file_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    file_path, telegram_file_id, description
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     agent_id, session_id, external_user_id, channel_id, channel_type,
                     filename, original_filename, mime_type, file_type, size_bytes,
-                    file_path, telegram_file_id,
+                    file_path, telegram_file_id, description,
                 ),
             )
             conn.commit()
@@ -53,7 +54,7 @@ class AttachmentsMixin:
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
-            cursor.execute("SELECT id, agent_id, session_id, external_user_id, channel_id, channel_type, filename, original_filename, mime_type, file_type, size_bytes, file_path, telegram_file_id, created_at FROM attachments WHERE id = ?", (attachment_id,))
+            cursor.execute("SELECT id, agent_id, session_id, external_user_id, channel_id, channel_type, filename, original_filename, mime_type, file_type, size_bytes, file_path, telegram_file_id, display_name, description, created_at FROM attachments WHERE id = ?", (attachment_id,))
             row = cursor.fetchone()
             return dict(row) if row else None
 
@@ -63,11 +64,47 @@ class AttachmentsMixin:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT id, agent_id, session_id, external_user_id, channel_id, channel_type, filename, original_filename, mime_type, file_type, size_bytes, file_path, telegram_file_id, created_at FROM attachments WHERE session_id = ? AND agent_id = ? "
+                "SELECT id, agent_id, session_id, external_user_id, channel_id, channel_type, filename, original_filename, mime_type, file_type, size_bytes, file_path, telegram_file_id, display_name, description, created_at FROM attachments WHERE session_id = ? AND agent_id = ? "
                 "ORDER BY created_at DESC, id DESC",
                 (session_id, agent_id),
             )
             return [dict(r) for r in cursor.fetchall()]
+
+    def search_attachments(self, agent_id, session_id, query, limit, offset):
+        """Search retained uploads in a single chat, including rows predating labels."""
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            conn.create_function("casefold", 1, str.casefold)
+            rows = conn.execute("""
+                WITH registry AS (
+                    SELECT id AS attachment_id,
+                           COALESCE(NULLIF(display_name, ''), NULLIF(original_filename, ''), filename) AS name,
+                           COALESCE(NULLIF(original_filename, ''), filename) AS original_name,
+                           COALESCE(NULLIF(description, ''), NULLIF(mime_type, ''), file_type, 'Attachment') AS summary,
+                           created_at, channel_type, file_type, mime_type, size_bytes, file_path
+                    FROM attachments WHERE agent_id = :agent AND session_id = :session
+                )
+                SELECT attachment_id, name, original_name, summary AS description,
+                       created_at, channel_type, file_type, mime_type, size_bytes, file_path
+                FROM registry
+                WHERE :query = '' OR instr(casefold(name), :query)
+                      OR instr(casefold(original_name), :query) OR instr(casefold(summary), :query)
+                ORDER BY created_at DESC, attachment_id DESC LIMIT :limit OFFSET :offset
+            """, {'agent': agent_id, 'session': session_id, 'query': query.casefold(),
+                  'limit': limit, 'offset': offset})
+            return [dict(row) for row in rows]
+
+    def update_attachment_metadata(self, agent_id, session_id, attachment_id,
+                                   name=None, description=None):
+        """Change labels without renaming the upload or extending retention."""
+        with self._connect() as conn:
+            cursor = conn.execute("""
+                UPDATE attachments SET display_name = COALESCE(?, display_name),
+                                       description = COALESCE(?, description)
+                WHERE agent_id = ? AND session_id = ? AND id = ?
+            """, (name, description, agent_id, session_id, attachment_id))
+            conn.commit()
+            return cursor.rowcount == 1
 
     def delete_attachment(self, attachment_id: int) -> bool:
         """Delete the attachment row and best-effort remove the file on disk."""

@@ -1819,7 +1819,7 @@ html.dark #tab-general { --gs-line: rgb(148 163 184 / .22); --gs-surface: rgb(14
                     {{ toggle_widget(id='agent-attachments', checked=agent.attachments_enabled) }}
                     <div>
                         <span class="text-gray-600 dark:text-gray-300 text-sm font-medium">Attachments (Files)</span>
-                        <p class="text-xs text-gray-400 mt-0.5">Allow the agent to receive files from channels and read them with <code>read_attachment</code>. Retention defaults to 7 days. Configure shared limits under System Settings → Attachment Protection.</p>
+                        <p class="text-xs text-gray-400 mt-0.5">Allow the agent to receive files from channels and find them with <code>list_attachments</code> and read them with <code>read_attachment</code>. Retention defaults to 7 days. Configure shared limits under System Settings → Attachment Protection.</p>
                     </div>
                 </label>
                 <div class="mt-2 flex items-center gap-2">
@@ -3455,7 +3455,7 @@ const ARTIFACTS_ENABLED = {{ 'true' if agent.artifacts_enabled else 'false' }};
 const BUILTIN_TOOLS_ENABLED = {{ 'true' if agent.builtin_tools_enabled else 'false' }};
 // Tools managed exclusively by the Artifacts (Saved Files) toggle in agent settings.
 // They are read-only in the Tools tab — cannot be toggled manually.
-const ARTIFACT_TOOL_IDS = ['save_artifact', 'list_artifacts', 'read_attachment', 'cleanup_attachments', 'portal_copy', 'copy_status'];
+const ARTIFACT_TOOL_IDS = ['save_artifact', 'list_artifacts', 'read_attachment', 'list_attachments', 'update_attachment_metadata', 'cleanup_attachments', 'portal_copy', 'copy_status'];
 const VISION_ENABLED = {{ 'true' if agent.vision_enabled else 'false' }};
 const VISION_TOOL_IDS = ['describe_image', 'describe_video'];
 let currentEditFile = null;

@@ -53,7 +53,7 @@ def test_enabled_flag_adds_missing_artifact_tools(monkeypatch):
 def test_model_is_offered_read_attachment(monkeypatch):
     _patch_rows(monkeypatch, TENANT_ROWS)
 
-    assert 'read_attachment' in _tool_names(_agent())
+    assert {'read_attachment', 'list_attachments', 'update_attachment_metadata'} <= _tool_names(_agent())
 
 
 def test_executor_allowlist_accepts_read_attachment(monkeypatch):

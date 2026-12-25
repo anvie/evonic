@@ -155,6 +155,8 @@ ARTIFACT_TOOLS = frozenset({
     "save_artifact",
     "list_artifacts",
     "read_attachment",
+    "list_attachments",
+    "update_attachment_metadata",
     "cleanup_attachments",
     "portal_copy",
     "copy_status",
