@@ -15,6 +15,7 @@ Usage:
 
 from __future__ import annotations
 
+import base64
 import logging
 import re
 from typing import Optional, Tuple
@@ -41,7 +42,6 @@ _MAGIC_PATTERNS: list[tuple[str, str]] = [
     (r"/9j/", "JPEG"),          # JPEG: FF D8 FF
     (r"iVBORw0KGgo", "PNG"),   # PNG: 89 50 4E 47 0D 0A 1A 0A
     (r"R0lGOD", "GIF"),        # GIF: GIF89a or GIF87a
-    (r"UklGR", "WebP"),        # WebP/RIFF: 52 49 46 46
     (r"Qk0", "BMP"),           # BMP: 42 4D
     (r"SUkq", "TIFF"),         # TIFF (II): 49 49
     (r"TU0AKg", "TIFF"),       # TIFF (MM): 4D 4D
@@ -57,7 +57,6 @@ _MAGIC_PATTERNS: list[tuple[str, str]] = [
     (r"SUQz", "MP3"),          # MP3: ID3 header (varies)
     (r"//uQx", "MP3"),         # MP3 sync
     (r"T2dnUw", "OGG"),        # OGG: OggS
-    (r"UklGRi", "WAV"),        # WAV/RIFF: same as WebP prefix
 
     # Video
     (r"AAAAIGZ0eXB", "MP4"),   # MP4: ....ftyp
@@ -128,6 +127,15 @@ def _detect_type(base64_str: str) -> str:
     Returns:
         A human-readable type label like "JPEG", "PNG", or "base64" for unknown.
     """
+    # RIFF length varies. The form type in bytes 8..11 distinguishes
+    # images from audio without decoding the rest of the blob.
+    if base64_str.startswith("UklGR") and len(base64_str) >= 16:
+        try:
+            header = base64.b64decode(base64_str[:16], validate=True)
+        except ValueError:
+            return "base64"
+        if header[:4] == b"RIFF":
+            return {b"WEBP": "WebP", b"WAVE": "WAV"}.get(header[8:12], "base64")
     # Check against known magic bytes
     for pat, label in _COMPILED_MAGIC:
         if pat.search(base64_str):
@@ -203,17 +211,29 @@ def _strip_base64_blobs_impl(text: str, min_length: int) -> str:
     # Find all matches — iterate left-to-right
     matches: list[Tuple[int, int, str]] = []  # (start, end, placeholder)
     for m in pat.finditer(text):
-        blob = m.group(0)
+        start = m.start()
+        # A JSON escape immediately before a blob can itself end in base64
+        # characters. Keep the escape intact or the placeholder breaks JSON.
+        if start and text[start - 1] == '\\' and text.startswith(('{', '[', '"')):
+            pos = start - 1
+            while pos and text[pos - 1] == '\\':
+                pos -= 1
+            if (start - pos) % 2:
+                if text[start] in 'bfnrt/':
+                    start += 1
+                elif text[start] == 'u' and re.fullmatch('[0-9a-fA-F]{4}', text[start+1:start+5]):
+                    start += 5
+        blob = text[start:m.end()]
         blob_type = _detect_type(blob)
         placeholder = _build_placeholder(blob_type, len(blob))
 
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 "base64_filter: replacing %s blob at pos %d (%d chars → placeholder)",
-                blob_type, m.start(), len(blob),
+                blob_type, start, len(blob),
             )
 
-        matches.append((m.start(), m.end(), placeholder))
+        matches.append((start, m.end(), placeholder))
 
     if not matches:
         return text

@@ -3116,6 +3116,7 @@ class AgentRuntime:
                     inject_queue=self._get_inject_queue(ctx.session_id),
                     session_db_agent_id=db_agent_id,
                     context_epoch=_turn_context_epoch,
+                    get_context_epoch=self.get_context_epoch,
                 )
         finally:
             if _sa_heartbeat:
@@ -3202,6 +3203,7 @@ class AgentRuntime:
             llm_log_path=_llm_log_path(agent['id']),
             inject_queue=self._get_inject_queue(session_id),
             context_epoch=self.get_context_epoch(session_id),
+            get_context_epoch=self.get_context_epoch,
         )
 
     def process_in_session(self, processing_agent_id: str, session_id: str,

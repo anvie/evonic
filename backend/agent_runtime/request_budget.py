@@ -16,6 +16,7 @@ from backend.agent_runtime.active_context import (
     _PRESERVE_VERBATIM_TOOLS, _collect_groups, _eligible, repair_tool_pairs, validate_tool_pairs,
 )
 from backend.llm_usage_events import estimate_context_tokens, estimate_tokens
+from backend.result_pages import reference_stub
 
 _DEFAULT_CONTEXT_WINDOW = 128000
 _PROTOCOL_OVERHEAD = 64
@@ -138,7 +139,6 @@ def _stub_old_results(messages: List[Dict[str, Any]], excess: int,
     """
     candidates = _collect_groups(messages)[:-_STUB_KEEP_RECENT_GROUPS]
     forced = next((n + 1 for n, group in enumerate(candidates) if _group_id(group) == through), 0) if through else 0
-    stub_tokens = estimate_tokens(_RESULT_STUB)
     out, saved, mark = list(messages), 0, None
     for n, group in enumerate(candidates):
         if n >= forced and saved >= excess:
@@ -149,9 +149,10 @@ def _stub_old_results(messages: List[Dict[str, Any]], excess: int,
             content = out[i].get("content")
             if not content or content == _RESULT_STUB or (isinstance(content, str) and len(content) <= len(_RESULT_STUB)):
                 continue
+            stub = reference_stub(content) or _RESULT_STUB
             if n >= forced:
-                saved += estimate_context_tokens([out[i]]) - stub_tokens
-            out[i] = {**out[i], "content": _RESULT_STUB}
+                saved += estimate_context_tokens([out[i]]) - estimate_tokens(stub)
+            out[i] = {**out[i], "content": stub}
             mark = _group_id(group)
     return (out, mark) if mark else None
 
