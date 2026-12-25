@@ -59,3 +59,43 @@ def test_credential_named_keys_still_pass_the_gate():
     # Keys alone remain a reliable indicator, whatever the value looks like.
     assert _has_secret({'authorization': 'x'}) is True
     assert _has_secret({'api_key': 'x'}) is True
+
+
+@pytest.mark.parametrize(('text', 'secret'), [
+    ('password: rahasia123', 'rahasia123'),
+    ('api_key=xyz123abc', 'xyz123abc'),
+    ('PGPASSWORD=pgS3cretValue', 'pgS3cretValue'),
+    ('Authorization: Bearer abc123', 'abc123'),
+    ('Authorization: Basic fakeABC123', 'fakeABC123'),
+    ('https://example.com/cb?token=ya29abcdef123', 'ya29abcdef123'),
+    ('password="private phrase 123"', 'phrase'),
+    ('{"api_key":"fakeABC123"}', 'fakeABC123'),
+    ('sk-abcdefghijklmnopqrst', 'abcdefghijklmnopqrst'),
+])
+def test_opt_in_decision_redaction_masks_values_without_retriggering_gate(text, secret):
+    from backend.tools.lib.decision_runtime import redact_decision_text
+
+    masked = redact_decision_text(f'tolong cek {text} sekarang')
+    assert secret not in masked
+    assert '[REDACTED]' in masked
+    assert masked.startswith('tolong cek ') and masked.endswith(' sekarang')
+    assert not _has_secret(masked)
+    assert redact_decision_text(masked) == masked
+
+
+def test_decision_redaction_preserves_ordinary_group_chatter():
+    from backend.tools.lib.decision_runtime import redact_decision_text
+
+    text = 'harga token: 5000, token: keamanan, password saya lupa'
+    assert redact_decision_text(text) == text
+
+
+def test_private_token_variable_is_masked_in_decision_copy_only():
+    from backend.tools.lib.decision_runtime import redact_decision_text
+
+    text = 'cek header "PRIVATE-TOKEN: $GITLAB_PAT" tadi'
+    assert _has_secret(text)
+    masked = redact_decision_text(text)
+    assert '$GITLAB_PAT' not in masked and '[REDACTED]' in masked
+    assert not _has_secret(masked)
+    assert masked.endswith(' tadi')

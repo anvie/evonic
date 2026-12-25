@@ -549,3 +549,78 @@ def test_long_unicode_burst_preserves_ten_context_entries_under_runtime_limit(ch
     assert len(messages) == 11
     assert all(entry['content'].startswith(str(i)) for i, entry in enumerate(messages[:-1]))
     assert messages[-1]['content'].startswith('Budi:')
+
+
+def test_redacted_group_context_reaches_provider_and_activity_once(channel, decision_model, monkeypatch):
+    import json
+    from backend.tools.lib.decision_models import (
+        DecisionFieldResult, DecisionResult, ProviderMetadata, TimingMetadata,
+    )
+    from backend.tools.lib.decision_runtime import OpenAIStructuredDecisionAdapter
+
+    monkeypatch.setattr(db, 'resolve_model_route', None)
+    channel.save_rule(False)
+    sid = db.get_or_create_session(AGENT, GROUP, channel.channel_id)
+    previous = 'Saya cek token=OldValue123'
+    db.add_chat_message(sid, 'assistant', previous, agent_id=AGENT)
+    seen = []
+
+    def respond(self, invocation):
+        seen.append(invocation.input_context)
+        return DecisionResult(invocation.profile, invocation.schema.version,
+                              (DecisionFieldResult('reply', True, 0.95),),
+                              ProviderMetadata('test', 'group'), TimingMetadata(1, 1), 1)
+
+    monkeypatch.setattr(OpenAIStructuredDecisionAdapter, 'decide', respond)
+    current = 'tolong periksa api_key=NewValue456 sekarang'
+    channel.handle_callback({**MESSAGE, 'text': current, 'quoted_text': 'secret=QuoteValue789'})
+    assert len(seen) == 1
+    assert not channel.last_group_decision.warning
+    channel.handle.assert_called_once()
+    assert channel.handle.call_args.args[2].endswith(current)
+    assert db.get_session_messages(sid, agent_id=AGENT)[0]['content'] == previous
+    events = db.list_decision_activity(filters={'profile_key': 'whatsapp.group_reply'})
+    assert len(events) == 1
+    activity = db.get_decision_activity(events[0]['id'])
+    assert activity['input_context'] == seen[0]
+    payload = json.dumps(seen[0])
+    assert payload.count('[REDACTED]') == 3
+    assert 'tolong periksa' in payload and 'sekarang' in payload
+    for value in ('OldValue123', 'NewValue456', 'QuoteValue789'):
+        assert value not in payload
+
+
+def test_buffer_masks_before_truncation_and_preserves_history(channel, buffered, caplog):
+    text = 'token=Prefix123' + 'X' * 1500 + 'Tail456'
+    for fragment in (text, 'Authorization: Bearer Other789', 'bisa cek ini?'):
+        channel.handle_callback({**MESSAGE, 'text': fragment})
+    timer, = buffered.timers.values()
+    timer.function(*timer.args)
+    buffered.decision.assert_called_once()
+    request = buffered.decision.call_args.args[0]
+    content = request.input_context['messages'][-1]['content']
+    assert content.count('[REDACTED]') == 2
+    assert 'Tail456' not in content and 'Other789' not in content
+    assert content.endswith('bisa cek ini?')
+    rows, _ = db.get_session_messages_full(timer.task.ctx.session_id, agent_id=AGENT)
+    assert rows[0]['content'].endswith(text)
+    assert 'Prefix123' not in caplog.text and 'Other789' not in caplog.text
+
+
+def test_monitor_prompts_are_not_group_dialogue(channel, decision):
+    channel.save_rule(False)
+    sid = db.get_or_create_session(AGENT, GROUP, channel.channel_id)
+    db.add_chat_message(sid, 'assistant', 'Deployment sedang berjalan.', agent_id=AGENT)
+    for tag in ('[SYSTEM/MONITOR]', '[MONITOR]'):
+        db.add_chat_message(sid, 'user', f'{tag} Monitor fired on "PRIVATE-TOKEN: $GITLAB_PAT"',
+                            agent_id=AGENT)
+    db.add_chat_message(sid, 'user', 'internal command', agent_id=AGENT, metadata={'monitor_id': 'mon-1'})
+    for i in range(8):
+        db.add_chat_message(sid, 'user', f'update {i}', agent_id=AGENT)
+    channel.handle_callback({**MESSAGE, 'text': 'sudah selesai?'})
+    decision.assert_called_once()
+    messages = decision.call_args.args[0].input_context['messages']
+    assert [row['content'] for row in messages] == [
+        'Deployment sedang berjalan.', *(f'update {i}' for i in range(8)), 'Budi: sudah selesai?',
+    ]
+    assert not channel.last_group_decision.warning

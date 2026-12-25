@@ -9,6 +9,7 @@ from backend.agent_decisions import BUILTIN_DECISION_SPECS, PROFILE_VERSION, WHA
 from backend.tools.lib.decision_models import DecisionCancellation, parse_schema
 from backend.tools.lib.decision_runtime import (
     MAX_PAYLOAD_BYTES, DecisionRuntime, DecisionRuntimeError, DecisionRuntimeErrorCode, RuntimeRequest,
+    redact_decision_text,
 )
 
 GROUP_REQUIRE_MENTION_OR_REPLY = 'group_require_mention_or_reply'
@@ -75,7 +76,9 @@ def _message(role, content):
     if role == 'user':
         content = re.sub(r'^\[WhatsApp group.*? — message from (.*?)\]', r'\1:', content, count=1)
         content = re.sub(r' \(\d+\):\n', ':\n', content, count=1)
-    content = ' '.join(content.split())
+    # Mask before clipping: otherwise the tail can expose part of a long
+    # credential after the assignment label has been cropped away.
+    content = redact_decision_text(' '.join(content.split()))
     if len(content) > 1200:
         content = content[:600] + ' … ' + content[-600:]
     return {'role': role, 'content': content}
@@ -95,6 +98,29 @@ def _fit_messages(messages):
         longest['content'] = text[:keep] + ' … ' + text[-keep:]
 
 
+def _group_history(db, agent_id, session_id, limit, before_id):
+    """The notifier stores internal prompts as user messages in the same session."""
+    history = []
+    # Backfill skipped rows, bounding work even in a monitor-heavy session.
+    for _ in range(5):
+        rows, more = db.get_session_messages_full(
+            session_id, agent_id=agent_id, limit=limit, before_id=before_id)
+        for row in reversed(rows):
+            meta = row.get('metadata') or {}
+            if row['role'] == 'user' and (
+                meta.get('monitor_id') or meta.get('monitor_state')
+                or row['content'].lstrip().startswith(('[SYSTEM/', '[SYSTEM]', '[MONITOR]'))
+            ):
+                continue
+            history.append(row)
+            if len(history) == limit:
+                break
+        if len(history) == limit or not rows or not more:
+            break
+        before_id = rows[0]['id']
+    return reversed(history)
+
+
 def decide_group_reply(db, agent, session_id, current, *, before_id=None) -> GroupReplyDecision:
     """Only a validated true starts a turn."""
     warning = configuration_warning(db)
@@ -103,9 +129,8 @@ def decide_group_reply(db, agent, session_id, current, *, before_id=None) -> Gro
     try:
         # Treat a burst as one request. Read history strictly before the
         # saved range so its fragments never appear twice in the decision.
-        history, _ = db.get_session_messages_full(
-            session_id, agent_id=agent['id'], limit=_WINDOW if len(current) > 1 else _WINDOW - 1,
-            before_id=before_id)
+        history = _group_history(db, agent['id'], session_id,
+                                 _WINDOW if len(current) > 1 else _WINDOW - 1, before_id)
         messages = []
         for row in history:
             entry = _message(row['role'], row['content'])
@@ -113,13 +138,16 @@ def decide_group_reply(db, agent, session_id, current, *, before_id=None) -> Gro
                 entry['addressed_to_assistant'] = True
             messages.append(entry)
         content = '\n'.join(_message('user', text)['content'] for text in current)
+        if len(current) > 1:
+            content = redact_decision_text(content)
         if len(content) > 8000:
             content = content[:4000] + ' … ' + content[-4000:]
         messages.append({'role': 'user', 'content': content})
         _fit_messages(messages)
+        agent_name = redact_decision_text(agent.get('name') or agent['id'])[:160]
         result = DecisionRuntime(db).invoke(RuntimeRequest(
             profile_key=WHATSAPP_GROUP_REPLY, profile_version=PROFILE_VERSION,
-            input_context={'agent_name': (agent.get('name') or agent['id'])[:160], 'messages': messages},
+            input_context={'agent_name': agent_name, 'messages': messages},
             channel='whatsapp', rate_limit_key=WHATSAPP_GROUP_REPLY,
             cancellation=DecisionCancellation(deadline_unix_ms=int(time.time() * 1000) + 3000),
         ))

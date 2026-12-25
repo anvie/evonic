@@ -1526,10 +1526,14 @@ class AgentRuntime:
             if matched:
                 return {"response": ack or '', "tool_trace": []}
 
-        _logger.info(
-            "[handle_message] agent=%s sender=%s msg_preview=%.80r",
-            agent_id, external_user_id, message,
-        )
+        # Keep WhatsApp group messages and internal monitor commands out of log previews.
+        if ((metadata or {}).get('monitor_id')
+                or (channel_id and (message or '').startswith('[WhatsApp group'))):
+            _logger.info("[handle_message] agent=%s sender=%s chars=%d",
+                         agent_id, external_user_id, len(message or ''))
+        else:
+            _logger.info("[handle_message] agent=%s sender=%s msg_preview=%.80r",
+                         agent_id, external_user_id, message)
 
         agent = db.get_agent(agent_id)
         db_agent_id = agent_id  # Default: agent's own per-agent chat DB
