@@ -2980,7 +2980,7 @@ html.dark #tab-general { --gs-line: rgb(148 163 184 / .22); --gs-surface: rgb(14
             </label>
             <span class="flex-1"></span>
             <a id="lm-export" class="px-3 py-2 border border-gray-300 rounded-md text-sm text-gray-600 hover:bg-gray-50 dark:text-gray-200 dark:hover:bg-gray-700 dark:border-gray-600" href="#">Export</a>
-            <button type="button" onclick="deleteLearnedFromModal()" class="px-3 py-2 border border-red-200 rounded-md text-sm text-red-600 hover:bg-red-50 dark:border-red-500/40 dark:text-red-300 dark:hover:bg-red-500/10">Delete</button>
+            <button type="button" onclick="deleteLearnedSkill(learnedOpenId)" class="px-3 py-2 border border-red-200 rounded-md text-sm text-red-600 hover:bg-red-50 dark:border-red-500/40 dark:text-red-300 dark:hover:bg-red-500/10">Delete</button>
         </div>
     </div>
 </div>
@@ -6050,19 +6050,21 @@ function renderLearnedList() {
     if (col && col.sort) {
         visible.sort((a, b) => String(col.sort(a) ?? '').localeCompare(String(col.sort(b) ?? '')) * learnedSort.dir || a.name.localeCompare(b.name));
     }
-    document.getElementById('learned-thead').innerHTML = tblHeaderHtml(LEARNED_COLUMNS, learnedSort, 'setLearnedSort');
+    document.getElementById('learned-thead').innerHTML = tblHeaderHtml(LEARNED_COLUMNS, learnedSort, 'setLearnedSort')
+        + '<th class="tbl-th tbl-th-toggle">Actions</th>';
 
     body.innerHTML = visible.map(r => {
-        const id = escapeHtml(r.id), st = learnedState(r);
+        const id = escapeHtml(r.id).replace(/"/g, '&quot;'), st = learnedState(r);
+        const name = escapeHtml(r.name).replace(/"/g, '&quot;');
         const toggle = r.error
             ? `<span class="tbl-dash" title="Fix the skill files before it can be enabled">—</span>`
             : `<label class="relative inline-block cursor-pointer" title="${r.enabled ? 'Disable' : 'Enable'}" onclick="event.stopPropagation()">
-                   <input type="checkbox" ${r.enabled ? 'checked' : ''} onchange="toggleLearnedSkill('${id}', this.checked)" class="sr-only peer" aria-label="Toggle ${escapeHtml(r.name)}">
+                   <input type="checkbox" ${r.enabled ? 'checked' : ''} onchange="toggleLearnedSkill(this.closest('tr').dataset.skillId, this.checked)" class="sr-only peer" aria-label="Toggle ${name}">
                    <span class="dyn-toggle"></span>
                </label>`;
         const desc = r.error || r.description || r.brief || '';
-        return `<tr class="tool-row learned-row ${r.enabled || r.error ? '' : 'is-off'}" tabindex="0" role="button" aria-label="View ${escapeHtml(r.name)}"
-                    onclick="openLearnedModal('${id}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openLearnedModal('${id}')}">
+        return `<tr class="tool-row learned-row ${r.enabled || r.error ? '' : 'is-off'}" data-skill-id="${id}" tabindex="0" role="button" aria-label="View ${name}"
+                    onclick="openLearnedModal(this.dataset.skillId)" onkeydown="if(event.target===this && (event.key==='Enter'||event.key===' ')){event.preventDefault();openLearnedModal(this.dataset.skillId)}">
             <td class="px-3 py-2.5 align-middle">${toggle}</td>
             <td class="px-3 py-2.5 align-middle font-medium whitespace-nowrap tool-name">${tblNameCell(r, 'skill', false)}</td>
             <td class="px-3 py-2.5 align-middle font-mono text-xs whitespace-nowrap tool-id learned-dim">${hlq(r.id)}</td>
@@ -6070,6 +6072,10 @@ function renderLearnedList() {
             <td class="px-3 py-2.5 align-middle text-xs whitespace-nowrap tbl-src learned-dim" title="${escapeHtml(new Date((r.updated_at || 0) * 1000).toLocaleString())}">${_relTime(r.updated_at)}</td>
             <td class="px-3 py-2.5 align-middle"><span class="tool-badge ${LEARNED_STATE_META[st]}">${st}</span></td>
             <td class="px-3 py-2.5 align-middle text-xs ${r.error ? 'text-red-500' : 'text-gray-500 dark:text-gray-400'} tools-desc-col learned-dim">${hlq(desc)}</td>
+            <td class="px-3 py-2.5 align-middle">
+                <button type="button" class="px-3 py-2 rounded-md text-xs font-medium text-red-600 hover:bg-red-50 dark:text-red-300 dark:hover:bg-red-500/10"
+                        aria-label="Delete ${name}" onclick="event.stopPropagation(); deleteLearnedSkill(this.closest('tr').dataset.skillId)">Delete</button>
+            </td>
         </tr>`;
     }).join('');
 
@@ -6200,17 +6206,28 @@ async function toggleLearnedFromModal() {
     syncLearnedModalHeader();
 }
 
-async function deleteLearnedFromModal() {
-    const id = learnedOpenId;
+async function deleteLearnedSkill(id) {
+    const epoch = window._agentEpoch;
     const r = learnedSkills.find(s => s.id === id);
     if (!r) return;
     if (!await showConfirm({title: 'Delete Learned Skill', message: `Delete "${r.name}"? The agent loses this skill and its files. This cannot be undone. Export it first if you may want it back.`, confirmText: 'Delete'})) return;
-    const res = await fetch(`/api/agents/${AGENT_ID}/learned-skills/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    const data = await res.json();
-    if (data.error) { showToast(data.error, 'error'); return; }
-    closeLearnedModal();
+    if (epoch !== window._agentEpoch) return;
+    try {
+        const res = await fetch(`/api/agents/${AGENT_ID}/learned-skills/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        const data = await res.json();
+        if (epoch !== window._agentEpoch) return;
+        if (!res.ok || !data.success) {
+            showToast(data.error || 'Failed to delete learned skill', 'error');
+            return;
+        }
+    } catch {
+        if (epoch === window._agentEpoch) showToast('Failed to delete learned skill', 'error');
+        return;
+    }
+    if (learnedOpenId === id) closeLearnedModal();
+    learnedSkills = learnedSkills.filter(s => s.id !== id);
+    renderLearnedList();
     showToast(`Deleted "${r.name}"`, 'success');
-    loadLearnedSkills();
 }
 
 async function importLearnedSkill(input) {
@@ -11458,6 +11475,9 @@ window.softSwitchAgent = async function (newId, opts = {}) {
     updateBusyBadge(false); // cleared now; the new chat stream snapshot restores it
     const gearDd = document.getElementById('gear-dropdown');
     if (gearDd) gearDd.classList.add('hidden');
+    if (learnedOpenId !== null) closeLearnedModal();
+    learnedSkills = [];
+    renderLearnedList();
     if (_qrPollInterval) closeQRModal();
     if (_cdPollInterval) closeChannelDetail();
 
