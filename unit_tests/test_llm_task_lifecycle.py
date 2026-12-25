@@ -1,7 +1,10 @@
 """Integration coverage for automatic AgentState task lifecycle enforcement."""
 
 import threading
+
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from backend.agent_runtime import llm_loop
 from backend.agent_state import AgentState
@@ -28,13 +31,13 @@ def _final_response(content):
     }
 
 
-def _run_loop(state, responses, tool_names, real_exec=None):
+def _run_loop(state, responses, tool_names, real_exec=None, *, users=None, intermediate=False):
     """Drive run_tool_loop with a fake LLM; returns (result, client)."""
     agent = {
         "id": "task-lifecycle-test-agent",
         "name": "Test",
         "model": None,
-        "send_intermediate_responses": False,
+        "send_intermediate_responses": intermediate,
         "summarize_threshold": 0,
     }
     context = {"user_id": "user", "channel_id": "channel", "is_super": False,
@@ -58,12 +61,12 @@ def _run_loop(state, responses, tool_names, real_exec=None):
          patch.object(llm_loop, "tool_registry", registry), \
          patch.object(llm_loop, "LLMClient", return_value=client), \
          patch.object(llm_loop, "llm_client", client), \
-         patch.object(event_stream, "emit"):
+         patch.object(event_stream, "emit") as emit:
         result, _, _ = llm_loop.run_tool_loop(
             agent=agent,
             agent_context=context,
             messages=[{"role": "system", "content": "system"},
-                      {"role": "user", "content": "implement"}],
+                      *[{"role": "user", "content": text} for text in (users or ["implement"])]],
             tools=[{"type": "function", "function": {"name": name}}
                    for name in tool_names],
             session_id="task-lifecycle-test-session",
@@ -73,6 +76,8 @@ def _run_loop(state, responses, tool_names, real_exec=None):
             session_skill_tools={},
             llm_log_path=None,
         )
+    client.emitted = emit.call_args_list
+    client.database = database
     return result, client
 
 
@@ -432,3 +437,126 @@ def test_progress_nudge_skipped_when_update_tasks_unavailable():
     _, client = _run_loop(
         _open_task_state(), _reads(n) + [_final_response("ok")], ["read_file"])
     assert _nudge_count(client) == 0
+
+
+_BANNER_USERS = [
+    '[Attached: first.jpg (image/jpeg, 32 KB) id=101 path=first.jpg]',
+    '[Attached: second.jpg (image/jpeg, 64 KB) id=102 path=second.jpg]',
+    'Buat banner Selamat Hari Sains dari DEMO, pakai foto ini.',
+    'Teks pada desain belum lengkap. Gunakan foto asli tanpa mengubah wajah.',
+]
+_PROMISED_REVISION = """Saya akan menyesuaikan desain:
+
+- Pertahankan foto yang dipilih.
+- Tampilkan ucapan Selamat Hari Sains dan nama DEMO.
+
+Mohon tunggu, saya tata kembali posternya."""
+
+
+@pytest.mark.parametrize('intermediate', [True, False])
+def test_banner_revision_no_promise_or_unverified_draft(intermediate):
+    state = AgentState(mode='execute')
+    state.update_tasks('set', tasks=['Susun ulang banner final'])
+    state.update_tasks('in_progress', task_id=1)
+    calls = []
+    def execute(name, args):
+        calls.append(name)
+        return {'result': 'ok'}
+    result, client = _run_loop(state, [
+        _tool_response('generate_image', 'invented', '{"prompt":"portrait, no writing"}'),
+        _tool_response('send_file', 'draft', '{"file_path":"portrait.jpg"}'),
+        _tool_response('write_file', 'svg'),
+        _tool_response('update_tasks', 'task'),
+        _final_response(_PROMISED_REVISION),
+        _tool_response('update_tasks', 'again'),
+        _final_response(_PROMISED_REVISION),
+    ], ['update_tasks', 'generate_image', 'send_file', 'write_file'], execute,
+        users=_BANNER_USERS, intermediate=intermediate)
+    assert calls == ['write_file', 'update_tasks', 'update_tasks']
+    assert result == 'Foto mana yang ingin digunakan untuk banner?'
+    assert state.tasks[0]['status'] == 'in_progress'
+    assert client.chat_completion.call_count == 7
+    assert 'Mohon tunggu' not in str(client.database.add_chat_message.call_args_list)
+    assert [c.args[1]['content'] for c in client.emitted
+            if c.args[0] == 'llm_response_chunk' and c.args[1]['is_final']] == [result]
+
+
+def test_banner_revision_confirmed_photo_retries_and_sends_once():
+    state = AgentState(mode='execute')
+    delivered = []
+    def execute(name, args):
+        if name == 'generate_image':
+            return dict(provider='local-layout', original_attachment_id=102,
+                        headline='Selamat Hari Sains', organization='DEMO',
+                        artifacts=[dict(filename='new.png')])
+        if name == 'send_file':
+            delivered.append(args['file_path'])
+            return {'result': 'File sent successfully'}
+        return {'result': 'ok'}
+    send = '{"file_path":"/_self/artifacts/new.png"}'
+    result, _ = _run_loop(state, [
+        _final_response(_PROMISED_REVISION),
+        _tool_response('generate_image', 'local', '{"original_attachment_id":102,"prompt":"Selamat Hari Sains","organization":"DEMO"}'),
+        _tool_response('send_file', 'send', send),
+        _tool_response('send_file', 'duplicate', send),
+        _final_response('Sudah terkirim.'),
+    ], ['generate_image', 'send_file'], execute, users=_BANNER_USERS + ['Gunakan foto kedua'])
+    assert result == 'Sudah terkirim.'
+    assert delivered == ['/_self/artifacts/new.png']
+
+
+def test_unwatched_job_is_not_delivery(monkeypatch):
+    from backend.agent_runtime.turn_completion import TurnCompletion
+    from types import SimpleNamespace
+    guard = TurnCompletion([dict(role='user', content='Tolong proses')])
+    guard.observe('bash', {}, {'background_job': {'job_id': 'job1'}})
+    assert guard.check('Mohon tunggu', 'a', 's')[0] == 'retry'
+    guard.observe('monitor', {}, {'monitor_id': 'm1'})
+    monkeypatch.setattr('backend.agent_runtime.monitors.monitored_targets',
+                        lambda *a: [dict(job_id='job1', monitor_id='m1')])
+    monkeypatch.setattr('backend.agent_runtime.background_jobs.background_jobs.running_for_session',
+                        lambda s: [SimpleNamespace(job_id='job1')])
+    assert guard.check('Mohon tunggu', 'a', 's') is None
+
+
+@pytest.mark.parametrize('reply', ['Foto mana yang dipilih?', 'Saya tidak bisa membuka foto.'])
+def test_banner_clarification_or_blocker(reply):
+    result, client = _run_loop(AgentState(mode='execute'), [_final_response(reply)],
+                               ['send_file'], users=_BANNER_USERS)
+    assert result == reply
+    assert client.chat_completion.call_count == 1
+
+
+def test_quoted_photo_and_failed_delivery_require_confirmation():
+    from backend.agent_runtime.turn_completion import TurnCompletion
+    users = _BANNER_USERS[:2] + ['[Replying to — quoted image; filename: "second.jpg"]\n' + _BANNER_USERS[2]]
+    guard = TurnCompletion([dict(role='user', content=text) for text in users])
+    args = dict(original_attachment_id=102, prompt='Selamat Hari Sains', organization='DEMO')
+    assert guard.block('generate_image', dict(args, original_attachment_id=101))
+    assert guard.block('generate_image', dict(args, prompt='portrait'))
+    assert guard.block('generate_image', dict(args, organization='unknown'))
+    assert not guard.block('generate_image', args)
+    guard.observe('generate_image', args, dict(provider='local-layout', original_attachment_id=102,
+                  headline=args['prompt'], organization='DEMO', artifacts=[dict(filename='b.png')]))
+    guard.observe('send_file', {'file_path': guard.artifact}, {'error': 'channel unavailable'})
+    assert guard.check('Sudah terkirim.', 'a', 's')[0] == 'retry'
+    action, message = guard.check('Sudah terkirim.', 'a', 's')
+    assert action == 'stop' and 'belum terkonfirmasi' in message
+
+
+def test_plan_and_creative_requests_do_not_force_local_banner():
+    from backend.agent_runtime.turn_completion import TurnCompletion
+    plan = TurnCompletion([dict(role='user', content='Buat rencana banner pakai foto ini')])
+    assert plan.check('Saya akan buat desain.', 'a', 's') is None
+    creative = TurnCompletion([dict(role='user', content='Buat poster pakai foto ini sebagai referensi')])
+    assert not creative.block('generate_image', dict(reference_image_ids=[102]))
+
+
+def test_promise_recovery_outside_image_tasks():
+    result, client = _run_loop(AgentState(mode='execute'), [
+        _final_response('Mohon tunggu, saya proses.'),
+        _tool_response('write_file', 'work'),
+        _final_response('Selesai.'),
+    ], ['write_file'])
+    assert result == 'Selesai.'
+    assert client.chat_completion.call_count == 3
