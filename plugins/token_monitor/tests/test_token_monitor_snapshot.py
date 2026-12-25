@@ -73,3 +73,21 @@ def test_snapshot_route_forces_daily_series_for_30_days(monkeypatch, tmp_path):
     body = response.get_json()
     assert body["bucket"] == "day"
     assert body["totals"]["billable_input_tokens"] == 60
+
+
+def test_cache_rates_exclude_unknown_estimated_and_invalid_counts(tmp_path):
+    db = UsageDB(str(tmp_path / "usage.db"))
+    _record(db)
+    assert db.snapshot()["totals"]["cache_token_hit_rate"] is None
+    for prompt, cached, estimated in [(100, 50, False), (300, 0, False),
+                                      (300, 400, False), (300, 10, True)]:
+        db.record(source="agent_turn", agent_id=None, agent_name=None, session_id=None,
+                  model="test", prompt_tokens=prompt, completion_tokens=1,
+                  total_tokens=prompt + 1, cached_tokens=cached, estimated=estimated,
+                  cache_read_available=True, cache_creation_tokens=10)
+    totals = db.snapshot()["totals"]
+    assert totals["cache_observed_calls"] == 2
+    assert totals["cache_request_hit_rate"] == 0.5
+    assert totals["cache_token_hit_rate"] == 0.125
+    assert totals["uncached_input_tokens"] == 350
+    assert totals["cache_creation_tokens"] == 20

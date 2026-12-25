@@ -455,19 +455,9 @@ class AgentChatDB:
             row = conn.execute(
                 "SELECT content FROM agent_state WHERE session_id = ?",
                 (self._AGENT_STATE_KEY,)).fetchone()
-            if row:
-                return row[0]
-            # One-time migration: promote the latest per-session state to global key
-            row = conn.execute(
-                "SELECT content FROM agent_state WHERE session_id != ? ORDER BY updated_at DESC LIMIT 1",
-                (self._AGENT_STATE_KEY,)).fetchone()
-            if row:
-                conn.execute(
-                    "INSERT OR REPLACE INTO agent_state (session_id, content, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
-                    (self._AGENT_STATE_KEY, row[0]))
-                conn.commit()
-                return row[0]
-        return None
+            # A legacy session row is private to that exact session. Never
+            # promote the most recent conversation to an agent-wide default.
+            return row[0] if row else None
 
     # -- Per-session state --
 
@@ -480,49 +470,21 @@ class AgentChatDB:
             conn.commit()
 
     def get_session_state(self, session_id: str) -> Optional[str]:
-        """Get session-level state for a specific session_id.
-
-        If no session_state exists yet, performs one-time migration from the
-        global agent_state (__agent__): copies mode/tasks/plan_file/states/auto_trivial
-        to session_state.
-        """
-        if not os.path.exists(self.db_path):
-            return None  # DB removed (e.g. destroyed ephemeral sub-agent)
+        """Read this session only, including pre-split rows with proven ownership."""
+        if not os.path.exists(self.db_path) or not session_id or session_id == self._AGENT_STATE_KEY:
+            return None
         with self._connect() as conn:
-            # Try session-specific state first
             row = conn.execute(
                 "SELECT content FROM session_state WHERE session_id = ?",
                 (session_id,)).fetchone()
             if row:
                 return row[0]
-
-            # One-time migration: copy per-session fields from global agent_state
-            row = conn.execute(
+            # A write will naturally persist the updated value in session_state.
+            # A global row may hold another session's plan or approval.
+            legacy = conn.execute(
                 "SELECT content FROM agent_state WHERE session_id = ?",
-                (self._AGENT_STATE_KEY,)).fetchone()
-            if row:
-                try:
-                    import json
-                    data = json.loads(row[0])
-                    # Extract only per-session fields
-                    session_data = {
-                        'mode': data.get('mode', 'plan'),
-                        'tasks': data.get('tasks', []),
-                        'next_task_id': data.get('next_task_id', 1),
-                        'plan_file': data.get('plan_file'),
-                        'states': data.get('states', {}),
-                        'auto_trivial': data.get('auto_trivial', False),
-                    }
-                    session_content = json.dumps(session_data)
-                    # Save to session_state
-                    conn.execute(
-                        "INSERT OR REPLACE INTO session_state (session_id, content, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
-                        (session_id, session_content))
-                    conn.commit()
-                    return session_content
-                except (json.JSONDecodeError, TypeError):
-                    pass
-        return None
+                (session_id,)).fetchone()
+            return legacy[0] if legacy else None
 
     # -- Tools lent to one session --
 
@@ -601,7 +563,8 @@ class AgentChatDB:
             cursor.execute("DELETE FROM chat_summaries WHERE session_id = ?", (session_id,))
             cursor.execute("DELETE FROM session_state WHERE session_id = ?", (session_id,))
             cursor.execute("DELETE FROM session_tool_grants WHERE session_id = ?", (session_id,))
-            # Do NOT delete agent_state — it is global per-agent, not per-session
+            cursor.execute("DELETE FROM agent_state WHERE session_id = ? AND session_id != ?",
+                           (session_id, self._AGENT_STATE_KEY))
             conn.commit()
 
     def clear_all(self):
@@ -611,6 +574,8 @@ class AgentChatDB:
             cursor.execute("DELETE FROM chat_messages")
             cursor.execute("DELETE FROM chat_summaries")
             cursor.execute("DELETE FROM session_tool_grants")
+            cursor.execute("DELETE FROM session_state")
+            cursor.execute("DELETE FROM agent_state WHERE session_id != ?", (self._AGENT_STATE_KEY,))
             cursor.execute("DELETE FROM chat_sessions")
             conn.commit()
 

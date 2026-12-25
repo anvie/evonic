@@ -161,3 +161,35 @@ def test_offline_benchmark_is_deterministic_and_covers_required_shapes():
         "simple_turn", "multi_tool_loop", "long_tool_outputs", "loaded_skill",
         "retry_same_payload", "fallback_same_payload", "compacted_long_loop",
     } <= names
+
+
+def test_tool_payload_replay_preserves_strings_and_noncanonical_data():
+    import json
+    from backend.tool_payload import compact_tool_json
+    from backend.normalizer import normalize_llm_text
+    from scripts.audit_inference import replay_tool
+
+    data = {"text": 'say "a, b: c" café', "array": [True, None, {"n": -1.25}]}
+    raw = json.dumps(data)
+    compact = compact_tool_json(raw)
+    assert len(compact) < len(raw)
+    assert json.loads(compact) == data
+    assert replay_tool(normalize_llm_text(raw), compact_tool_json) == normalize_llm_text(compact)
+    for other in ('{"k": 1, "k": 2}', '{"n": 1.00}', '{"broken": ', 'a, b: c', compact):
+        assert compact_tool_json(other) == other
+
+
+def test_auto_clock_follows_stable_sections_without_moving_inline_vars(monkeypatch):
+    monkeypatch.setattr(context, "_build_portal_info", lambda _: [])
+    monkeypatch.setattr(context, "_system_prompt_cache", {})
+    agent = {"id": "audit-clock", "inject_datetime": True, "sandbox_enabled": True,
+             "artifacts_enabled": True, "builtin_tools_enabled": False}
+    monkeypatch.setattr(context, "_build_static_prompt", lambda _: "stable")
+    prompt = context.build_system_prompt(agent)
+    assert prompt.index("## Artifacts Directory") < prompt.index("Current date/time:")
+    assert prompt.endswith("(WIB/UTC+7)")
+    context._system_prompt_cache.clear()
+    monkeypatch.setattr(context, "_build_static_prompt", lambda _: "inline {{time}} here")
+    inline = context.build_system_prompt(agent)
+    assert inline.startswith("inline ") and " here" in inline
+    assert "Current date/time:" not in inline and "{{time}}" not in inline

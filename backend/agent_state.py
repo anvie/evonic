@@ -725,7 +725,10 @@ class AgentState:
         if self.states:
             lines.append("")
             lines.append("### Active States")
-            for ns, slot in self.states.items():
+            # Plugin registration and DB restore order may differ. Only order
+            # namespace labels for display, never tasks, payloads or guard checks.
+            for ns in sorted(self.states, key=str):
+                slot = self.states[ns]
                 state_label = slot.get("state", "unknown")
                 detail = f"**{ns}**: `{state_label}`"
                 allowed = slot.get("allowed_tools")

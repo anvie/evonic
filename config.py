@@ -350,6 +350,9 @@ AGENT_STREAM_THINKING = _get_env_bool("AGENT_STREAM_THINKING", True)
 AGENT_PARALLEL_TOOL_WAIT_TIMEOUT = _get_env_int(
     "AGENT_PARALLEL_TOOL_WAIT_TIMEOUT", 300, min_val=1, max_val=3600)
 
+# Keep a stable core and expose infrequent tools through turn-local discovery.
+SELECTIVE_TOOL_EXPOSURE = _get_env_bool("SELECTIVE_TOOL_EXPOSURE", True)
+
 # Same-turn context projection. Enforced mode sends the validated bounded payload;
 # shadow mode emits attribution while sending canonical messages, and off disables
 # compaction. Projection failures always fail open to canonical messages.

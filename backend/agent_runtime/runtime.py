@@ -2388,18 +2388,26 @@ class AgentRuntime:
             _prefetch = self._prefetcher.try_get(
                 ctx.session_id, summary_watermark=summary_watermark,
                 context_epoch=_turn_context_epoch)
-        if _prefetch and _prefetch.agent_id == agent_id:
+        _clock_blocks = []
+        if _prefetch and _prefetch.matches_turn(ctx, agent, db_agent_id):
             system_prompt = _prefetch.system_prompt
             tools = _prefetch.tools
             # Use prefetched messages as the base, then append fresh user message below
-            messages = _prefetch.messages
-            # Skip the heavy build phase — tools and system_prompt are already ready
+            messages = list(_prefetch.messages)
+            if agent.get('inject_datetime'):
+                # Both inline templates and the automatic clock must reflect
+                # this turn, never the time of background prefetch.
+                system_prompt = _ctx.build_system_prompt(agent, clock_blocks=_clock_blocks)
+                messages[0] = {"role": "system", "content": system_prompt}
+            # The tools and history have already been built.
             _tools_prebuilt = tools
             _agent_ctx_prebuilt = _prefetch.agent_context
             _used_prefetch = True
             _logger.debug("Turn prefetch HIT for session %s — skipping context build", ctx.session_id)
         else:
-            system_prompt = _ctx.build_system_prompt(agent, injected_system_vars=agent.get('injected_system_vars'))
+            system_prompt = _ctx.build_system_prompt(
+                agent, injected_system_vars=agent.get('injected_system_vars'),
+                clock_blocks=_clock_blocks)
             tools = _ctx.build_tools(agent, channel_id=ctx.channel_id,
                                      session_id=ctx.session_id)
             _used_prefetch = False
@@ -2644,18 +2652,11 @@ class AgentRuntime:
                 if chan_instr:
                     messages.insert(1, {"role": "system", "content": chan_instr})
 
-        # Inject trusted channel sender identity for eligible human-facing sessions.
-        # Skip if already present (e.g. via prefetcher) to avoid duplicate blocks.
-        _already_injected = any(
-            "## Current User" in (m.get("content") or "")
-            for m in messages[:6]
-        )
-        if not _already_injected:
-            user_id_ctx = _ctx.build_user_identity_context(
-                ctx.channel_id, ctx.external_user_id,
-            )
-            if user_id_ctx:
-                messages.insert(1, {"role": "system", "content": user_id_ctx})
+        # Render once on both paths. A heading inside user-controlled history
+        # must never suppress the trusted channel sender identity.
+        user_id_ctx = _ctx.build_user_identity_context(ctx.channel_id, ctx.external_user_id)
+        if user_id_ctx:
+            messages.insert(1, {"role": "system", "content": user_id_ctx})
 
         # Build tool definitions (use prefetched if available)
         if _used_prefetch:
@@ -2663,8 +2664,7 @@ class AgentRuntime:
             assigned_tool_ids = list(_agent_ctx_prebuilt.get('assigned_tool_ids', []))
             agent_context = dict(_agent_ctx_prebuilt)  # shallow copy to allow mutations
         else:
-            tools = _ctx.build_tools(agent, channel_id=ctx.channel_id)
-
+            # Reuse the session-scoped tool list built above, including plugin suppression.
             # Build agent context for tool backends. Explorers use their own
             # configured tool set; everyone else resolves through sim_spec so
             # this allowlist matches what build_tools() exposed to the model.
@@ -2821,6 +2821,8 @@ class AgentRuntime:
                 'enable_cmp': bool(agent.get('enable_cmp')) and bool(agent.get('enable_agent_state')),
                 'workplace_switch_enabled': bool(agent.get('workplace_switch_enabled')),
             }
+        if _clock_blocks:
+            agent_context['_turn_clock'] = _clock_blocks[0]
         _last_user = chatlog.get_last_entry(types=frozenset({'user'}))
         assigned_tool_ids, tools = _apply_restart_origin_guard(
             agent_context, assigned_tool_ids, tools,
@@ -3280,32 +3282,12 @@ class AgentRuntime:
         return entry
 
     def _restore_agent_state(self, agent_id: str, session_id: str = None) -> Optional['AgentState']:
-        """Restore agent state, merging per-session and global fields.
-
-        When session_id is provided:
-          - Per-session fields (mode/tasks/plan_file/states/auto_trivial) come from session_state.
-          - Global fields come from agent_state (__agent__).
-          - They are merged into a single AgentState object.
-
-        When session_id is None:
-          - Only global fields are loaded from agent_state.
-        """
-        import json as _json
-
-        agent_content = db.get_agent_state(agent_id=agent_id)
-        agent_data = _json.loads(agent_content) if agent_content else {}
-
-        if session_id:
-            session_content = db.get_session_state(session_id, agent_id=agent_id)
-            session_data = _json.loads(session_content) if session_content else {}
-            # Merge: session fields override global defaults.
-            merged = {**agent_data, **session_data}
-        else:
-            merged = agent_data
-
-        if merged:
-            return AgentState.deserialize(_json.dumps(merged))
-        return None
+        """Restore only session-owned state for chat. Model fallback is resolved separately."""
+        raw = (db.get_session_state(session_id, agent_id=agent_id)
+               if session_id is not None else db.get_agent_state(agent_id=agent_id))
+        if not raw:
+            return None
+        return AgentState.deserialize(raw) if json.loads(raw) else None
 
     _APPROVAL_RE = re.compile(
         r'\b(lanjut|ok|oke|approved|approve|setuju|go ahead|proceed|execute|'

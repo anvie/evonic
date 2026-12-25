@@ -101,6 +101,8 @@ def test_codex_chat_completion_propagates_usage():
         completion_tokens=56,
         total_tokens=1290,
         cached_tokens=0,
+        cache_read_available=False,
+        tools=None,
         reasoning_tokens=0,
         usage_details_available=False,
         duration_ms=result['duration_ms'],

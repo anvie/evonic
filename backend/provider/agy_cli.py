@@ -493,7 +493,8 @@ def send_request(
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "total_tokens": prompt_tokens + completion_tokens,
-                "prompt_tokens_details": {"cached_tokens": cached},
+                "prompt_tokens_details": (
+                    {"cached_tokens": cached} if usage.get("cache_read_tokens") is not None else {}),
             },
         },
         "duration_ms": int((time.time() - start) * 1000),

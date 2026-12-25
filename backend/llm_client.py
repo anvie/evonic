@@ -1084,6 +1084,8 @@ class LLMClient:
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
             cached_tokens=cached_tokens,
+            cache_read_available=prompt_details.get("cached_tokens") is not None,
+            tools=tools,
             reasoning_tokens=reasoning_tokens,
             usage_details_available=usage_details_available,
             duration_ms=duration_ms,
@@ -1142,6 +1144,7 @@ class LLMClient:
         log_api_call(messages, response_text, duration_ms, log_file=log_file)
 
         usage = response["usage"]
+        prompt_details = usage.get("prompt_tokens_details") or {}
         from backend.llm_usage_events import record_llm_usage
         record_llm_usage(
             model=self.model,
@@ -1149,9 +1152,12 @@ class LLMClient:
             prompt_tokens=usage["prompt_tokens"],
             completion_tokens=usage["completion_tokens"],
             total_tokens=usage["total_tokens"],
-            cached_tokens=usage["prompt_tokens_details"]["cached_tokens"],
+            cached_tokens=prompt_details.get("cached_tokens", 0),
+            cache_read_available=prompt_details.get("cached_tokens") is not None,
+            cache_creation_tokens=prompt_details.get("cache_creation_tokens"),
+            tools=tools,
             reasoning_tokens=0,
-            usage_details_available=True,
+            usage_details_available=bool(prompt_details),
             duration_ms=duration_ms,
             messages=messages,
             response_text=response_text,
@@ -1812,9 +1818,9 @@ class LLMClient:
                         transformed_message["tool_calls"] = tool_calls_list
 
                     # Map usage from Anthropic to OpenAI field names
-                    anthropic_input = anthropic_usage.get("input_tokens", 0)
+                    from backend.llm_usage_events import anthropic_prompt_usage
+                    anthropic_input, anthropic_details = anthropic_prompt_usage(anthropic_usage)
                     anthropic_output = anthropic_usage.get("output_tokens", 0)
-                    anthropic_cached = anthropic_usage.get("cache_read_input_tokens", 0) or 0
                     result = {
                         "choices": [
                             {
@@ -1826,9 +1832,7 @@ class LLMClient:
                             "prompt_tokens": anthropic_input,
                             "completion_tokens": anthropic_output,
                             "total_tokens": anthropic_input + anthropic_output,
-                            "prompt_tokens_details": {
-                                "cached_tokens": anthropic_cached,
-                            },
+                            "prompt_tokens_details": anthropic_details,
                         },
                     }
 
@@ -1915,9 +1919,13 @@ class LLMClient:
                 )
                 prompt_details = usage.get("prompt_tokens_details") or {}
                 completion_details = usage.get("completion_tokens_details") or {}
-                cached_tokens = prompt_details.get("cached_tokens", 0) or 0
+                # DeepSeek may report only its top-level hit count. Never add
+                # it to the OpenAI-compatible count when both are present.
+                cached_tokens = prompt_details.get("cached_tokens")
+                if cached_tokens is None:
+                    cached_tokens = usage.get("prompt_cache_hit_tokens")
                 reasoning_tokens = completion_details.get("reasoning_tokens", 0) or 0
-                usage_details_available = bool(prompt_details or completion_details)
+                usage_details_available = bool(prompt_details or completion_details or cached_tokens is not None)
 
                 response_text = ""
                 thinking_text = ""
@@ -1949,7 +1957,10 @@ class LLMClient:
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
                     total_tokens=total_tokens,
-                    cached_tokens=cached_tokens,
+                    cached_tokens=cached_tokens or 0,
+                    cache_read_available=cached_tokens is not None,
+                    cache_creation_tokens=prompt_details.get("cache_creation_tokens"),
+                    tools=tools,
                     reasoning_tokens=reasoning_tokens,
                     usage_details_available=usage_details_available,
                     duration_ms=duration_ms,

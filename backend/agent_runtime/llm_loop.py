@@ -25,6 +25,9 @@ from typing import Dict, Any, List, Optional
 
 from config import AGENT_PARALLEL_TOOL_WAIT_TIMEOUT
 from backend.reasoning_effort import resolve_reasoning_effort
+from backend.tool_payload import compact_tool_json
+from backend.turn_prefix import with_turn_prefix
+from backend.tool_exposure import ToolExposure
 
 _logger = logging.getLogger(__name__)
 
@@ -421,7 +424,8 @@ def _persist_agent_state_split(ms, agent_id, session_id, db_agent_id=None):
 
     # Per-session: merge with existing so extra keys set by other components
     # (e.g. active_workspace) are preserved.
-    existing_session_raw = db.get_session_state(session_id, agent_id=agent_id)
+    owner = db_agent_id or agent_id
+    existing_session_raw = db.get_session_state(session_id, agent_id=owner)
     try:
         session_data = json.loads(existing_session_raw) if existing_session_raw else {}
     except (ValueError, TypeError):
@@ -437,7 +441,7 @@ def _persist_agent_state_split(ms, agent_id, session_id, db_agent_id=None):
         'auto_trivial': data.get('auto_trivial', False),
         'cmp': data.get('cmp'),
     })
-    db.upsert_session_state(session_id, json.dumps(session_data), agent_id=agent_id)
+    db.upsert_session_state(session_id, json.dumps(session_data), agent_id=owner)
 
 
 def _persist_context_usage(session_id, agent_id, usage):
@@ -466,6 +470,7 @@ from config import (AGENT_MAX_TOOL_ITERATIONS as MAX_TOOL_ITERATIONS,
                     AGENT_MAX_TOOL_RESULT_CHARS as MAX_TOOL_RESULT_CHARS,
                     AGENT_TIMEOUT_RETRIES as MAX_TIMEOUT_RETRIES,
                     ACTIVE_CONTEXT_MODE,
+                    SELECTIVE_TOOL_EXPOSURE,
                     ACTIVE_CONTEXT_SOFT_TOKENS,
                     ACTIVE_CONTEXT_CAPACITY_PERCENT,
                     ACTIVE_CONTEXT_RECENT_GROUPS,
@@ -690,6 +695,15 @@ def run_tool_loop(agent: Dict[str, Any],
     external_user_id = agent_context.get('user_id')
     channel_id = agent_context.get('channel_id')
 
+    # Apply identical formatting to restored history and fresh tool results.
+    # Replace entries without modifying shared chatlog/prefetch dictionaries.
+    for index, msg in enumerate(messages):
+        if msg.get("role") == "tool":
+            content = msg.get("content")
+            compact = compact_tool_json(content)
+            if compact is not content:
+                messages[index] = {**msg, "content": compact}
+
     chatlog = chatlog_manager.get(db_agent_id, session_id)
     # Ordinal of THIS turn (1-based): count prior completed turns before appending
     # turn_begin for this one. Used for byte-exact LLM-call archiving and the
@@ -720,6 +734,8 @@ def run_tool_loop(agent: Dict[str, Any],
 
     def _is_mutating_tool(tool_name: str) -> bool:
         """Return whether a tool represents implementation work."""
+        if _exposure and tool_name == _exposure.loader_name:
+            return False
         return tool_name not in _READ_ONLY_TOOLS and tool_name not in {
             'set_mode', 'save_plan', 'update_tasks', 'state',
             'switch_path', 'new_path',
@@ -830,7 +846,11 @@ def run_tool_loop(agent: Dict[str, Any],
     else:
         _builtin_chain = []
 
+    _exposure = None
+
     def builtin_exec(fn_name, args):
+        if _exposure and fn_name == _exposure.loader_name:
+            return _exposure.load()
         for _exec in _builtin_chain:
             result = _exec(fn_name, args)
             if result is not None:
@@ -880,8 +900,6 @@ def run_tool_loop(agent: Dict[str, Any],
 
     # Restore persisted skill state for this session (survives across turns until unload or clear)
     _skill_system_mds: dict = dict(session_skill_mds.get(session_id, {}))
-    # Track which skill SYSTEM.md have been fully injected this loop (for compact receipts)
-    _injected_skills: set = set()
     _loaded_lazy_skills: dict = {
         sk_id: [td.get('function', {}).get('name', '') for td in tds]
         for sk_id, tds in session_skill_tools.get(session_id, {}).items()
@@ -989,7 +1007,7 @@ def run_tool_loop(agent: Dict[str, Any],
         pruned = []
         for t in tools_list:
             fn_name = t.get('function', {}).get('name', '')
-            if _tool_survives_pruning(
+            if fn_name == _required_tool or _tool_survives_pruning(
                     fn_name,
                     essential=_ESSENTIAL_TOOLS,
                     builtin_fns=_builtin_tool_fns,
@@ -1014,7 +1032,7 @@ def run_tool_loop(agent: Dict[str, Any],
     # request budget scales its local estimate by it once the model is known.
     _calibration_seed = None
     try:
-        _session_raw = db.get_session_state(session_id, agent_id=agent_id)
+        _session_raw = db.get_session_state(session_id, agent_id=db_agent_id)
         _session_data = json.loads(_session_raw) if _session_raw else {}
         if isinstance(_session_data, dict):
             if _session_data.get('service_tier') == 'priority':
@@ -1331,6 +1349,24 @@ def run_tool_loop(agent: Dict[str, Any],
     for _pre_inj in _pre_run_interceptors(agent_id, '', messages, session_id=session_id):
         messages.append(_pre_inj)
 
+    # Only select from the already authorized catalog. Never defer third-party
+    # functions that happen to share a name with one of the specialist tools.
+    if (SELECTIVE_TOOL_EXPOSURE and max_tool_iterations >= 4
+            and agent.get('builtin_tools_enabled', True)
+            and not agent.get('is_explorer') and not _is_subagent and not agent.get('is_subagent')):
+        _protected = {tid.rsplit(':', 1)[-1] for tid in (_assigned or ())
+                      if tid and tid.startswith(('skill:', 'plugin:'))}
+        _protected.update(_eager_skill_fns)
+        if str(external_user_id).startswith('__agent__'):
+            _protected.update(('send_channel_message', 'resolve_agent_approval'))
+        _exposure = ToolExposure.create(
+            tools, messages, required=_required_tool, protected=_protected,
+            restored=[fn for group in _loaded_lazy_skills.values() for fn in group])
+        if _exposure:
+            _available_tool_names.add(_exposure.loader_name)
+            for _md in _skill_system_mds.values():
+                _exposure.observe_message({'role': 'system', 'content': _md})
+
     _iteration = 0          # counts actual tool-call rounds (what the user sees)
     _llm_call_count = 0      # counts every LLM API call (safety net for non-tool loops)
     _max_llm_calls = max_tool_iterations * 10  # hard cap on total LLM calls
@@ -1432,6 +1468,8 @@ def run_tool_loop(agent: Dict[str, Any],
                     merged = _native_images.strip_describe_image_hints(
                         [{'role': 'user', 'content': merged}])[0].get('content', merged)
                 messages.append({"role": "user", "content": merged})
+                if _exposure:
+                    _exposure.observe_message(messages[-1])
                 # Reset iteration counter so injected tasks (e.g. next kanban task in
                 # autopilot mode) each get a fresh budget instead of sharing the counter
                 # with the previous task. Capped at MAX_INJECTIONS_PER_LOOP to prevent
@@ -1456,50 +1494,6 @@ def run_tool_loop(agent: Dict[str, Any],
                     'agent_id': agent_id, 'session_id': session_id,
                     'external_user_id': external_user_id, 'channel_id': channel_id,
                 })
-
-        # Inject / update mental state system message before each LLM call
-        ms = agent_context.get('agent_state')
-        if ms is not None:
-            state_msg = {"role": "system",
-                         "content": ms.render(agent_id=agent_id,
-                                              cmp_enabled=bool(agent_context.get('enable_cmp')),
-                                              agent_name=agent_context.get('agent_name')
-                                                         or agent_context.get('name'),
-                                              update_tasks_available='update_tasks' in _available_tool_names)}
-            state_idx = next(
-                (i for i, m in enumerate(messages)
-                 if m.get('role') == 'system' and '## Agent State' in m.get('content', '')),
-                None
-            )
-            if state_idx is not None:
-                messages[state_idx] = state_msg
-            else:
-                messages.insert(1, state_msg)
-
-        # Inject / update persistent skill SYSTEM.md as system messages (re-injected each iteration
-        # so skill instructions survive summarization in long conversations).
-        # On subsequent iterations skills already injected get a compact receipt instead
-        # of the full SYSTEM.md to save tokens.
-        for sk_id, sk_content in _skill_system_mds.items():
-            marker = f'## Skill Context: {sk_id}'
-            if sk_id in _injected_skills:
-                sk_msg = {
-                    "role": "system",
-                    "content": f'{marker}\n\n[Skill "{sk_id}" is loaded. Refer to earlier system message for full instructions.]'
-                }
-            else:
-                sk_msg = {"role": "system", "content": f"{marker}\n\n{sk_content}"}
-                _injected_skills.add(sk_id)
-            sk_idx = next(
-                (i for i, m in enumerate(messages)
-                 if m.get('role') == 'system' and marker in m.get('content', '')),
-                None
-            )
-            if sk_idx is not None:
-                messages[sk_idx] = sk_msg
-            else:
-                insert_at = 2 if agent_context.get('agent_state') is not None else 1
-                messages.insert(insert_at, sk_msg)
 
         # ── Layer A: Incoming Message Guard (pre-LLM injection scan) ──
         _inj_cfg_a = _agent_ig_config
@@ -1540,15 +1534,36 @@ def run_tool_loop(agent: Dict[str, Any],
         from backend.agent_runtime.active_context import (
             ActiveContextProjection, project_active_context, resolve_soft_token_threshold)
         from backend.llm_usage_events import estimate_context_tokens
-        _effective_tools = _prune_tools(tools, _iteration) if tools else None
+        ms = agent_context.get('agent_state')
+        if _exposure and ms and ms.is_blocked(_exposure.loader_name):
+            # A state allowlist may permit the actual tools but not discovery.
+            _available_tool_names.discard(_exposure.loader_name)
+            _exposure = None
+        if _exposure:
+            # Leave headroom for the actual tool call and the final answer.
+            if _iteration >= max_tool_iterations - 2:
+                _exposure.load()
+            _effective_tools = _exposure.view(tools)
+        else:
+            _effective_tools = _prune_tools(tools, _iteration) if tools else None
         _active_context_threshold = resolve_soft_token_threshold(
             ACTIVE_CONTEXT_SOFT_TOKENS,
             (agent_model_config or {}).get('context_window') or _global_context_window,
             ACTIVE_CONTEXT_CAPACITY_PERCENT,
         )
+        # Render on every attempt so changes to plan files, mode, CMP, task
+        # age and permissions are visible without mutating canonical history.
+        _state_text = ms.render(
+            agent_id=agent_id,
+            cmp_enabled=bool(agent_context.get('enable_cmp')),
+            agent_name=agent_context.get('agent_name') or agent_context.get('name'),
+            update_tasks_available='update_tasks' in _available_tool_names,
+        ) if ms is not None else None
+        _turn_messages = with_turn_prefix(
+            messages, _skill_system_mds, _state_text, agent_context.get('_turn_clock'))
         try:
             _active_projection = project_active_context(
-                messages,
+                _turn_messages,
                 _effective_tools,
                 mode=ACTIVE_CONTEXT_MODE,
                 recent_completed_groups=ACTIVE_CONTEXT_RECENT_GROUPS,
@@ -1558,11 +1573,11 @@ def run_tool_loop(agent: Dict[str, Any],
             )
         except Exception as _active_exc:
             _active_projection = ActiveContextProjection(
-                messages=messages, mode=ACTIVE_CONTEXT_MODE, applied=False,
+                messages=_turn_messages, mode=ACTIVE_CONTEXT_MODE, applied=False,
                 failed_open=True,
                 error=f"{type(_active_exc).__name__}: {_active_exc}",
-                canonical_tokens=estimate_context_tokens(messages, _effective_tools),
-                projected_tokens=estimate_context_tokens(messages, _effective_tools),
+                canonical_tokens=estimate_context_tokens(_turn_messages, _effective_tools),
+                projected_tokens=estimate_context_tokens(_turn_messages, _effective_tools),
                 receipt_tokens=0, completed_groups=0, compacted_groups=0,
                 retained_groups=0,
             )
@@ -1592,7 +1607,7 @@ def run_tool_loop(agent: Dict[str, Any],
             if (_active_projection.mode == 'enforced'
                 and _active_projection.applied
                 and not _active_projection.failed_open)
-            else messages
+            else _turn_messages
         )
         # Images that tools returned this turn follow the same per-turn native decision as user
         # images (on this request's copy only)
@@ -1605,7 +1620,7 @@ def run_tool_loop(agent: Dict[str, Any],
         _request = EffectiveRequest(
             messages=_request_messages,
             tools=_effective_tools,
-            canonical_message_tokens=estimate_context_tokens(messages, None),
+            canonical_message_tokens=estimate_context_tokens(_turn_messages, None),
             effective_message_tokens=estimate_context_tokens(_request_messages, None),
             initial_tool_tokens=estimate_context_tokens([], tools),
             effective_tool_tokens=estimate_context_tokens([], _effective_tools),
@@ -1625,6 +1640,8 @@ def run_tool_loop(agent: Dict[str, Any],
         event_stream.emit('active_context_projection', {
             'agent_id': agent_id,
             'session_id': session_id,
+            'selective_tool_exposure': bool(_exposure),
+            'deferred_tool_count': len(_exposure.pending) if _exposure else 0,
             **_active_projection.metrics(),
             **_request.metrics(),
         })
@@ -2402,7 +2419,7 @@ def run_tool_loop(agent: Dict[str, Any],
         if _cu_prompt > 0:
             try:
                 _cu_completion = result.get('completion_tokens') or 0
-                _persist_context_usage(session_id, agent_id, {
+                _persist_context_usage(session_id, db_agent_id, {
                     'prompt_tokens': _cu_prompt,
                     'completion_tokens': _cu_completion,
                     'total_tokens': result.get('total_tokens') or (_cu_prompt + _cu_completion),
@@ -2604,7 +2621,12 @@ def run_tool_loop(agent: Dict[str, Any],
             _offered_names = {
                 t.get('function', {}).get('name', '') for t in _effective_tools}
             _offered_names.discard('')
+            if _exposure:
+                _offered_names.update(_exposure.pending)
             _claimed_tools = detect_unavailable_claims(content, sorted(_offered_names))
+            if _exposure and _claimed_tools:
+                for name in _claimed_tools:
+                    _exposure.observe(name)
             if _claimed_tools:
                 _false_unavail_nudges += 1
                 _logger.warning(
@@ -3129,6 +3151,8 @@ def run_tool_loop(agent: Dict[str, Any],
             })
             if _required_tool_pending and fn_name == _required_tool:
                 _required_tool_pending = False
+            if _exposure:
+                _exposure.observe(fn_name)
             _tool_call_counts[fn_name] = _tool_call_counts.get(fn_name, 0) + 1
             _tool_records.append((tc, fn_name, args, pt))
 
@@ -3475,6 +3499,10 @@ def run_tool_loop(agent: Dict[str, Any],
                     if fn and not any(t.get('function', {}).get('name') == fn for t in tools):
                         tools.append({"type": "function", "function": td['function']})
                         injected_fns.append(fn)
+                if _exposure and _exposure.loader_name in injected_fns:
+                    # A newly loaded skill owns this name. Yield to it and
+                    # expose the ordinary catalog rather than shadow its tool.
+                    _exposure = None
                 if loaded_sid and injected_fns:
                     _loaded_lazy_skills[loaded_sid] = injected_fns
                     session_skill_tools.setdefault(session_id, {})[loaded_sid] = [
@@ -3497,6 +3525,8 @@ def run_tool_loop(agent: Dict[str, Any],
                 loaded_sid = tool_result.get('id', '')
                 if loaded_sid:
                     _skill_system_mds[loaded_sid] = tool_result['system_md']
+                    if _exposure:
+                        _exposure.observe_message({'role': 'system', 'content': tool_result['system_md']})
                     session_skill_mds.setdefault(session_id, {})[loaded_sid] = tool_result['system_md']
                     _skill_state_changed = True
                     event_stream.emit('evonic:agent-state-changed', {'agent_id': agent_id, 'session_id': session_id})
@@ -3764,7 +3794,7 @@ def run_tool_loop(agent: Dict[str, Any],
             messages.append({
                 "role": "tool",
                 "tool_call_id": _tc['id'],
-                "content": compressed_str
+                "content": compact_tool_json(compressed_str)
             })
 
             # Sliding-window tool+args loop detection (window=10, threshold=5).

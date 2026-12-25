@@ -122,7 +122,7 @@
 
   function renderOverview(d) {
     document.getElementById('tm-total').textContent = fmt(d.total_tokens);
-    document.getElementById('tm-prompt').textContent = fmt(d.billable_input_tokens);
+    document.getElementById('tm-prompt').textContent = fmt(d.prompt_tokens);
     document.getElementById('tm-completion').textContent = fmt(d.completion_tokens);
     document.getElementById('tm-calls').textContent = fmt(d.calls);
     document.getElementById('tm-cost').textContent =
@@ -130,6 +130,11 @@
         ? 'n/a' : '$' + Number(d.estimated_cost).toFixed(2);
     const notes = [];
     if (d.cached_tokens) notes.push(`${fmt(d.cached_tokens)} cached input`);
+    if (d.cache_observed_calls) {
+      const pct = rate => (100 * rate).toFixed(1) + '%';
+      notes.push(`Cache hit: ${pct(d.cache_request_hit_rate)} of calls, ${pct(d.cache_token_hit_rate)} of input tokens (coverage: ${fmt(d.cache_observed_calls)}/${fmt(d.calls)} calls)`);
+    }
+    if (d.cache_creation_tokens) notes.push(`${fmt(d.cache_creation_tokens)} cache writes (tokens)`);
     if (d.reasoning_tokens) notes.push(`${fmt(d.reasoning_tokens)} reasoning`);
     if (d.estimated_calls) notes.push(`${d.estimated_calls} estimated call(s)`);
     const note = document.getElementById('tm-est-note');

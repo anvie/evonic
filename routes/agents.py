@@ -2260,7 +2260,9 @@ def api_chat_agent_state(agent_id):
     if session_id:
         session_content = db.get_session_state(session_id, agent_id=agent_id)
         session_data = _json.loads(session_content) if session_content else {}
-        merged = {**agent_data, **session_data}
+        # Global fallback model is resolved separately below. A legacy
+        # agent-wide plan, goal or task list never belongs to a new session.
+        merged = session_data
 
         # Resolve loaded skills for this session
         try:
@@ -2392,7 +2394,8 @@ def api_chat_agent_state(agent_id):
             'loaded_skills': loaded_skills,
         }
     else:
-        payload = {'mode': None, 'active_model': None, 'loaded_skills': loaded_skills}
+        payload = {'mode': None, 'active_model': _resolve_active_model() if session_id else None,
+                   'loaded_skills': loaded_skills}
 
     # Background processes tracked for this session (Session State panel).
     if session_id:

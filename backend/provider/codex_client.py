@@ -83,10 +83,11 @@ def _map_usage(usage) -> Dict[str, Any]:
         "completion_tokens": completion,
         "total_tokens": usage.get("total_tokens", 0) or (prompt + completion),
     }
-    if input_details or output_details:
+    if input_details.get("cached_tokens") is not None:
         mapped["prompt_tokens_details"] = {
             "cached_tokens": input_details.get("cached_tokens", 0) or 0,
         }
+    if "reasoning_tokens" in output_details:
         mapped["completion_tokens_details"] = {
             "reasoning_tokens": output_details.get("reasoning_tokens", 0) or 0,
         }

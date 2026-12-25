@@ -269,3 +269,33 @@ def test_read_timeout_defaults_when_model_has_none():
 
 def test_explicit_model_timeout_wins():
     assert _read_timeout_used(timeout=30) == (10, 30)
+
+
+def test_anthropic_usage_includes_reads_and_writes_once():
+    body = {"type": "message", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {"input_tokens": 20, "cache_read_input_tokens": 1200,
+                      "cache_creation_input_tokens": 200, "output_tokens": 8}}
+    client = _client(api_format="anthropic", _model_api_key_override=True)
+    with patch("backend.llm_client.requests.post", return_value=_response(body)), \
+         patch("backend.llm_client.log_api_call"), \
+         patch("backend.llm_usage_events.record_llm_usage") as record:
+        result = client.chat_completion([{"role": "user", "content": "ping"}])
+    assert result["prompt_tokens"] == 1420
+    assert result["total_tokens"] == 1428
+    assert record.call_args.kwargs["cached_tokens"] == 1200
+    assert record.call_args.kwargs["cache_creation_tokens"] == 200
+
+
+def test_cache_read_zero_missing_and_deepseek_fallback():
+    for usage, expected in [({}, None), ({"prompt_cache_hit_tokens": 3}, 3),
+                            ({"prompt_cache_hit_tokens": 3,
+                              "prompt_tokens_details": {"cached_tokens": 0}}, 0)]:
+        body = _openai_body()
+        body["usage"].update(usage)
+        with patch("backend.llm_client.requests.post", return_value=_response(body)), \
+             patch("backend.llm_client.log_api_call"), \
+             patch("backend.llm_usage_events.record_llm_usage") as record:
+            _client().chat_completion([{"role": "user", "content": "ping"}])
+        assert record.call_args.kwargs["cached_tokens"] == (expected or 0)
+        assert record.call_args.kwargs["cache_read_available"] == (expected is not None)

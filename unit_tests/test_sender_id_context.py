@@ -51,15 +51,16 @@ class SenderIdContextTests(unittest.TestCase):
                 self.assertFalse(is_human_facing_external_user_id(external_user_id))
                 self.assertIsNone(context.build_user_identity_context('web', external_user_id))
 
-    def test_runtime_and_prefetch_use_shared_identity_renderer_with_deduplication(self):
+    def test_sender_is_added_once_after_prefetch_and_live_paths_converge(self):
         with open('backend/agent_runtime/runtime.py') as source_file:
             runtime_source = source_file.read()
         with open('backend/agent_runtime/prefetch.py') as source_file:
             prefetch_source = source_file.read()
 
-        for source in (runtime_source, prefetch_source):
-            self.assertIn('_ctx.build_user_identity_context(', source)
-            self.assertIn('"## Current User" in (m.get("content") or "")', source)
+        self.assertEqual(runtime_source.count('_ctx.build_user_identity_context('), 1)
+        self.assertNotIn('_ctx.build_user_identity_context(', prefetch_source)
+        self.assertNotIn('chan_inst.get_system_instructions()', prefetch_source)
+        self.assertNotIn('"## Current User" in (m.get("content") or "")', runtime_source)
 
 
 if __name__ == '__main__':
