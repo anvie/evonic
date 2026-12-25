@@ -784,15 +784,14 @@
                         '<span class="block truncate whitespace-nowrap font-mono text-[11px] text-gray-600 dark:text-gray-300" title="' + sharedChannel.escAttr(route.userId) + '">' + sharedChannel.esc(route.formattedId) + '</span>' +
                     '</td>' +
                     '<td class="px-3 py-2">' +
-                        '<button type="button" class="flex w-full items-center gap-2 text-left font-medium text-indigo-600 hover:underline dark:text-indigo-400" aria-haspopup="dialog" ' +
+                        '<button type="button" class="sc-route-agent hover:underline" aria-haspopup="dialog" ' +
                             'data-user-id="' + sharedChannel.esc(route.userId) + '" onclick="sharedChannel.openAgentDialog(this.dataset.userId)" ' +
                             'title="Change assigned agent" aria-label="' + sharedChannel.esc('Change assigned agent for ' + (route.name || route.userId) + ', currently ' + route.agentName) + '">' +
                             '<span class="truncate">' + sharedChannel.esc(route.agentName) + '</span>' +
-                            '<svg aria-hidden="true" width="14" height="14" class="flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="m15 5 4 4M4 20l4-1L21 6l-4-4L4 15z"/></svg>' +
                         '</button>' +
                     '</td>' +
                     '<td class="px-3 py-2 text-right">' +
-                        '<button type="button" onclick="sharedChannel.removeRoute(\'' + sharedChannel.escAttr(route.userId) + '\')" aria-label="' + sharedChannel.escAttr(removeLabel) + '" class="rounded px-2 py-1 text-[11px] font-medium text-gray-500 transition-colors hover:bg-red-50 hover:text-red-600 focus:outline-none focus:ring-2 focus:ring-red-500/30 dark:text-gray-400 dark:hover:bg-red-900/20 dark:hover:text-red-400">Remove</button>' +
+                        '<button type="button" onclick="sharedChannel.removeRoute(\'' + sharedChannel.escAttr(route.userId) + '\')" aria-label="' + sharedChannel.escAttr(removeLabel) + '" class="sc-route-remove rounded px-2 py-1 text-[11px] font-medium text-gray-500 transition-colors hover:bg-red-50 hover:text-red-600 focus:outline-none focus:ring-2 focus:ring-red-500/30 dark:text-gray-400 dark:hover:bg-red-900/20 dark:hover:text-red-400">Remove</button>' +
                     '</td>' +
                 '</tr>';
             }).join('');

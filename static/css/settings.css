@@ -1122,7 +1122,9 @@ html.dark mark, html.dark .search-mark { background: rgb(250 204 21 / .28); box-
     display: inline-flex; align-items: center; justify-content: center; height: 2rem; padding: 0 .75rem; font-size: .8125rem; font-weight: 500; line-height: 1; border-radius: .5rem;
 }
 #section-shared_channel #sc-routes-list button { border: 1px solid transparent; color: var(--text-secondary); }
-#section-shared_channel #sc-routes-list button:hover { color: #ef4444; border-color: rgb(239 68 68 / .35); background: rgb(239 68 68 / .08); }
+#section-shared_channel #sc-routes-list .sc-route-agent { max-width: 100%; padding: 0; border: 0; background: transparent; cursor: pointer; }
+#section-shared_channel #sc-routes-list button:hover { color: #ef4444; }
+#section-shared_channel #sc-routes-list .sc-route-remove:hover { border-color: rgb(239 68 68 / .35); background: rgb(239 68 68 / .08); }
 #section-shared_channel #sc-routes-list td, #section-shared_channel #sc-routes-table-wrap th { padding-top: .875rem; padding-bottom: .875rem; font-size: .8125rem; }
 #section-shared_channel #sc-routes-table-wrap th { font-size: .6875rem; }
 
