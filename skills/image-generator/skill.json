@@ -3,7 +3,7 @@
   "name": "Image Generator",
   "version": "1.3.0",
   "description": "Generates image artifacts through configured cloud or approved local providers. Provider selection is explicit or uses the configured default. Supports square, portrait (768x1024, 768x1344, 832x1248), and landscape (1024x768, 1344x768, 1248x832) sizes.",
-  "brief": "Use the `image-generator` skill only after an administrator enables it and configures an approved provider. The `list_providers` tool reports which providers are currently available and enabled. The `generate_image` tool accepts an explicit provider or uses the configured default provider.",
+  "brief": "For banners using an existing photo unchanged, call generate_image(original_attachment_id=<ID>, prompt=<literal greeting>, organization=<name>) then send_file on the resulting /_self/artifacts/<filename>. Resolve ambiguous photos from the reply or ask. Never substitute a generated face. Use the `image-generator` skill only after an administrator enables it and configures an approved provider. The `list_providers` tool reports which providers are currently available and enabled. The `generate_image` tool accepts an explicit provider or uses the configured default provider.",
   "author": "Evonic",
   "tools_file": "tools.json",
   "lazy_tools": true,
