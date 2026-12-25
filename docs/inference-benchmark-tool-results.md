@@ -6,7 +6,7 @@ Pada 11 pasangan tugas sintetis DeepSeek Pro, total token turun **43,27%**, esti
 
 ## Pengukuran DeepSeek
 
-[Data per request](benchmarks/result_pages/deepseek_synthetic.jsonl) berisi metrik, nama fungsi fiktif, dan penilaian otomatis. [Skrip](scripts/benchmark_result_pages.py) memakai API chat completions, model `deepseek-v4-pro`, thinking aktif, maksimal 2.048 token output per request, maksimal lima request per tugas, tanpa streaming. Pemanggilan tool disimulasikan secara lokal. Semua data, nama fungsi dan schema yang dikirim dibuat khusus untuk eksperimen. Tidak ada trace pengguna atau definisi tool internal yang dikirim.
+[Data per request](../benchmarks/result_pages/deepseek_synthetic.jsonl) berisi metrik, nama fungsi fiktif, dan penilaian otomatis. [Skrip](../scripts/benchmark_result_pages.py) memakai API chat completions, model `deepseek-v4-pro`, thinking aktif, maksimal 2.048 token output per request, maksimal lima request per tugas, tanpa streaming. Pemanggilan tool disimulasikan secara lokal. Semua data, nama fungsi dan schema yang dikirim dibuat khusus untuk eksperimen. Tidak ada trace pengguna atau definisi tool internal yang dikirim.
 
 | Metrik | Sebelum | Sesudah |
 |---|---:|---:|
@@ -54,7 +54,7 @@ Urutan pertama menjalankan baseline kemudian kandidat untuk lima kasus teks. Uru
 
 ## Replay lokal
 
-[Skrip replay](scripts/replay_result_pages.py) membaca hasil dari arsip sesi lokal satu kali per hasil. Kedua jalur memakai filter RTK dan Base64, batas 25.000 karakter, normalisasi kutip dan estimasi `cl100k_base`. Ejaan reference dalam perhitungan offline dinormalisasi dengan seed tetap. Runtime memakai ID acak.
+[Skrip replay](../scripts/replay_result_pages.py) membaca hasil dari arsip sesi lokal satu kali per hasil. Kedua jalur memakai filter RTK dan Base64, batas 25.000 karakter, normalisasi kutip dan estimasi `cl100k_base`. Ejaan reference dalam perhitungan offline dinormalisasi dengan seed tetap. Runtime memakai ID acak.
 
 | Metrik | Sebelum | Sesudah |
 |---|---:|---:|
@@ -68,9 +68,9 @@ Penghematan isi hasil sebesar **19,17%**. Sebanyak 94 segmen turn menerima setid
 
 ## Implementasi dan batas
 
-- [Renderer dan penyimpanan sementara](backend/result_pages.py) menyimpan teks yang telah disaring dalam objek lokal satu pemanggilan loop. Tidak ada akses berkas melalui reference, kueri lintas sesi, cache global, atau eksekusi ulang perintah. Kapasitas 64 hasil dan 4 MiB untuk objek teks per loop, di luar struktur Python dan salinan UI. Saat penuh, hasil baru memakai jalur lama. Reference lama tetap valid sampai turn berakhir atau konteks direset.
-- [Loop agent](backend/agent_runtime/llm_loop.py) menunggu pemeriksaan injeksi, redaksi, RTK, filter Base64 dan gate hasil. Hasil lengkap yang telah melalui redaksi tetap masuk ke UI, DB dan chatlog. Reader memeriksa guard dan state. [Runtime](backend/agent_runtime/runtime.py) menyediakan pemeriksaan epoch sesi. Setelah turn, reference kedaluwarsa. Rekonstruksi history tetap memakai kebijakan sebelumnya.
-- Pada konfigurasi standar, `bash`, `runpy` dan `web_fetch` dapat menghasilkan pratinjau jika hasil tersaring minimal 10.000 karakter, teks utama minimal 9.000 karakter dan pratinjau paling banyak separuh ukuran awal. Tampilan memuat 1.800 karakter awal dan 900 akhir. Reader `read_tool_result` baru muncul saat dibutuhkan, ditambahkan setelah schema yang tersedia. Satu perubahan schema dapat memutus reuse pada beberapa provider. [Request budget](backend/agent_runtime/request_budget.py) mempertahankan reference saat harus mengganti pratinjau dengan pesan singkat.
+- [Renderer dan penyimpanan sementara](../backend/result_pages.py) menyimpan teks yang telah disaring dalam objek lokal satu pemanggilan loop. Tidak ada akses berkas melalui reference, kueri lintas sesi, cache global, atau eksekusi ulang perintah. Kapasitas 64 hasil dan 4 MiB untuk objek teks per loop, di luar struktur Python dan salinan UI. Saat penuh, hasil baru memakai jalur lama. Reference lama tetap valid sampai turn berakhir atau konteks direset.
+- [Loop agent](../backend/agent_runtime/llm_loop.py) menunggu pemeriksaan injeksi, redaksi, RTK, filter Base64 dan gate hasil. Hasil lengkap yang telah melalui redaksi tetap masuk ke UI, DB dan chatlog. Reader memeriksa guard dan state. [Runtime](../backend/agent_runtime/runtime.py) menyediakan pemeriksaan epoch sesi. Setelah turn, reference kedaluwarsa. Rekonstruksi history tetap memakai kebijakan sebelumnya.
+- Pada konfigurasi standar, `bash`, `runpy` dan `web_fetch` dapat menghasilkan pratinjau jika hasil tersaring minimal 10.000 karakter, teks utama minimal 9.000 karakter dan pratinjau paling banyak separuh ukuran awal. Tampilan memuat 1.800 karakter awal dan 900 akhir. Reader `read_tool_result` baru muncul saat dibutuhkan, ditambahkan setelah schema yang tersedia. Satu perubahan schema dapat memutus reuse pada beberapa provider. [Request budget](../backend/agent_runtime/request_budget.py) mempertahankan reference saat harus mengganti pratinjau dengan pesan singkat.
 - Gunakan `ref`, offset karakter mulai nol dan `limit` 1–4.096 (default 1.600), atau pencarian literal `find` sampai 256 karakter. `next_offset` bernilai null di akhir. Batas karakter JSON tetap berlaku. Isi yang sudah dihapus oleh filter hulu tidak dapat dipulihkan dari reference.
 - Daftar seragam dari `Grep`, `list_tools`, `list_artifacts` dan `kanban_search_tasks` dapat memakai `columns` dan `rows` jika urutan key identik dan ukurannya turun lebih dari 10% terhadap JSON ringkas. Nilai, urutan dan metadata tetap ada. Tool dengan pagination sendiri seperti `read_file` tetap memakai protokol aslinya.
 - Error, stderr, respons kontrol, keterbatasan iterasi, benturan nama dan agent yang tidak memenuhi syarat memakai jalur lama. Hasil lama masih dapat terpotong. Tugas yang membutuhkan seluruh bagian tengah mungkin memerlukan beberapa panggilan. Pantau `active_context_projection.result_reference_count`, jumlah panggilan reader, biaya per tugas sukses dan kegagalan pengambilan.
@@ -78,7 +78,7 @@ Penghematan isi hasil sebesar **19,17%**. Sebanyak 94 segmen turn menerima setid
 
 ## Validasi dan reproduksi
 
-Sebanyak 491 tes terpilih lulus. Satu tes lama dilewati karena `read_file.toml` tidak tersedia. [Tes khusus](unit_tests/test_result_pages.py) mencakup rekonstruksi halaman Unicode, akses di tengah, batas memori, pemadatan tabel, otorisasi, pergantian sesi, reset epoch dan stabilitas schema. [Filter Base64](backend/token_compressor/base64_filter.py) kini menjaga escape JSON sebelum blob. Dua kegagalan tes lama direproduksi pada kode awal. Pemeriksaan format RIFF kini membedakan WebP dan WAV, sedangkan tes filter cat menguji batas 8.000 karakter yang dikonfigurasi.
+Sebanyak 491 tes terpilih lulus. Satu tes lama dilewati karena `read_file.toml` tidak tersedia. [Tes khusus](../unit_tests/test_result_pages.py) mencakup rekonstruksi halaman Unicode, akses di tengah, batas memori, pemadatan tabel, otorisasi, pergantian sesi, reset epoch dan stabilitas schema. [Filter Base64](../backend/token_compressor/base64_filter.py) kini menjaga escape JSON sebelum blob. Dua kegagalan tes lama direproduksi pada kode awal. Pemeriksaan format RIFF kini membedakan WebP dan WAV, sedangkan tes filter cat menguji batas 8.000 karakter yang dikonfigurasi.
 
 Perintah lokal dari root repositori berikut tidak memanggil model.
 
