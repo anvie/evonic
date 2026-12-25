@@ -437,21 +437,24 @@ def test_nohup_pgrep_probe_quotes_single_quotes():
 
 def test_real_tmux_prefix_does_not_keep_dead_job_running(tmp_path):
     """A live 'build2' session must not make a dead 'build' job read RUNNING."""
+    import os
     import shutil
     import subprocess
-    if not shutil.which('tmux'):
+    binary = shutil.which('tmux')
+    if not binary:
         pytest.skip('tmux not installed')
-    sock = str(tmp_path / 'tmux.sock')
-    env = {'PATH': '/usr/bin:/bin:/usr/local/bin', 'HOME': str(tmp_path)}
+    # Keep the Unix socket name within the platform limit, even under a long TMPDIR.
+    sock = './tmux.sock'
+    env = {'PATH': os.path.dirname(binary) + os.pathsep + os.defpath, 'HOME': str(tmp_path)}
 
     def tmux(*args):
-        return subprocess.run(['tmux', '-S', sock, *args], env=env,
+        return subprocess.run(['tmux', '-S', sock, *args], env=env, cwd=tmp_path,
                               capture_output=True, text=True)
 
     def probe(name):
         script = bgmod.build_manual_status_script('tmux', name, '', '')
         script = script.replace('tmux ', f'tmux -S {sock} ', 1)
-        return subprocess.run(['bash', '-c', script], env=env,
+        return subprocess.run(['bash', '-c', script], env=env, cwd=tmp_path,
                               capture_output=True, text=True).stdout.strip()
 
     try:
