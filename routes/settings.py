@@ -9,7 +9,7 @@ from typing import Dict, Any
 from flask import Blueprint, render_template, jsonify, request, Response, stream_with_context
 
 from backend.audit_logger import audit
-from backend.channels.whatsapp_group_reply import GROUP_REQUIRE_MENTION_OR_REPLY, add_group_reply_warning
+from backend.channels.whatsapp_group_reply import AGENT_GROUP_RULE, LEGACY_CHANNEL_RULE, add_group_reply_warnings
 from backend.channels.attachment_protection import MEDIA_LIMITS, media_limits
 from backend import default_model_chain as _default_chain
 import config
@@ -1847,11 +1847,11 @@ def api_list_shared_channels():
     from backend.channels.registry import channel_manager
     db.cleanup_expired_inbox_entries(_shared_inbox_retention_hours())
     channels = db.get_shared_channels()
+    add_group_reply_warnings(channels, db, channel_manager)
     for ch in channels:
         ch['running'] = channel_manager.is_running(ch['id'])
         ch['bridge_status'] = None
         ch['inbox_count'] = len(db.get_inbox(ch['id']))
-        add_group_reply_warning(ch, db, channel_manager)
         if ch['running']:
             instance = channel_manager.get_channel_instance(ch['id'])
             if instance:
@@ -1867,9 +1867,8 @@ def api_create_shared_channel():
     from backend.channels.registry import channel_manager
     data = request.get_json() or {}
     name = (data.get('name') or 'Shared WhatsApp').strip()
-    require_mention = data.get(GROUP_REQUIRE_MENTION_OR_REPLY, True)
-    if not isinstance(require_mention, bool):
-        return jsonify({'error': f'{GROUP_REQUIRE_MENTION_OR_REPLY} must be a boolean'}), 400
+    if LEGACY_CHANNEL_RULE in data or AGENT_GROUP_RULE in data:
+        return jsonify({'error': 'Configure WhatsApp group mentions on the agent.'}), 400
     # UNIQUE(agent_id, name) treats NULLs as distinct — enforce app-side
     if any(c.get('name') == name for c in db.get_shared_channels()):
         return jsonify({'error': f"Shared channel '{name}' already exists"}), 409
@@ -1878,8 +1877,7 @@ def api_create_shared_channel():
         'type': 'whatsapp_shared',
         'name': name,
         'config': {'mode': 'open', 'access_mode': 'assigned_only',
-                   'default_agent_id': '', 'routes': {},
-                   GROUP_REQUIRE_MENTION_OR_REPLY: require_mention},
+                   'default_agent_id': '', 'routes': {}},
     })
     try:
         channel_manager.start_channel(chan_id)
@@ -1905,10 +1903,8 @@ def api_update_shared_channel(channel_id):
         changes, error = _validate_shared_access_config(channel, data)
         if error:
             return error
-    if GROUP_REQUIRE_MENTION_OR_REPLY in data:
-        if not isinstance(data[GROUP_REQUIRE_MENTION_OR_REPLY], bool):
-            return jsonify({'error': f'{GROUP_REQUIRE_MENTION_OR_REPLY} must be a boolean'}), 400
-        changes[GROUP_REQUIRE_MENTION_OR_REPLY] = data[GROUP_REQUIRE_MENTION_OR_REPLY]
+    if LEGACY_CHANNEL_RULE in data or AGENT_GROUP_RULE in data:
+        return jsonify({'error': 'Configure WhatsApp group mentions on the agent.'}), 400
     if changes:
         updates['config'] = {**(channel.get('config') or {}), **changes}
     if updates:

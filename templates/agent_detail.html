@@ -1930,6 +1930,18 @@ html.dark #tab-general { --gs-line: rgb(148 163 184 / .22); --gs-surface: rgb(14
                     </div>
                             </div>
                             <div class="adv-item adv-toggle" data-adv-item>
+                                <div>
+                                    <label class="flex items-center gap-3 cursor-pointer select-none">
+                                        {{ toggle_widget(id='agent-whatsapp-group-mention', checked=agent.whatsapp_group_require_mention_or_reply) }}
+                                        <div>
+                                            <span class="text-gray-600 dark:text-gray-300 text-sm font-medium">Require a mention or reply in WhatsApp groups</span>
+                                            <p class="text-xs text-gray-400 mt-0.5">Applies to every WhatsApp group assigned to this agent, including shared channels. When off, WhatsApp Group Reply checks each batch once using up to ten recent messages. Direct mentions and replies to the bot always skip this check.</p>
+                                        </div>
+                                    </label>
+                                    <p id="agent-whatsapp-group-warning" role="alert" class="mt-1 text-xs text-amber-700 dark:text-amber-400">{{ group_reply_warning or '' }}</p>
+                                </div>
+                            </div>
+                            <div class="adv-item adv-toggle" data-adv-item>
 <div>
                         <label class="flex items-center gap-3 cursor-pointer select-none">
                             {{ toggle_widget(id='agent-send-intermediate', checked=agent.send_intermediate_responses) }}
@@ -3380,13 +3392,7 @@ html.dark #tab-general { --gs-line: rgb(148 163 184 / .22); --gs-surface: rgb(14
                     <span id="cd-channel-status-text" class="text-xs text-gray-400"></span>
                 </div>
                 <div id="cd-group-rule" class="hidden mt-3 pt-3 border-t border-gray-200 dark:border-gray-600">
-                    <label class="flex items-center justify-between gap-3 cursor-pointer text-sm font-medium text-gray-800 dark:text-gray-100">
-                        Require a mention or reply to the bot in groups
-                        {{ toggle_widget(id='cd-group-mention', checked=True, onchange='toggleGroupMention(this)') }}
-                    </label>
-                    <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                        When off, WhatsApp Group Reply checks each buffered batch once, using up to ten recent messages <span id="cd-group-scope"></span> to recognize follow-ups even without the bot’s name. Mentions and replies to the bot skip this check.
-                    </p>
+                    <p class="text-xs text-gray-500 dark:text-gray-400">Set group mention requirements in this agent’s Settings → Advanced → Conversation.</p>
                     <p id="cd-group-warning" role="alert" class="mt-1 text-xs text-amber-700 dark:text-amber-400"></p>
                 </div>
             </div>
@@ -4455,6 +4461,7 @@ const AgentAutoSave = {
         { id: 'agent-help-enabled', key: 'help_enabled', type: 'bool' },
         // Special-handled controls (persist fn registered below); listed here so
         // they still get change/blur listeners wired.
+        { id: 'agent-whatsapp-group-mention' },
         { id: 'agent-workspace' },
         { id: 'agent-attachment-max-mb' },
         { id: 'agent-builtin-tools' },
@@ -4466,6 +4473,19 @@ const AgentAutoSave = {
     init() {
         if (this._inited) return; // idempotent — safe across soft agent switches
         this._inited = true;
+        this._handlers['agent-whatsapp-group-mention'] = async (el) => {
+            const required = el.checked;
+            el.disabled = true;
+            try {
+                const data = await putAgent({ whatsapp_group_require_mention_or_reply: required });
+                document.getElementById('agent-whatsapp-group-warning').textContent = data.group_reply_warning || '';
+            } catch (err) {
+                el.checked = !required;
+                throw err;
+            } finally {
+                el.disabled = false;
+            }
+        };
         // Workspace change requires a reload (affects sandbox paths) — parity
         // with the old saveGeneral behavior.
         this._handlers['agent-workspace'] = async (el) => {
@@ -7104,10 +7124,7 @@ async function _cdRefresh() {
     document.getElementById('cd-channel-type-badge').className = `text-xs px-2 py-0.5 rounded font-medium ${badge}`;
     document.getElementById('cd-mode-toggle').checked = (mode === 'restricted');
     document.getElementById('cd-group-rule').classList.toggle('hidden', ch.type !== 'whatsapp');
-    document.getElementById('cd-group-mention').checked = config.group_require_mention_or_reply !== false;
     document.getElementById('cd-group-warning').textContent = ch.group_reply_warning || '';
-    document.getElementById('cd-group-scope').textContent = mode === 'restricted'
-        ? 'in approved groups' : 'in every group this number belongs to';
     const running = ch.running;
     document.getElementById('cd-channel-status-dot').className = `inline-block w-2 h-2 rounded-full ${running ? 'bg-green-500' : 'bg-gray-300'}`;
     document.getElementById('cd-channel-status-text').textContent = running ? 'Running' : 'Stopped';
@@ -7262,32 +7279,6 @@ function copyPairCode() {
     }).catch(() => {
         showToast('Failed to copy code.', 'error');
     });
-}
-
-async function toggleGroupMention(input) {
-    const channelId = _cdChannelId;
-    const required = input.checked;
-    input.disabled = true;
-    try {
-        const res = await fetch(`/api/agents/${AGENT_ID}/channels/${channelId}`, {
-            method: 'PUT',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({config: {group_require_mention_or_reply: required}})
-        });
-        const data = await res.json();
-        if (!res.ok || !data.success) throw new Error(data.error || 'Could not save group settings.');
-        if (_cdChannelId === channelId) {
-            showToast('Group settings saved.', 'success');
-            _cdRefresh();
-        }
-    } catch (err) {
-        if (_cdChannelId === channelId) {
-            input.checked = !required;
-            showToast(err.message, 'error');
-        }
-    } finally {
-        input.disabled = false;
-    }
 }
 
 async function toggleChannelMode(enabled) {
