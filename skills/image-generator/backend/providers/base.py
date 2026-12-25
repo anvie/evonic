@@ -98,7 +98,8 @@ class ImageGenerationRequest:
     output_format: Optional[str] = None
     style: Optional[str] = None
     transparent_background: bool = False
-    reference_image_ids: Sequence[str] = ()
+    reference_image_ids: Sequence[int] = ()
+    reference_images: Sequence[tuple[str, bytes]] = field(default=(), repr=False)
     provider_options: Mapping[str, Any] = field(default_factory=dict)
 
 

@@ -83,6 +83,8 @@ class ImageProviderRegistry:
             raise ImageGenerationError(SafeErrorCode.INVALID_REQUEST, "The selected provider does not support styles.")
         if request.transparent_background and not provider.capabilities.supports_transparency:
             raise ImageGenerationError(SafeErrorCode.INVALID_REQUEST, "The selected provider does not support transparent backgrounds.")
+        if len(request.reference_images) != len(request.reference_image_ids):
+            raise ImageGenerationError(SafeErrorCode.INVALID_REQUEST, "Missing reference image data.")
         if request.reference_image_ids and not provider.capabilities.supports_reference_images:
             raise ImageGenerationError(SafeErrorCode.INVALID_REQUEST, "The selected provider does not support reference images.")
 
