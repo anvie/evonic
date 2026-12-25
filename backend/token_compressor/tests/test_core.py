@@ -581,9 +581,11 @@ class TestBuiltinFilters:
         return pipeline_compress(output, filters[0], ec)
 
     def test_cat(self):
-        r = self._load_and_compress("cat.toml", "cat x", "a\n\n\nb\n" + "x"*300)
+        # cat.toml preserves lines up to 8,000 characters.
+        content = "a\n\n\nb\n" + "x"*8000 + "\n" + "y"*8001
+        r = self._load_and_compress("cat.toml", "cat x", content)
         assert "a" in r and r.count("\n") <= 100
-        assert any("..." in l for l in r.split("\n") if "xxx" in l)
+        assert r.splitlines()[-2:] == ["x"*8000, "y"*8000 + "..."]
 
     def test_echo(self):
         r = self._load_and_compress("echo.toml", "echo x", "hello\n")

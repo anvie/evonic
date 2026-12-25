@@ -26,6 +26,7 @@ from typing import Dict, Any, List, Optional
 from config import AGENT_PARALLEL_TOOL_WAIT_TIMEOUT
 from backend.reasoning_effort import resolve_reasoning_effort
 from backend.tool_payload import compact_tool_json
+from backend.result_pages import READER, ResultPages, can_page, reader_schema, render_output
 from backend.turn_prefix import with_turn_prefix
 from backend.tool_exposure import ToolExposure
 
@@ -471,6 +472,7 @@ from config import (AGENT_MAX_TOOL_ITERATIONS as MAX_TOOL_ITERATIONS,
                     AGENT_TIMEOUT_RETRIES as MAX_TIMEOUT_RETRIES,
                     ACTIVE_CONTEXT_MODE,
                     SELECTIVE_TOOL_EXPOSURE,
+                    TOOL_RESULT_PAGING, TOOL_COMPRESSION_ENABLED,
                     ACTIVE_CONTEXT_SOFT_TOKENS,
                     ACTIVE_CONTEXT_CAPACITY_PERCENT,
                     ACTIVE_CONTEXT_RECENT_GROUPS,
@@ -671,7 +673,8 @@ def run_tool_loop(agent: Dict[str, Any],
                   llm_log_path: str,
                   inject_queue=None,
                   session_db_agent_id: str = None,
-                  context_epoch: int = 0) -> tuple:
+                  context_epoch: int = 0,
+                  get_context_epoch=None) -> tuple:
     """Call LLM in a loop, executing tool calls until a final text response.
 
     Returns (response_text, tool_trace, timeline) where:
@@ -734,6 +737,8 @@ def run_tool_loop(agent: Dict[str, Any],
 
     def _is_mutating_tool(tool_name: str) -> bool:
         """Return whether a tool represents implementation work."""
+        if _pages and tool_name == READER:
+            return False
         if _exposure and tool_name == _exposure.loader_name:
             return False
         return tool_name not in _READ_ONLY_TOOLS and tool_name not in {
@@ -847,8 +852,18 @@ def run_tool_loop(agent: Dict[str, Any],
         _builtin_chain = []
 
     _exposure = None
+    _pages = None
+
+    def _reader_allowed():
+        state = agent_context.get('agent_state')
+        return (not (state and state.is_blocked(READER))
+                and (get_context_epoch is None or get_context_epoch(session_id) == _effective_epoch))
 
     def builtin_exec(fn_name, args):
+        if _pages and fn_name == READER:
+            if not _reader_allowed():
+                return {'error': 'Result reference unavailable in this context.'}
+            return _pages.read(args)
         if _exposure and fn_name == _exposure.loader_name:
             return _exposure.load()
         for _exec in _builtin_chain:
@@ -1007,7 +1022,7 @@ def run_tool_loop(agent: Dict[str, Any],
         pruned = []
         for t in tools_list:
             fn_name = t.get('function', {}).get('name', '')
-            if fn_name == _required_tool or _tool_survives_pruning(
+            if (_pages and fn_name == READER) or fn_name == _required_tool or _tool_survives_pruning(
                     fn_name,
                     essential=_ESSENTIAL_TOOLS,
                     builtin_fns=_builtin_tool_fns,
@@ -1367,6 +1382,14 @@ def run_tool_loop(agent: Dict[str, Any],
             for _md in _skill_system_mds.values():
                 _exposure.observe_message({'role': 'system', 'content': _md})
 
+    # A reader is advertised only once there is something to read. Never
+    # persist it to the session registry or grant a new execution permission.
+    if (TOOL_RESULT_PAGING and TOOL_COMPRESSION_ENABLED and max_tool_iterations >= 3
+            and agent.get('builtin_tools_enabled', True) and not agent.get('is_explorer')
+            and not _is_subagent and not agent.get('is_subagent') and session_id
+            and READER not in _available_tool_names | _eager_skill_fns | _assigned_tool_fns):
+        _pages = ResultPages(MAX_TOOL_RESULT_CHARS)
+
     _iteration = 0          # counts actual tool-call rounds (what the user sees)
     _llm_call_count = 0      # counts every LLM API call (safety net for non-tool loops)
     _max_llm_calls = max_tool_iterations * 10  # hard cap on total LLM calls
@@ -1457,8 +1480,12 @@ def run_tool_loop(agent: Dict[str, Any],
                     ))
                 except queue.Empty:
                     break
+            _prior_epoch = _effective_epoch
             injected_parts, _effective_epoch = apply_epoch_aware_injections(
                 messages, injected_items, _effective_epoch, session_id)
+            if _pages is not None and _prior_epoch != _effective_epoch:
+                _pages = ResultPages(MAX_TOOL_RESULT_CHARS)
+                _available_tool_names.discard(READER)
             if injected_parts:
                 merged = "\n\n".join(injected_parts)
                 if _native_image_mode:
@@ -1539,13 +1566,21 @@ def run_tool_loop(agent: Dict[str, Any],
             # A state allowlist may permit the actual tools but not discovery.
             _available_tool_names.discard(_exposure.loader_name)
             _exposure = None
+        _offered = tools
+        if _pages:
+            if _reader_allowed():
+                _offered = [*tools, reader_schema()]
+                _available_tool_names.add(READER)
+            else:
+                _available_tool_names.discard(READER)
         if _exposure:
-            # Leave headroom for the actual tool call and the final answer.
+            # Append the reader through the same ordered tail as lazy
+            # skills so later schema promotions cannot move it.
             if _iteration >= max_tool_iterations - 2:
                 _exposure.load()
-            _effective_tools = _exposure.view(tools)
+            _effective_tools = _exposure.view(_offered)
         else:
-            _effective_tools = _prune_tools(tools, _iteration) if tools else None
+            _effective_tools = _prune_tools(_offered, _iteration) if _offered else None
         _active_context_threshold = resolve_soft_token_threshold(
             ACTIVE_CONTEXT_SOFT_TOKENS,
             (agent_model_config or {}).get('context_window') or _global_context_window,
@@ -1640,6 +1675,7 @@ def run_tool_loop(agent: Dict[str, Any],
         event_stream.emit('active_context_projection', {
             'agent_id': agent_id,
             'session_id': session_id,
+            'result_reference_count': len(_pages) if _pages else 0,
             'selective_tool_exposure': bool(_exposure),
             'deferred_tool_count': len(_exposure.pending) if _exposure else 0,
             **_active_projection.metrics(),
@@ -3499,6 +3535,8 @@ def run_tool_loop(agent: Dict[str, Any],
                     if fn and not any(t.get('function', {}).get('name') == fn for t in tools):
                         tools.append({"type": "function", "function": td['function']})
                         injected_fns.append(fn)
+                if READER in injected_fns:
+                    _pages = None
                 if _exposure and _exposure.loader_name in injected_fns:
                     # A newly loaded skill owns this name. Yield to it and
                     # expose the ordinary catalog rather than shadow its tool.
@@ -3558,7 +3596,7 @@ def run_tool_loop(agent: Dict[str, Any],
                 event_stream.emit('evonic:agent-state-changed', {'agent_id': agent_id, 'session_id': session_id})
 
             # ── Layer B: Tool Result Scanner (post-execution injection scan) ──
-            _SCAN_RESULT_TOOLS = frozenset({'read_file', 'bash', 'runpy'})
+            _SCAN_RESULT_TOOLS = frozenset({'read_file', 'bash', 'runpy', READER})
             _already_blocked = isinstance(tool_result, dict) and 'blocked_by' in tool_result
             if fn_name in _SCAN_RESULT_TOOLS and not _already_blocked:
                 _inj_cfg_b = _agent_ig_config
@@ -3570,8 +3608,14 @@ def run_tool_loop(agent: Dict[str, Any],
                     elif isinstance(tool_result, str):
                         _result_text = tool_result
                     if _result_text:
-                        # Only scan first 2000 chars for performance
+                        # Include the visible tail of large previews. A retrieved
+                        # page is bounded, so inspect the complete returned slice.
                         _scan_text = _result_text[:2000]
+                        if fn_name == READER:
+                            _scan_text = _result_text
+                        elif (_pages is not None and isinstance(_result_text, str)
+                              and len(_result_text) > 4000 and fn_name in ('bash', 'runpy')):
+                            _scan_text += '\n' + _result_text[-900:]
                         from backend.tools.injection_guard import _detect_injection as _det_inj_b
                         _inj, _sev, _rule, _score, _reason = _det_inj_b(_scan_text)
                         if _inj:
@@ -3621,10 +3665,12 @@ def run_tool_loop(agent: Dict[str, Any],
             # and UI timeline all receive the redacted result.  Fail-open: an
             # unexpected error passes the original through (same style as the
             # base64 filter below).
+            _page_safe = True
             try:
                 from backend.services.secret_redaction import redact_obj
                 tool_result = redact_obj(tool_result)
             except Exception:
+                _page_safe = False
                 _logger.warning("secret_redaction failed for %r — passing through",
                                 fn_name, exc_info=True)
 
@@ -3640,13 +3686,12 @@ def run_tool_loop(agent: Dict[str, Any],
                 _exit_code = tool_result.get('exit_code', 0)
 
             # --- RTK split-path compression ---
-            _rtk_failed = False
             try:
                 _cmd = _extract_command(fn_name, args)
                 compressed_str = _get_rtk_registry().compress(_cmd, _exit_code, result_str)
             except Exception:
                 _logger.warning("RTK compression failed for %r — falling back to truncation", fn_name, exc_info=True)
-                _rtk_failed = True
+                _page_safe = False
                 compressed_str = result_str
 
             # --- Base64 blob filtering ---
@@ -3665,23 +3710,11 @@ def run_tool_loop(agent: Dict[str, Any],
                         fn_name, _before_b64 - _after_b64,
                     )
             except Exception:
+                _page_safe = False
                 _logger.warning(
                     "base64_filter failed for %r — skipping",
                     fn_name, exc_info=True,
                 )
-
-            # --- Hard truncation safety net ---
-            # Runs even when RTK succeeded but returned uncompressed oversized
-            # output (e.g. no filter matched).  This is the final backstop
-            # against sending multi-megabyte tool outputs to the LLM and
-            # triggering "Conversation is too long" errors.
-            if len(compressed_str) > MAX_TOOL_RESULT_CHARS:
-                remaining = len(compressed_str) - MAX_TOOL_RESULT_CHARS
-                compressed_str = (compressed_str[:MAX_TOOL_RESULT_CHARS] +
-                                  f"\n...[truncated — {remaining} chars omitted]")
-                if not _rtk_failed:
-                    _logger.info("Hard-truncated %r output: %d -> %d chars (RTK returned uncompressed)", 
-                                 fn_name, len(result_str), MAX_TOOL_RESULT_CHARS)
 
             # Structured result for timeline/UI — always full data, never truncated
             if isinstance(tool_result, dict):
@@ -3790,11 +3823,17 @@ def run_tool_loop(agent: Dict[str, Any],
             chatlog.append({'type': 'tool_output', 'session_id': session_id,
                             'content': result_str, 'tool_call_id': _tc['id'], 'error': has_error,
                             'function': fn_name, **_timeline_extra})
-            # LLM messages get COMPRESSED content (token savings)
+            # Create references only after all gates have accepted this result.
+            # Reserve a read and a final answer. Never page an error or a page.
+            _store = (_pages if _pages is not None and _page_safe and not _approval_info
+                      and _iteration < max_tool_iterations - 2 and can_page(tool_result)
+                      and _reader_allowed() else None)
+            _model_result = render_output(compressed_str, fn_name, _store, MAX_TOOL_RESULT_CHARS,
+                                          filtered_text=compressed_str != result_str)
             messages.append({
                 "role": "tool",
                 "tool_call_id": _tc['id'],
-                "content": compact_tool_json(compressed_str)
+                "content": _model_result
             })
 
             # Sliding-window tool+args loop detection (window=10, threshold=5).

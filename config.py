@@ -352,6 +352,7 @@ AGENT_PARALLEL_TOOL_WAIT_TIMEOUT = _get_env_int(
 
 # Keep a stable core and expose infrequent tools through turn-local discovery.
 SELECTIVE_TOOL_EXPOSURE = _get_env_bool("SELECTIVE_TOOL_EXPOSURE", True)
+TOOL_RESULT_PAGING = _get_env_bool("TOOL_RESULT_PAGING", True)
 
 # Same-turn context projection. Enforced mode sends the validated bounded payload;
 # shadow mode emits attribution while sending canonical messages, and off disables

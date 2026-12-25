@@ -89,7 +89,10 @@ class TestDetectType:
         assert _detect_type("UEsDBBQAAAAIAO") == "ZIP"
 
     def test_webp(self):
-        assert _detect_type("UklGRiAAAABXRUJQVlA4") == "WAV"  # WAV/WebP share prefix
+        assert _detect_type("UklGRiAAAABXRUJQVlA4") == "WebP"
+
+    def test_wave_distinguishes_riff_form_type(self):
+        assert _detect_type("UklGRiAAAABXQVZFZm10IA==") == "WAV"
 
     def test_unknown_type(self):
         assert _detect_type("QWERTYUIOPASDFGHJKL") == "base64"
