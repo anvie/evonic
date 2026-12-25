@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from contextlib import contextmanager
+from dataclasses import replace
 from io import BytesIO
 import hashlib
 import ipaddress
@@ -350,6 +351,20 @@ def execute(agent: dict, args: dict) -> dict:
             return _compose(agent, args, request, config)
         provider = _resolve_provider(args, config)
         with _request_budget(agent, config, request.count):
+            if "reference_image_ids" in args:
+                from backend.tools.lib.photo_inputs import load_photo
+
+                ids = args["reference_image_ids"]
+                if (not isinstance(ids, list) or not 1 <= len(ids) <= 2
+                        or any(type(i) is not int for i in ids) or len(set(ids)) != len(ids)):
+                    raise ImageGenerationError(SafeErrorCode.INVALID_REQUEST, "Provide one or two distinct photo IDs.")
+                if not provider.capabilities.supports_reference_images:
+                    raise ImageGenerationError(SafeErrorCode.INVALID_REQUEST, "Provider cannot use reference images.")
+                try:
+                    photos = tuple(load_photo(agent, i) for i in ids)
+                except ValueError as exc:
+                    raise ImageGenerationError(SafeErrorCode.INVALID_REQUEST, str(exc)) from exc
+                request = replace(request, reference_image_ids=tuple(ids), reference_images=photos)
             result = provider_registry.generate(request, config, provider_id=provider.id)
             if len(result.artifacts) > request.count:
                 raise ImageGenerationError(SafeErrorCode.ARTIFACT_INVALID, "Provider returned more images than requested.")

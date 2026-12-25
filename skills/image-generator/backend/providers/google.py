@@ -58,6 +58,7 @@ class GoogleGeminiProvider(ImageProvider):
         max_images_per_request=1,
         supported_output_formats=("png", "jpeg"),
         supported_models=_SUPPORTED_MODELS,
+        supports_reference_images=True,
     )
     config_fields: Sequence[ProviderConfigField] = (
         ProviderConfigField(
@@ -150,8 +151,11 @@ class GoogleGeminiProvider(ImageProvider):
     def generate(self, request: ImageGenerationRequest, config: Mapping[str, Any]) -> ImageGenerationResult:
         credential = self._credential(config)
         model = self._model(request, config)
+        parts = [{"text": request.prompt}]
+        for mime, data in request.reference_images:
+            parts.append({"inlineData": {"mimeType": mime, "data": base64.b64encode(data).decode("ascii")}})
         payload = {
-            "contents": [{"role": "user", "parts": [{"text": request.prompt}]}],
+            "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
         }
         aspect_ratio = _ASPECT_RATIO_BY_SIZE.get(request.size)

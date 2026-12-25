@@ -7,6 +7,14 @@
       "parameters": {
         "type": "object",
         "properties": {
+          "reference_image_ids": {
+            "type": "array",
+            "items": {"type": "integer", "minimum": 1},
+            "minItems": 1,
+            "maxItems": 2,
+            "uniqueItems": true,
+            "description": "For creative edits only. Send these session photo IDs to a reference-capable provider (Google Gemini). To preserve a face exactly use original_attachment_id instead."
+          },
           "original_attachment_id": {
             "type": "integer",
             "description": "Preserve this session photo in a local banner. Use prompt for the exact printed headline, organization for the sender, size e.g. 1080x1350. No external provider. If multiple photos are ambiguous, ask which one."

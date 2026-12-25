@@ -46,7 +46,7 @@ class DeterministicMockProvider(ImageProvider):
         supports_seed=True,
         supports_style=True,
         supports_transparency=True,
-        supports_reference_images=True,
+        supports_reference_images=False,
     )
     config_fields = (
         ProviderConfigField(

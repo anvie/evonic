@@ -156,3 +156,31 @@ Known ComfyUI quirks handled automatically:
 * Local providers may use HTTP and private addresses directly.
 * Cloud providers (Google Gemini, OpenRouter) still require HTTPS and a publicly
   routable host.
+
+## Photos from the current conversation
+
+For a banner that must keep a person's original photo, use local composition.
+Use the photo identified in the reply. Ask which photo to use if multiple
+attachments could match. Pass the exact text to print.
+
+```json
+{
+  "original_attachment_id": 102,
+  "prompt": "Selamat Hari Sains",
+  "organization": "DEMO",
+  "size": "1080x1350"
+}
+```
+
+This creates one PNG locally, with each side between 512 and 2048 pixels.
+The photo is oriented and scaled proportionally. Send the verified result
+via `send_file` using `/_self/artifacts/<filename>` and check for success.
+
+For creative edits, `reference_image_ids` accepts one or two distinct numeric
+attachment IDs. The selected provider must advertise `supports_reference_images`.
+The Gemini adapter transmits the selected photos and prompt to Google.
+Generative edits can change facial features. Unsupported providers reject
+this request without generating a replacement from text.
+
+Both modes require a single-frame JPEG, PNG or WebP from the current agent
+and session. The per-photo limits are 5 MiB, 8192 pixels per side and 16 MP.
