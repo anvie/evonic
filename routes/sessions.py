@@ -115,17 +115,20 @@ def _process_upload(file_storage, agent_id: str, session_id: str,
 
     # --- Sync to remote workplace if applicable (Phase 3: proactive sync) ---
     workplace_path = None
+    backend = None
+    sync_failed = False
     try:
         agent = db.get_agent(agent_id)
         if agent and (agent.get('workplace_id') or agent.get('sandbox_enabled')):
-            from backend.tools._ensure_workplace_file import ensure_workplace_file
+            from backend.tools._ensure_workplace_file import prepare_workplace_file
             # The DB row carries no session_id; pass it so the upload-time copy
             # lands in the same session-scoped staging dir as read_attachment.
-            workplace_path = ensure_workplace_file(
+            workplace_path, backend = prepare_workplace_file(
                 target_path, {**agent, 'session_id': session_id}
             )
             attachment_info['workplace_path'] = workplace_path
     except Exception as e:
+        sync_failed = True
         _logger.warning(
             "Failed to sync attachment to remote workplace for agent %s: %s",
             agent_id, e
@@ -153,7 +156,12 @@ def _process_upload(file_storage, agent_id: str, session_id: str,
 
     # --- Document (PDF/Office): extract text via anydoc ---
     if _is_anydoc(mime_type, target_path):
-        text = _read_anydoc_text(target_path, offset=1)
+        if sync_failed:
+            text = "[Attachment sync failed. Retry with read_attachment.]"
+        else:
+            text = _read_anydoc_text(
+                target_path, 1, backend, workplace_path
+            )
         prefix = f"[Attached file: {original_name}]\n```\n{text}\n```"
         if workplace_path:
             prefix = f"[Workplace path: {workplace_path}]\n" + prefix

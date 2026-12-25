@@ -64,13 +64,20 @@ def ensure_workplace_file(local_path: str, agent: dict) -> str:
     Raises:
         RuntimeError: If the file cannot be transferred to the remote backend.
     """
+    return prepare_workplace_file(local_path, agent)[0]
+
+
+def prepare_workplace_file(local_path: str, agent: dict):
+    """Return the visible path and the exact backend used for staging, if any."""
+    from backend.tools.lib.simulation_scope import force_sandbox
+
     agent = agent or {}
     workplace_id = agent.get('workplace_id')
     sandbox_enabled = agent.get('sandbox_enabled', False)
 
     # No workplace and no sandbox ─ path is already accessible
-    if not workplace_id and not sandbox_enabled:
-        return local_path
+    if not workplace_id and not sandbox_enabled and not force_sandbox(agent):
+        return local_path, None
 
     # Path must exist locally before we can transfer it
     if not os.path.isfile(local_path):
@@ -104,10 +111,10 @@ def ensure_workplace_file(local_path: str, agent: dict) -> str:
                     local_path.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')))
     if isinstance(existing, dict) and existing.get('size', -1) == expected_size:
         if not verify_photo:
-            return resolved_dest
+            return resolved_dest, backend
         with open(local_path, 'rb') as source:
             if backend.cat_file_bytes(resolved_dest).get('bytes') == source.read():
-                return resolved_dest
+                return resolved_dest, backend
 
     # Read file bytes from the host filesystem only when a transfer is needed
     with open(local_path, 'rb') as f:
@@ -136,4 +143,4 @@ def ensure_workplace_file(local_path: str, agent: dict) -> str:
         raise RuntimeError("Staged photo failed read-back verification.")
 
     # Return the backend-visible path: the host path is meaningless inside the sandbox
-    return resolved_dest
+    return resolved_dest, backend

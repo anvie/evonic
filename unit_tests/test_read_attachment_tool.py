@@ -206,3 +206,75 @@ def test_mock_shape_matches_execute(tmp_path, monkeypatch):
     assert real_keys in ({'result'}, {'error'})
     # Same contract: both result-shaped (or both error-shaped) in the happy path.
     assert real_keys == mock_keys
+
+
+@pytest.mark.parametrize('converter', ['anydoc', 'pypdf', 'host', 'missing', 'timeout', 'broken'])
+def test_sandbox_document_upload_and_read(tmp_path, monkeypatch, converter):
+    """Run the actual reader in a separate interpreter with sandbox-only packages."""
+    import io
+    import subprocess
+    import sys
+    from pathlib import Path
+    from werkzeug.datastructures import FileStorage
+    from routes.sessions import _process_upload
+
+    monkeypatch.chdir(tmp_path)
+    agent = dict(id=_make_agent('sandbox_pdf'), session_id='s1', sandbox_enabled=True)
+    monkeypatch.setattr(db, 'get_agent', lambda aid: agent)
+    sandbox = tmp_path / "agent's sandbox"
+    sandbox.mkdir()
+    from unittest.mock import Mock
+    host = Mock()
+    host.to_markdown_bytes.side_effect = lambda data: 'head\n' * 9 + 'host: ' + data.decode()
+    monkeypatch.setitem(sys.modules, 'anydoc', None if converter == 'missing' else host)
+    if converter == 'broken':
+        (sandbox / 'anydoc.py').write_text(
+            "def to_markdown_bytes(data): raise ValueError('invalid document')")
+    elif converter == 'anydoc':
+        (sandbox / 'anydoc.py').write_text(
+            "def to_markdown_bytes(data): return 'x' * 70000 + '\\n' + data.decode()")
+    elif converter == 'pypdf':
+        (sandbox / 'pypdf.py').write_text(
+            "class PdfReader:\n"
+            "    def __init__(self, path): self.pages = [self]; self.path = path\n"
+            "    def extract_text(self): return 'x' * 70000 + '\\n' + open(self.path).read()")
+
+    class Backend:
+        def resolve_path(self, path):
+            return str(sandbox / Path(path).name)
+
+        def file_stat(self, path):
+            return {'size': os.path.getsize(path)} if os.path.exists(path) else {}
+
+        def write_file_bytes(self, path, data, create_dirs=True):
+            Path(path).write_bytes(b'changed content' if converter == 'host' else data)
+            return {}
+
+        def run_python(self, code, timeout, env):
+            if converter == 'timeout':
+                return {'error': 'Execution timed out', 'exit_code': -1}
+            proc = subprocess.run([sys.executable, '-S', '-'], cwd=sandbox, input=code,
+                                  env={'PATH': ''}, capture_output=True, text=True, timeout=timeout)
+            return dict(stdout=proc.stdout, stderr=proc.stderr, exit_code=proc.returncode)
+
+    monkeypatch.setattr('backend.tools.lib.exec_backend.registry.get_backend',
+                        lambda sid, ctx: Backend())
+    upload = FileStorage(stream=io.BytesIO(b'sandbox content'), filename='sample.pdf',
+                         content_type='application/pdf')
+    preview = _process_upload(upload, agent['id'], 's1', 'user', None)
+    aid = preview['attachment_info']['attachment_id']
+    result = ra.execute(agent, {'attachment_id': aid, 'offset': 10})['result']
+    if converter == 'host':
+        assert '10: host: sandbox content' in preview['text_prefix']
+        assert 'showing lines 10-10' in result
+        assert '10: host: sandbox content' in result
+        return
+    host.to_markdown_bytes.assert_not_called()
+    if converter in ('missing', 'timeout', 'broken'):
+        expected = {'missing': 'install', 'timeout': 'Execution timed out',
+                    'broken': 'invalid document'}[converter]
+        assert expected in preview['text_prefix']
+        assert expected in result
+    else:
+        assert 'offset=2' in preview['text_prefix']
+        assert '10: sandbox content' in result

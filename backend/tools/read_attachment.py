@@ -16,7 +16,6 @@ from backend.tools.read_file import read_file as _read_text_file
 
 
 _ATTACHMENTS_ROOT = os.path.join('data', 'attachments')
-_DOC_TEXT_CAP_BYTES = 100 * 1024  # 100 KB cap on extracted document text
 
 # Document formats handled by the optional `anydoc` converter
 # (firecrawl-anydoc, imports as `anydoc`). When not installed these fall
@@ -130,73 +129,41 @@ def _format_metadata(row: Optional[Dict[str, Any]], fallback_path: str,
     return header + "\n\n" + json.dumps(meta, indent=2)
 
 
-def _read_anydoc_text(path: str, offset: int) -> str:
-    """Convert a document (PDF or office format) to Markdown via anydoc; paginate by line.
+def _read_anydoc_text(host_path: str, offset: int, backend=None, workplace_path=None) -> str:
+    """Read and paginate in the environment that holds the staged attachment."""
+    from backend.tools import _document
 
-    anydoc is an optional dependency (firecrawl-anydoc, imports as `anydoc`).
-    When unavailable, or when conversion fails, fall back to a metadata block.
-    """
+    filename = os.path.basename(host_path)
+    path = workplace_path if backend is not None else host_path
     try:
-        import anydoc  # type: ignore
-    except ImportError:
-        return _format_metadata(None, path, None) + (
-            "\n\n[Document text extraction unavailable: install 'firecrawl-anydoc' to enable]"
+        if backend is None:
+            return _document.read_document(path, filename, offset)
+
+        # The execution environment need not have Evonic installed.
+        import inspect
+        code = inspect.getsource(_document) + (
+            f"\nrun({path!r}, {filename!r}, {offset!r})\n"
         )
-
-    try:
-        with open(path, 'rb') as fh:
-            data = fh.read()
-        body = anydoc.to_markdown_bytes(data)
-    except Exception as e:
-        return _format_metadata(None, path, None) + f"\n\n[Document conversion failed: {e}]"
-
-    if not body or not body.strip():
-        return (
-            "[Document contains no extractable text — it may be image-only or scanned. "
-            "Returning metadata instead.]\n\n"
-            + json.dumps({
-                'filename': os.path.basename(path),
-                'mime_type': None,
-                'path': path,
-            }, indent=2)
-        )
-
-    # Cap output size before rendering.
-    truncated = len(body) > _DOC_TEXT_CAP_BYTES
-    if truncated:
-        body = body[:_DOC_TEXT_CAP_BYTES]
-
-    # Paginate by lines using read_file core for consistency. Write to a temp
-    # buffer is unnecessary — render manually since content already in memory.
-    lines = body.splitlines()
-    total_lines = len(lines)
-    start_idx = max(0, min(offset - 1, max(total_lines - 1, 0)))
-    chunk_chars = 8000
-    output_lines = []
-    chars = 0
-    end_idx = start_idx
-    for i in range(start_idx, total_lines):
-        line_str = f"{i + 1}: {lines[i].rstrip()}"
-        if chars + len(line_str) + 1 > chunk_chars and output_lines:
-            break
-        output_lines.append(line_str)
-        chars += len(line_str) + 1
-        end_idx = i + 1
-    header_line = (
-        f"[Document: {os.path.basename(path)} | {total_lines} extracted lines | "
-        f"showing lines {start_idx + 1}-{end_idx}"
-        + (" | text truncated at 100KB" if truncated else "")
-        + "]"
-    )
-    content = "\n".join(output_lines)
-    if end_idx < total_lines:
-        remaining = total_lines - end_idx
-        footer = (
-            f"\n[...{remaining} lines remaining. "
-            f"Call read_attachment with offset={end_idx + 1} to continue.]"
-        )
-        return f"{header_line}\n\n{content}{footer}"
-    return f"{header_line}\n\n{content}"
+        result = backend.run_python(code, timeout=30, env={})
+        if result.get('exit_code') == 42 and not result.get('error'):
+            # Only parse the original authorized upload on the host. The staged
+            # copy and any paths returned by the backend are agent-controlled.
+            return _document.read_document(host_path, filename, offset, display_path=path)
+        if result.get('error') or result.get('exit_code') or not result.get('stdout'):
+            detail = result.get('error') or result.get('stderr') or 'No output'
+            raise RuntimeError(detail.strip()[-500:])
+        return result['stdout'].rstrip('\n')
+    except _document.ConverterUnavailable:
+        packages = "'firecrawl-anydoc'"
+        if backend is not None and filename.lower().endswith('.pdf'):
+            packages += " or 'pypdf'"
+        location = 'agent environment' if backend is not None else 'Evonic host'
+        message = f"Document text extraction unavailable: install {packages} in the {location}"
+    except Exception as exc:
+        message = f"Document conversion failed: {exc}"
+    # A backend path cannot be stat'ed on the host.
+    metadata = {'filename': filename, 'file_path': path} if backend is not None else None
+    return _format_metadata(metadata, path) + f"\n\n[{message}]"
 
 
 def execute(agent, args: dict) -> dict:
@@ -263,8 +230,8 @@ def execute(agent, args: dict) -> dict:
     # because _read_text_file routes through the execution backend when the
     # agent has a workplace, and would otherwise fail to find the file.
     try:
-        from backend.tools._ensure_workplace_file import ensure_workplace_file
-        workplace_path = ensure_workplace_file(resolved_path, agent)
+        from backend.tools._ensure_workplace_file import prepare_workplace_file
+        workplace_path, backend = prepare_workplace_file(resolved_path, agent)
     except (ImportError, RuntimeError) as e:
         return {"error": f"Failed to prepare attachment for workplace: {e}"}
 
@@ -274,7 +241,9 @@ def execute(agent, args: dict) -> dict:
     # execution backend, and the original host path for direct filesystem access.
     assert resolved_path is not None  # guaranteed by the isfile checks above
     if _is_anydoc(mime_type, resolved_path):
-        return {"result": _read_anydoc_text(resolved_path, offset)}
+        return {"result": _read_anydoc_text(
+            resolved_path, offset, backend, workplace_path
+        )}
 
     if _is_textish(mime_type, resolved_path):
         return {"result": _read_text_file(workplace_path, offset=offset)}
