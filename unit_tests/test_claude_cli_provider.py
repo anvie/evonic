@@ -33,7 +33,7 @@ def test_plain_completion_disables_builtin_tools_and_maps_usage():
     assert result["response"]["choices"][0]["message"]["content"] == "Hello!"
     assert result["response"]["usage"] == {
         "prompt_tokens": 612, "completion_tokens": 5, "total_tokens": 617,
-        "prompt_tokens_details": {"cached_tokens": 10}}
+        "prompt_tokens_details": {"cached_tokens": 10, "cache_creation_tokens": 600}}
     assert cmd[cmd.index("--tools") + 1] == ""
     for flag in ("--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands"):
         assert flag in cmd

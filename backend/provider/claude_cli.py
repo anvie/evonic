@@ -568,9 +568,8 @@ def send_request(
         text = _strip_native_markup(text)
 
     usage = data.get("usage") or {}
-    cached = usage.get("cache_read_input_tokens", 0) or 0
-    prompt_tokens = (usage.get("input_tokens", 0) or 0) + cached + (
-        usage.get("cache_creation_input_tokens", 0) or 0)
+    from backend.llm_usage_events import anthropic_prompt_usage
+    prompt_tokens, prompt_details = anthropic_prompt_usage(usage)
     completion_tokens = usage.get("output_tokens", 0) or 0
     message: Dict[str, Any] = {"role": "assistant", "content": text}
     if tool_calls:
@@ -588,7 +587,7 @@ def send_request(
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "total_tokens": prompt_tokens + completion_tokens,
-                "prompt_tokens_details": {"cached_tokens": cached},
+                "prompt_tokens_details": prompt_details,
             },
         },
         "duration_ms": duration_ms,

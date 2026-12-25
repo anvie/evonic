@@ -39,6 +39,18 @@ class _PrefetchEntry:
     # entry whose epoch no longer matches the session's current epoch (a clear
     # happened in between), so a pre-clear history is never served.
     context_epoch: int = 0
+    db_agent_id: Optional[str] = None
+    inject_datetime: bool = False
+
+    def matches_turn(self, ctx, agent, db_agent_id):
+        """A session key alone is insufficient for delegated or shared chats."""
+        return (self.agent_id == agent['id'] and self.session_id == ctx.session_id
+                and self.db_agent_id == db_agent_id
+                and self.agent_context.get('user_id') == ctx.external_user_id
+                and self.agent_context.get('channel_id') == ctx.channel_id
+                and self.agent_context.get('workplace_id') == (agent.get('workplace_id') or None)
+                and self.inject_datetime == bool(agent.get('inject_datetime'))
+                and not agent.get('injected_system_vars'))
 
 
 class TurnPrefetcher:
@@ -73,6 +85,8 @@ class TurnPrefetcher:
         The prefetch task re-loads messages from disk so that the next
         turn can skip the I/O.
         """
+        if agent.get('injected_system_vars'):
+            return  # Expanded session variables must never outlive their turn.
         session_id = ctx.session_id
         agent_id = agent['id']
         db_agent_id = getattr(ctx, 'session_db_agent_id', None) or agent_id
@@ -92,10 +106,10 @@ class TurnPrefetcher:
             from models.chatlog import chatlog_manager
             from backend.agent_runtime import context as _ctx
             from backend.agent_runtime import simulation_spec as sim_spec
-            from backend.channels.registry import channel_manager
 
             # Rebuild system prompt (may have changed since last turn)
-            fresh_system_prompt = _ctx.build_system_prompt(agent)
+            fresh_system_prompt = ("" if agent.get("inject_datetime")
+                                   else _ctx.build_system_prompt(agent))
 
             # Rebuild tools
             fresh_tools = _ctx.build_tools(agent, channel_id=ctx.channel_id,
@@ -302,50 +316,8 @@ class TurnPrefetcher:
                    and fresh_messages[-1].get('role') == 'assistant'):
                 fresh_messages.pop()
 
-            # Inject inter-agent context notes
-            if ctx.external_user_id.startswith("__agent__"):
-                _other_id = ctx.external_user_id[len("__agent__"):]
-                _other_agent = db.get_agent(_other_id)
-                _other_name = _other_agent.get('name', _other_id) if _other_agent else _other_id
-                if (getattr(ctx, 'session_db_agent_id', None)
-                        and ctx.session_db_agent_id != agent_id):
-                    _db_owner = db.get_agent(ctx.session_db_agent_id)
-                    _db_owner_name = (_db_owner.get('name', ctx.session_db_agent_id)
-                                      if _db_owner else ctx.session_db_agent_id)
-                    _context_note = (
-                        "## Inter-Agent Session (Cross-Agent Processing)\n"
-                        f"You are processing a shared session owned by **{_db_owner_name}** "
-                        f"(id: `{ctx.session_db_agent_id}`)."
-                    )
-                else:
-                    _context_note = (
-                        "## Inter-Agent Session\n"
-                        f"You are currently in a private session with another agent: "
-                        f"**{_other_name}** (id: `{_other_id}`)."
-                    )
-                fresh_messages.insert(1, {"role": "system", "content": _context_note})
-
-            # Inject channel-specific instructions
-            if ctx.channel_id:
-                chan_inst = channel_manager.get_channel_instance(ctx.channel_id)
-                if chan_inst:
-                    chan_instr = chan_inst.get_system_instructions()
-                    if chan_instr:
-                        fresh_messages.insert(1, {"role": "system", "content": chan_instr})
-
-            # Inject trusted channel sender identity.  Skip if already present in
-            # the message list (from JSONL history) to avoid duplicate blocks.
-            _already_injected = any(
-                "## Current User" in (m.get("content") or "")
-                for m in fresh_messages[:6]
-            )
-            if not _already_injected:
-                user_id_ctx = _ctx.build_user_identity_context(
-                    ctx.channel_id, ctx.external_user_id,
-                )
-                if user_id_ctx:
-                    fresh_messages.insert(1, {"role": "system", "content": user_id_ctx})
-
+            # Runtime adds trusted identity, channel and delegation instructions
+            # once, in the same order for prefetched and cold history.
             # Record last user message for staleness detection
             last_user = ""
             for m in reversed(fresh_messages):
@@ -359,6 +331,8 @@ class TurnPrefetcher:
                 messages=fresh_messages,
                 tools=fresh_tools,
                 system_prompt=fresh_system_prompt,
+                db_agent_id=db_agent_id,
+                inject_datetime=bool(agent.get('inject_datetime')),
                 agent_context=fresh_agent_context,
                 summary_watermark=(summary_record.get('last_message_ts')
                                    if summary_record else None),

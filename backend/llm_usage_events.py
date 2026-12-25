@@ -116,6 +116,16 @@ def _flatten_messages(messages: Optional[List[Dict[str, Any]]]) -> str:
     return "\n".join(parts)
 
 
+def anthropic_prompt_usage(usage: dict) -> tuple[int, dict]:
+    """Anthropic's base input excludes both cache reads and creation."""
+    details = {}
+    if usage.get("cache_read_input_tokens") is not None:
+        details["cached_tokens"] = usage["cache_read_input_tokens"]
+    if usage.get("cache_creation_input_tokens") is not None:
+        details["cache_creation_tokens"] = usage["cache_creation_input_tokens"]
+    return (usage.get("input_tokens") or 0) + sum(details.values()), details
+
+
 def record_llm_usage(*,
                      model: Optional[str],
                      provider: Optional[str] = None,
@@ -123,6 +133,9 @@ def record_llm_usage(*,
                      completion_tokens: int = 0,
                      total_tokens: int = 0,
                      cached_tokens: int = 0,
+                     cache_read_available: Optional[bool] = None,
+                     cache_creation_tokens: Optional[int] = None,
+                     tools: Optional[List[Dict[str, Any]]] = None,
                      reasoning_tokens: int = 0,
                      usage_details_available: bool = False,
                      duration_ms: int = 0,
@@ -137,7 +150,7 @@ def record_llm_usage(*,
     try:
         estimated = False
         if prompt_tokens <= 0 and messages:
-            prompt_tokens = estimate_tokens(_flatten_messages(messages))
+            prompt_tokens = estimate_context_tokens(messages, tools)
             estimated = True
         if completion_tokens <= 0 and response_text:
             completion_tokens = estimate_tokens(response_text)
@@ -157,6 +170,8 @@ def record_llm_usage(*,
             'completion_tokens': int(completion_tokens or 0),
             'total_tokens': int(total_tokens or 0),
             'cached_tokens': int(cached_tokens or 0),
+            'cache_read_available': cache_read_available,
+            'cache_creation_tokens': cache_creation_tokens,
             'reasoning_tokens': int(reasoning_tokens or 0),
             'usage_details_available': bool(usage_details_available),
             'duration_ms': int(duration_ms or 0),

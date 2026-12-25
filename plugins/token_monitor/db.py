@@ -74,6 +74,8 @@ class UsageDB:
             for name, definition in (
                 ('provider', "TEXT NOT NULL DEFAULT ''"),
                 ('cached_tokens', 'INTEGER NOT NULL DEFAULT 0'),
+                ('cache_read_available', 'INTEGER'),
+                ('cache_creation_tokens', 'INTEGER'),
                 ('reasoning_tokens', 'INTEGER NOT NULL DEFAULT 0'),
                 ('usage_details_available', 'INTEGER NOT NULL DEFAULT 0'),
             ):
@@ -91,19 +93,22 @@ class UsageDB:
                prompt_tokens: int, completion_tokens: int, total_tokens: int,
                estimated: bool = False, duration_ms: int = 0,
                provider: Optional[str] = None, cached_tokens: int = 0,
+               cache_read_available: Optional[bool] = None,
+               cache_creation_tokens: Optional[int] = None,
                reasoning_tokens: int = 0, usage_details_available: bool = False) -> None:
         with self._connect() as conn:
             conn.execute("""
                 INSERT INTO token_usage (source, agent_id, agent_name, session_id, model,
                                          prompt_tokens, completion_tokens, total_tokens,
                                          estimated, provider, cached_tokens, reasoning_tokens,
-                                         usage_details_available, duration_ms, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                         usage_details_available, duration_ms, created_at,
+                                         cache_read_available, cache_creation_tokens)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (source or 'other', agent_id, agent_name, session_id, model or '',
                   int(prompt_tokens or 0), int(completion_tokens or 0), int(total_tokens or 0),
                   1 if estimated else 0, provider or '', int(cached_tokens or 0),
                   int(reasoning_tokens or 0), 1 if usage_details_available else 0,
-                  int(duration_ms or 0), _now()))
+                  int(duration_ms or 0), _now(), cache_read_available, cache_creation_tokens))
 
     # ── Aggregations ──────────────────────────────────────────────────
     @staticmethod
@@ -144,6 +149,21 @@ class UsageDB:
                           COALESCE(SUM(estimated), 0) AS estimated_calls,
                           COALESCE(SUM(usage_details_available), 0) AS detailed_calls
                    FROM token_monitor_snapshot''').fetchone())
+
+            # Historical zeroes may mean missing telemetry. Only explicit,
+            # valid readings belong in the two hit-rate denominators.
+            totals.update(conn.execute("""
+                SELECT COUNT(*) AS cache_observed_calls,
+                       SUM(cached_tokens > 0) AS cache_hit_calls,
+                       SUM(prompt_tokens) AS cache_observed_input,
+                       SUM(prompt_tokens - cached_tokens) AS uncached_input_tokens,
+                       AVG(cached_tokens > 0) AS cache_request_hit_rate,
+                       1.0 * SUM(cached_tokens) / SUM(prompt_tokens) AS cache_token_hit_rate,
+                       SUM(cache_creation_tokens) AS cache_creation_tokens
+                FROM token_monitor_snapshot
+                WHERE cache_read_available = 1 AND estimated = 0
+                  AND prompt_tokens > 0 AND cached_tokens BETWEEN 0 AND prompt_tokens
+            """).fetchone())
 
             def grouped(column: str) -> List[Dict[str, Any]]:
                 return [dict(row) for row in conn.execute(

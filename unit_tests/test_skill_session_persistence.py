@@ -413,3 +413,184 @@ class TestClearSessionRemovesSkillState:
             mock_db.clear_session.return_value = None
             rt.clear_session(AGENT_ID, 'user-1')
         assert 'sess-other' in rt._session_skill_mds
+
+
+def test_restored_skill_stays_stable_until_unloaded(rt):
+    rt._session_skill_mds[SESSION_ID] = {SKILL_ID: SKILL_SYSTEM_MD}
+    snapshots = []
+    replies = iter([_llm_tool_call("skill_tool_a"), _llm_tool_call("unload_skill", cid="c2"), _llm_text()])
+
+    def respond(*args, **kwargs):
+        snapshots.append([m.copy() for m in kwargs["messages"]])
+        return next(replies)
+
+    def execute(name, args):
+        if name == "skill_tool_a":
+            return {"items": [1, 2], "text": "a, b"}
+        return _unload_skill_executor()(name, args)
+
+    rt._session_skill_tools[SESSION_ID] = {SKILL_ID: list(SKILL_TOOLS)}
+    _run_turn(rt, respond, executor=execute)
+    blocks = [[m["content"] for m in snapshot if m["role"] == "system"]
+              for snapshot in snapshots]
+    assert blocks[0] == blocks[1]
+    assert SKILL_SYSTEM_MD in "\n".join(blocks[1])
+    assert SKILL_SYSTEM_MD not in "\n".join(blocks[2])
+    tool = next(m for m in snapshots[1] if m["role"] == "tool")
+    assert tool["content"] == '{"items":[1,2],"text":"a, b"}'
+
+
+def test_interleaved_requests_preserve_only_own_state_and_skill(rt):
+    from backend.agent_state import AgentState
+    from backend.llm_client import _normalize_system_messages
+
+    observed = []
+
+    def capture(*args, **kwargs):
+        observed.append(_normalize_system_messages(kwargs["messages"])[0]["content"])
+        return _llm_text("Completed the requested check.")
+
+    rt._mock_llm.chat_completion.side_effect = capture
+    for sid, mode, minute in [("alpha", "plan", 10), ("beta", "execute", 11), ("alpha", "execute", 12)]:
+        rt._session_skill_mds[sid] = {"help": f"private-skill-{sid}"}
+        state = AgentState(mode=mode)
+        state.set_state("private", f"private-state-{sid}")
+        ctx = {"id": AGENT_ID, "session_id": sid, "user_id": sid, "assigned_tool_ids": [],
+               "channel_id": None, "agent_state": state, "_turn_clock": f"12:{minute}"}
+        messages = [{"role": "system", "content": "Stable policy"}, {"role": "user", "content": "Inspect"}]
+        rt._run_tool_loop({"id": AGENT_ID}, ctx, messages, [], sid)
+        system = observed[-1]
+        assert system.startswith(f"Stable policy\n\n## Skill Context: help\n\nprivate-skill-{sid}")
+        assert system.count("## Agent State") == 1
+        assert f"**Mode**: {mode}" in system and system.endswith(f"12:{minute}")
+        assert f"private-state-{sid}" in system
+        assert ("beta" if sid == "alpha" else "alpha") not in system
+        assert not any("## Agent State" in str(m) for m in messages)
+
+
+def _catalog_turn(rt, responses, session=SESSION_ID, *, enabled=True, subagent=False,
+                  builtins=True, user='hi', state=None, extra=()):
+    from scripts.benchmark_tool_exposure import fixture
+
+    tools = fixture() + [{'type': 'function', 'function': {'name': 'use_skill'}}]
+    tools.extend(extra)
+    catalog = []
+    replies = iter(responses)
+
+    def respond(*args, **kwargs):
+        catalog.append(list(kwargs['tools']))
+        return next(replies)
+
+    rt._mock_llm.chat_completion.side_effect = respond
+    agent = {'id': AGENT_ID, 'builtin_tools_enabled': builtins}
+    ctx = {'id': AGENT_ID, 'user_id': 'u', 'channel_id': None, 'session_id': session,
+           'assigned_tool_ids': [t['function']['name'] for t in tools], 'is_super': False,
+           'is_subagent': subagent, 'agent_state': state}
+    with patch('backend.agent_runtime.llm_loop.SELECTIVE_TOOL_EXPOSURE', enabled):
+        rt._run_tool_loop(agent, ctx, [{'role': 'user', 'content': user}], tools, session)
+    assert 'load_tool_schemas' not in ctx['assigned_tool_ids']
+    return [{t['function']['name']: t for t in group} for group in catalog]
+
+
+def test_discovery_preserves_tool_access_guard_and_session_isolation(rt):
+    executor = MagicMock(return_value={'status': 'completed'})
+    rt._mock_tr.get_real_executor.return_value = executor
+    rt._mock_tr.get_builtin_executor.return_value = _use_skill_executor()
+    with patch('backend.plugin_manager.check_tool_guards', return_value=None) as guard:
+        views = _catalog_turn(rt, [
+            _llm_tool_call('use_skill', cid='skill'),
+            _llm_tool_call('calculator', {'expression': '1+2'}, cid='calc1'),
+            _llm_tool_call('calculator', {'expression': '3+4'}, cid='calc2'),
+            _llm_tool_call('load_tool_schemas', {'tool': 'copy_status'}, cid='discover'),
+            _llm_tool_call('copy_status', {'job_id': 'demo-73'}, cid='status'),
+            _llm_text(),
+        ])
+    assert len(views) == 6
+    assert 'load_tool_schemas' in views[0] and 'copy_status' not in views[0]
+    assert list(views[1]) == list(views[0]) + ['skill_tool_a']
+    assert views[1] == views[2] == views[3]
+    assert list(views[4])[:len(views[3])] == list(views[3])
+    assert 'copy_status' in views[4] and views[4] == views[5]
+    assert [c.args[1] for c in guard.call_args_list][-2:] == ['load_tool_schemas', 'copy_status']
+    assert [c.args[0] for c in executor.call_args_list] == ['calculator', 'calculator', 'copy_status']
+    executor.assert_called_with('copy_status', {'job_id': 'demo-73'})
+    assert _catalog_turn(rt, [_llm_text()], 'other-session')[0] == views[0]
+    restored = _catalog_turn(rt, [_llm_text()])[0]
+    assert list(restored) == list(views[1])
+
+
+def test_discovered_tool_cannot_bypass_guard(rt):
+    executor = MagicMock()
+    rt._mock_tr.get_real_executor.return_value = executor
+
+    def guard(agent_id, name, args, ctx):
+        return {'error': 'denied'} if name == 'copy_status' else None
+
+    with patch('backend.plugin_manager.check_tool_guards', side_effect=guard):
+        views = _catalog_turn(rt, [_llm_tool_call('load_tool_schemas'),
+                                   _llm_tool_call('copy_status', {'job_id': 'x'}, cid='denied'),
+                                   _llm_text()])
+    assert 'copy_status' in views[1]
+    executor.assert_not_called()
+
+
+@pytest.mark.parametrize('options', [{'enabled': False}, {'subagent': True}, {'builtins': False}])
+def test_discovery_disabled_keeps_original_tools(rt, options):
+    first = _catalog_turn(rt, [_llm_text()], **options)[0]
+    assert 'copy_status' in first and 'load_tool_schemas' not in first
+
+
+def test_restricted_state_keeps_allowed_tool_directly_accessible(rt):
+    from backend.agent_state import AgentState
+    state = AgentState()
+    state.set_state('workflow', 'poll', allowed_tools=['copy_status'])
+    first = _catalog_turn(rt, [_llm_text()], state=state)[0]
+    assert 'copy_status' in first and 'load_tool_schemas' not in first
+
+
+def test_claim_of_missing_specialist_gets_corrected_with_schema(rt):
+    views = _catalog_turn(rt, [_llm_text('I cannot call copy_status here, it is unavailable.'),
+                               _llm_text()])
+    assert 'copy_status' not in views[0]
+    assert {'copy_status', 'portal_copy'} <= views[1].keys()
+
+
+def test_short_loop_and_last_tool_round_never_require_discovery(rt):
+    with patch('backend.agent_runtime.llm_loop.MAX_TOOL_ITERATIONS', 3):
+        assert 'copy_status' in _catalog_turn(rt, [_llm_text()])[0]
+    with patch('backend.agent_runtime.llm_loop.MAX_TOOL_ITERATIONS', 4):
+        views = _catalog_turn(rt, [
+            _llm_tool_call('calculator', {'expression': '1+1'}, cid='calc1'),
+            _llm_tool_call('calculator', {'expression': '2+2'}, cid='calc2'),
+            _llm_tool_call('copy_status', {'job_id': 'demo-73'}, cid='status'),
+            _llm_text(),
+        ])
+    assert len(views) == 4
+    assert 'copy_status' not in views[1] and 'copy_status' in views[2]
+
+
+def test_skill_instructions_can_require_deferred_tools(rt):
+    rt._session_skill_mds[SESSION_ID] = {SKILL_ID: 'Use copy_status to poll the transfer.'}
+    first = _catalog_turn(rt, [_llm_text()])[0]
+    assert {'copy_status', 'portal_copy'} <= first.keys()
+
+
+@pytest.mark.parametrize('name,args', [
+    ('cleanup_attachments', {'older_than_days': 30}),
+    ('copy_status', {'job_id': 'demo-73'}),
+    ('portal_copy', {'source': 'demo.txt', 'destination': '/_portal/demo/a.txt'}),
+    ('resolve_agent_approval', {'approval_id': 'test', 'decision': 'reject'}),
+    ('send_channel_message', {'target': 'mock', 'message': 'test'}),
+])
+def test_each_deferred_tool_reaches_mock_executor_with_original_arguments(rt, name, args):
+    from backend.tools.agent_messaging import get_agent_messaging_tool_defs
+
+    executor = MagicMock(return_value={'status': 'mocked'})
+    rt._mock_tr.get_real_executor.return_value = executor
+    extra = get_agent_messaging_tool_defs()
+    original = _catalog_turn(rt, [_llm_text()], enabled=False, extra=extra)[0]
+    views = _catalog_turn(rt, [_llm_tool_call('load_tool_schemas', {'tool': name}),
+                               _llm_tool_call(name, args, cid='task'), _llm_text()], extra=extra)
+    assert name not in views[0]
+    assert views[1][name] == original[name]
+    executor.assert_called_once_with(name, args)
