@@ -1153,6 +1153,12 @@ class SchemaMixin:
                     FOREIGN KEY (agent_id) REFERENCES agents(id) ON DELETE CASCADE
                 )
             """)
+            columns = {row[1] for row in cursor.execute("PRAGMA table_info(attachments)")}
+            for column in ('display_name', 'description'):
+                if column not in columns:
+                    cursor.execute(f"ALTER TABLE attachments ADD COLUMN {column} TEXT")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_attachments_recent "
+                           "ON attachments(agent_id, session_id, created_at DESC, id DESC)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_attachments_session ON attachments(session_id, agent_id)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_attachments_created ON attachments(created_at)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_attachments_agent ON attachments(agent_id)")

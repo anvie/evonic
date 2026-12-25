@@ -1,0 +1,20 @@
+{
+  "id": "update_attachment_metadata",
+  "name": "Update attachment metadata",
+  "description": "Set a searchable name and description for an upload in this chat.",
+  "function": {
+    "name": "update_attachment_metadata",
+    "description": "Save a concise name or factual description for list_attachments after identifying a file. Provide at least one label. Preserves the original filename, file contents and retention period.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "attachment_id": {"type": "integer", "description": "ID from list_attachments or the attachment marker."},
+        "name": {"type": "string", "description": "Searchable display name, up to 150 characters."},
+        "description": {"type": "string", "description": "Short description of the contents, up to 500 characters."}
+      },
+      "required": ["attachment_id"]
+    }
+  },
+  "mock_response": {"attachment_id": 42, "updated": true, "name": "Monthly report"},
+  "mock_response_type": "json"
+}

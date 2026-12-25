@@ -117,6 +117,12 @@ def test_captioned_pdf_preserves_caption_and_attachment_marker(monkeypatch, tmp_
         document=_document_payload(filename='../unsafe report.pdf'))
 
     delivered = captured['args'][2]
+    from backend.tools.list_attachments import execute
+    row = captured['attachments'][0]
+    hit, = execute({'id': 'agent-doc', 'session_id': row['session_id']},
+                   {'query': 'review'})['attachments']
+    assert hit['description'] == 'Please review this file'
+    assert hit['attachment_id'] == row['id']
     assert delivered.startswith('Please review this file\n[Attached: unsafe_report.pdf ')
     assert captured['kwargs']['metadata']['attachment_info']['original_filename'] == 'unsafe_report.pdf'
 

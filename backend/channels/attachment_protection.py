@@ -139,7 +139,7 @@ _write_lock = threading.Lock()
 
 
 def save_attachment(db, *, data, agent_id, session_id, user_id, channel_id, channel_type,
-                    kind, file_type, mime_type, name, telegram_file_id=None):
+                    kind, file_type, mime_type, name, telegram_file_id=None, description=None):
     """Recheck quota and reserve under one lock through the file and DB writes."""
     size = len(data)
     with _write_lock:
@@ -162,7 +162,7 @@ def save_attachment(db, *, data, agent_id, session_id, user_id, channel_id, chan
                 agent_id=agent_id, session_id=session_id, filename=filename, file_path=path,
                 external_user_id=user_id, channel_id=channel_id, channel_type=channel_type,
                 original_filename=original, mime_type=mime_type, file_type=file_type,
-                size_bytes=size, telegram_file_id=telegram_file_id,
+                size_bytes=size, telegram_file_id=telegram_file_id, description=description,
             )
         except Exception:
             os.unlink(path)

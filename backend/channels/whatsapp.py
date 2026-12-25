@@ -1188,6 +1188,7 @@ class WhatsAppChannel(BaseChannel):
             text = re.sub(r'@\d+', '', text).strip()
 
         image_url = None
+        caption = text.strip()[:500]
         image_bytes = audio_bytes = video_bytes = document = None
         if image_data or audio_data or video_data or document_data:
             limits = media_limits(db)
@@ -1263,21 +1264,21 @@ class WhatsAppChannel(BaseChannel):
         if image_bytes:
             attachment_info = self._save_image_attachment(
                 session_id, sender, image_bytes,
-                image_data.get('mimetype') or 'image/jpeg', agent_id=agent_id)
+                image_data.get('mimetype') or 'image/jpeg', agent_id=agent_id, caption=caption)
         elif audio_bytes:
             attachment_info = self._save_audio_attachment(
                 session_id, sender, audio_bytes, audio_data.get('mimetype') or 'audio/ogg',
-                agent_id=agent_id)
+                agent_id=agent_id, caption=caption)
         elif video_bytes:
             video_mime = video_data.get('mimetype') or 'video/mp4'
             attachment_info = self._save_document_attachment(
                 session_id, sender, video_bytes, video_mime,
                 f"video{mimetypes.guess_extension(video_mime.split(';')[0].strip()) or '.mp4'}",
-                agent_id=agent_id, file_type='video')
+                agent_id=agent_id, caption=caption, file_type='video')
         elif document:
             attachment_info = self._save_document_attachment(
                 session_id, sender, document['bytes'], document['mime_type'],
-                document['filename'], agent_id=agent_id)
+                document['filename'], agent_id=agent_id, caption=caption)
 
         # Release raw media before agent execution, which can outlive the
         # HTTP callback by minutes. Only metadata and the vision input remain.
@@ -1374,18 +1375,18 @@ class WhatsAppChannel(BaseChannel):
 
     def _save_image_attachment(self, session_id: str, external_user_id: str,
                                image_bytes: bytes, mime_type: str,
-                               agent_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+                               agent_id: Optional[str] = None, caption: str = '') -> Optional[Dict[str, Any]]:
         ext = {
             'image/jpeg': '.jpg', 'image/png': '.png',
             'image/webp': '.webp', 'image/gif': '.gif',
         }.get(mime_type, '.jpg')
         return self._save_document_attachment(
             session_id, external_user_id, image_bytes, mime_type, f"whatsapp{ext}",
-            agent_id=agent_id, file_type='photo')
+            agent_id=agent_id, caption=caption, file_type='photo')
 
     def _save_audio_attachment(self, session_id: str, external_user_id: str,
                                audio_bytes: bytes, mime_type: str,
-                               agent_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+                               agent_id: Optional[str] = None, caption: str = '') -> Optional[Dict[str, Any]]:
         ext = {
             'audio/ogg': '.ogg', 'audio/ogg; codecs=opus': '.ogg',
             'audio/mpeg': '.mp3', 'audio/mp4': '.m4a',
@@ -1393,13 +1394,13 @@ class WhatsAppChannel(BaseChannel):
         }.get(mime_type, '.ogg')
         return self._save_document_attachment(
             session_id, external_user_id, audio_bytes, mime_type, f"whatsapp_voice{ext}",
-            agent_id=agent_id, file_type='voice')
+            agent_id=agent_id, caption=caption, file_type='voice')
 
     def _save_document_attachment(self, session_id: str, external_user_id: str,
                                   document_bytes: bytes, mime_type: str,
                                   original_filename: str,
                                   agent_id: Optional[str] = None,
-                                  file_type: str = 'document') -> Optional[Dict[str, Any]]:
+                                  file_type: str = 'document', caption: str = '') -> Optional[Dict[str, Any]]:
         """Use the same atomic quota check as Telegram and Discord."""
         from models.db import db
         agent_id = agent_id or self.agent_id
@@ -1409,7 +1410,7 @@ class WhatsAppChannel(BaseChannel):
                 db, data=document_bytes, agent_id=agent_id, session_id=session_id,
                 user_id=external_user_id, channel_id=self.channel_id, channel_type='whatsapp',
                 kind=kind, file_type=file_type, mime_type=mime_type,
-                name=_sanitize_attachment_filename(original_filename))
+                name=_sanitize_attachment_filename(original_filename), description=caption or None)
         except Exception:
             _logger.exception("Failed to persist WhatsApp attachment for %s", agent_id)
             return None

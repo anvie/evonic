@@ -231,7 +231,7 @@ def _capture_callback(monkeypatch, shared_channel, payload):
     db.update_agent('agent-a', {'vision_enabled': False})
     captured = {'saved': []}
 
-    def save_attachment(session_id, sender, image_bytes, mime_type, agent_id=None):
+    def save_attachment(session_id, sender, image_bytes, mime_type, agent_id=None, caption=""):
         captured['saved'].append((session_id, sender, image_bytes, mime_type, agent_id))
         return {'attachment_id': 42, 'filename': 'image.jpg', 'is_image': True}
 

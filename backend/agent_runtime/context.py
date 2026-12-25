@@ -950,6 +950,12 @@ def build_system_prompt(agent: Dict[str, Any], injected_system_vars: Dict[str, s
                 "`bash`/`runpy` cannot use `/_self/`."
             )
         prompt += "\n\n## Artifacts Directory\n" + artifacts_note
+        prompt += (
+            "\nFor earlier uploads in this chat, use list_attachments before asking for a resend. "
+            "Use the returned attachment_id with read_attachment. When an upload has a vague "
+            "name or caption, use update_attachment_metadata to save a short, factual name "
+            "and description after inspecting it."
+        )
 
     # Defensive: a literal style placeholder (for example leaked from a raw
     # template copy) must never reach the model.
