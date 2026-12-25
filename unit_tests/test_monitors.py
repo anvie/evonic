@@ -527,6 +527,9 @@ def scheduler_off(monkeypatch):
     """Keep APScheduler out of the DB-only paths."""
     from backend.scheduler import scheduler
 
+    # These tests exercise active monitors. A live Docker probe would
+    # immediately finish the synthetic job before we can inspect it.
+    monkeypatch.setattr(monitors, 'run_probe_once', lambda *a: (None, 'test backend'))
     monkeypatch.setattr(scheduler, '_register_job', lambda *a, **k: None)
     monkeypatch.setattr(scheduler, '_remove_job', lambda *a, **k: None)
     monkeypatch.setattr(scheduler, '_update_next_run', lambda *a, **k: None)

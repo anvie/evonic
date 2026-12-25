@@ -79,6 +79,9 @@ def _isolated_monitors(monkeypatch):
     """Keep APScheduler out of it and never leak counters between tests."""
     from backend.scheduler import scheduler
 
+    # These tests exercise active monitors. A live Docker probe would
+    # immediately finish the synthetic job before we can inspect it.
+    monkeypatch.setattr(monitors, 'run_probe_once', lambda *a: (None, 'test backend'))
     monkeypatch.setattr(scheduler, '_register_job', lambda *a, **k: None)
     monkeypatch.setattr(scheduler, '_remove_job', lambda *a, **k: None)
     monkeypatch.setattr(scheduler, '_update_next_run', lambda *a, **k: None)
