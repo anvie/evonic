@@ -366,7 +366,7 @@ def _shell_pattern_text(code: str) -> str:
     return code
 
 
-def _literal_output(code: str) -> bool:
+def is_literal_output(code: str) -> bool:
     """Recognize literal prints and pathlib metadata without evaluating input."""
     try:
         tree = ast.parse(code)
@@ -469,7 +469,7 @@ def static_effects(code: str, tool: str) -> str:
     """Supply bounded, locally derived observations, never a verdict or raw matches."""
     if tool == "bash" and _shell_pattern_text(code) == "cat" and "\n" in code:
         return "Read-only display of quoted text. No destructive or system changes."
-    if tool == "python" and _literal_output(code):
+    if tool == "python" and is_literal_output(code):
         return "Read-only display of literal data or path metadata. No destructive or system changes."
     descriptions = {
         "privilege_escalation": "Privileged system operation",
@@ -532,7 +532,7 @@ def _layer1_pattern_matching(code: str, tool_type: str = 'python') -> dict:
         if p["compiled"].search(code):
             if tool_type == "python" and p["category"] in {"ssh_access", "ssh_key", "sql_destructive"}:
                 if literal_output is None:
-                    literal_output = _literal_output(code)
+                    literal_output = is_literal_output(code)
                 if literal_output:
                     continue
             matched_patterns.append({

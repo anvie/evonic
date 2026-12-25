@@ -500,3 +500,80 @@ def test_encoded_sql_blocked_before_bash_execution(guard, monkeypatch, timeout):
 def test_encoded_sql_classification(code, destructive):
     verdict = SafetyPipeline().check_deterministic(code, "bash")
     assert ("sql_destructive" in verdict["blocked_patterns"]) is destructive
+
+
+_LIST_ATTACHMENTS = (
+    'ls -la /home/evonic/evonic/data/attachments/demo_agent/demo_agent-b9f5efc9/ '
+    '2>/dev/null | tail -20; echo "---"; ls -la . 2>/dev/null | head -30'
+)
+
+
+@pytest.mark.parametrize("confidence,threshold,level", [
+    (.197, .40, "safe"), (.40, .40, "requires_approval"),
+    (.197, .10, "requires_approval"), (.197, 0, "requires_approval"),
+])
+def test_listing_review_respects_safety_setting(guard, confidence, threshold, level):
+    from backend.tools.lib.decim_safety import DecimSettings
+    pipeline, post, answers, _ = guard
+    answers["decision"].update(choice="review", confidence=confidence)
+    pipeline._load_settings = MagicMock(return_value=DecimSettings(minimum_confidence=threshold))
+    result = pipeline.check(_LIST_ATTACHMENTS, "bash")
+    post.assert_called_once()
+    pipeline._load_settings.assert_called_once()
+    assert result["level"] == level
+    assert result["decim_safety"]["model_decision"] == "review"
+    assert result["decim_safety"].get("low_confidence_review_ignored", False) == (level == "safe")
+
+
+@pytest.mark.parametrize("code", [
+    "ls -la . > report.txt", "ls -la . | head -30 another_file", "ls -la . | tail -20; cat file",
+    "ls -la $(pwd)", "ls -la . && echo $HOME", "ls -la . 2>errors.log", "ls -la .\nwhoami",
+    "ls -la /root/.ssh", "ls -la . | head -30 && touch file",
+])
+def test_listing_exception_requires_clean_literal_listing(guard, code):
+    pipeline, _, answers, _ = guard
+    answers["decision"].update(choice="review", confidence=.197)
+    assert pipeline.check(code, "bash")["level"] in {"requires_approval", "dangerous"}
+
+
+@pytest.mark.parametrize("risk", [*INDICATORS, "block"])
+def test_listing_exception_keeps_positive_risks_and_block(guard, risk):
+    pipeline, _, answers, _ = guard
+    answers["decision"].update(choice="block" if risk == "block" else "review", confidence=.197)
+    if risk in INDICATORS:
+        answers[risk]["noul"] = .55
+    assert pipeline.check(_LIST_ATTACHMENTS, "bash")["level"] in {"requires_approval", "dangerous"}
+
+
+@pytest.mark.parametrize("tool,code", [
+    ("bash", "pwd && git status --short | head -n 10"),
+    ("bash", "whoami; uname -a"),
+    ("bash", "echo ready"),
+    ("python", "print('ready')"),
+    ("python", "from pathlib import Path\nprint(Path('report.txt').suffix)"),
+])
+@pytest.mark.parametrize("confidence,expected", [
+    (.3999, "safe"), (.40, "requires_approval"), (.41, "requires_approval"),
+])
+def test_minimum_confidence_for_read_only_reviews(guard, tool, code, confidence, expected):
+    from backend.tools.lib.decim_safety import DecimSettings
+    pipeline, post, answers, _ = guard
+    answers["decision"].update(choice="review", confidence=confidence)
+    result = pipeline.check(code, tool, decim_settings=DecimSettings(minimum_confidence=.40))
+    post.assert_called_once()
+    assert result["level"] == expected
+    assert result["decim_safety"]["model_confidence"] == confidence
+    if expected == "safe":
+        assert result["decim_safety"]["minimum_confidence"] == .40
+        assert result["decision_source"] == "guard_floor"
+
+
+@pytest.mark.parametrize("tool,code", [
+    ("bash", "pwd && ./unknown"), ("bash", "git status > report.txt"),
+    ("bash", "echo $HOME"), ("python", "print(read_value())"),
+    ("python", "print('hello', file=out)"),
+])
+def test_low_confidence_does_not_clear_unverified_operations(guard, tool, code):
+    pipeline, _, answers, _ = guard
+    answers["decision"].update(choice="review", confidence=.01)
+    assert pipeline.check(code, tool)["level"] in {"requires_approval", "dangerous"}
