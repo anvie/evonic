@@ -1,0 +1,91 @@
+<fieldset id="mcp-agent-settings" class="hidden space-y-4 mb-6">
+    <legend class="font-semibold text-sm">MCP Client</legend>
+    <div>
+        <label for="mcp-mode" class="block text-sm mb-1">Configuration Mode</label>
+        <select id="mcp-mode" class="w-full text-sm rounded-lg border border-gray-300 dark:border-gray-600 dark:bg-gray-900 p-2"></select>
+        <p id="mcp-mode-hint" class="text-xs text-gray-500 dark:text-gray-400 mt-1"></p>
+    </div>
+    <div id="mcp-overrides" class="space-y-4">
+        <div>
+            <label for="mcp-servers" class="block text-sm mb-1">MCP Servers (JSON)</label>
+            <textarea id="mcp-servers" rows="9" spellcheck="false" autocomplete="off" autocapitalize="off"
+                      class="block w-full rounded-lg font-mono text-sm border border-gray-300 dark:border-gray-600 dark:bg-gray-900 p-3"></textarea>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Use {"local":{"command":"my-server"}} or {"remote":{"url":"https://example.com/mcp"}}. Keep ******** to retain saved values. Re-enter them if you rename a server or move an argument.</p>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <label class="text-sm">Tool Call Timeout (seconds)
+                <input id="mcp-call-timeout" type="number" step="any" placeholder="Use global timeout"
+                       class="block mt-1 w-full rounded-lg border border-gray-300 dark:border-gray-600 dark:bg-gray-900 p-2">
+            </label>
+            <label class="text-sm">Server Startup Timeout (seconds)
+                <input id="mcp-startup-timeout" type="number" step="any" placeholder="Use global timeout"
+                       class="block mt-1 w-full rounded-lg border border-gray-300 dark:border-gray-600 dark:bg-gray-900 p-2">
+            </label>
+        </div>
+    </div>
+    <div class="flex flex-wrap items-center gap-3">
+        <button type="button" id="mcp-validate" class="rounded-lg px-3 py-2 text-sm border border-gray-300 dark:border-gray-600">Validate Configuration</button>
+        <button type="button" id="mcp-save" class="rounded-lg px-3 py-2 text-sm bg-indigo-600 text-white hover:bg-indigo-700">Save Changes</button>
+        <span id="mcp-status" role="status" class="text-sm"></span>
+    </div>
+</fieldset>
+<script>
+function renderMcpAgentSettings(plugin) {
+    const fieldset = document.getElementById('mcp-agent-settings');
+    fieldset.classList.toggle('hidden', !plugin);
+    if (!plugin) return;
+    const settings = Object.fromEntries(plugin.settings.map(s => [s.name, s]));
+    const mode = document.getElementById('mcp-mode');
+    const status = document.getElementById('mcp-status');
+    const fields = {
+        MCP_SERVERS: document.getElementById('mcp-servers'),
+        CALL_TIMEOUT_SECONDS: document.getElementById('mcp-call-timeout'),
+        STARTUP_TIMEOUT_SECONDS: document.getElementById('mcp-startup-timeout')
+    };
+    mode.replaceChildren(...settings.CONFIG_MODE.options.map(o => new Option(o.label, o.value)));
+    mode.value = settings.CONFIG_MODE.value;
+    for (const [name, el] of Object.entries(fields)) el.value = settings[name].value;
+    mode.onchange = () => {
+        document.getElementById('mcp-overrides').classList.toggle('hidden', mode.value === 'global');
+        document.getElementById('mcp-mode-hint').textContent = {
+            global: 'Use global servers and timeouts. Previously saved overrides are kept inactive.',
+            custom: 'Only this agent’s servers are available. Use {} to allow no servers.',
+            merge: 'Add to global servers. A matching name replaces the entire global entry for this agent.'
+        }[mode.value];
+    };
+    mode.onchange();
+    fieldset.oninput = () => { status.textContent = ''; };
+    async function submit(validate) {
+        const payload = {CONFIG_MODE: mode.value};
+        status.textContent = '';
+        try {
+            if (mode.value !== 'global') {
+                for (const [name, el] of Object.entries(fields)) {
+                    if (!el.checkValidity()) throw new Error(el.validationMessage);
+                    payload[name] = el.value;
+                }
+                JSON.parse(payload.MCP_SERVERS);
+            }
+            fieldset.disabled = true;
+            const url = '/api/agents/' + encodeURIComponent(AGENT_ID) + '/plugin-settings/mcp_client';
+            const res = await fetch(url + (validate ? '?validate=1' : ''), {
+                method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
+            });
+            const result = await res.json();
+            if (!res.ok || !result.success) throw new Error(result.error || 'Unable to process settings.');
+            if (!validate && result.settings) {
+                for (const [name, el] of Object.entries(fields)) el.value = result.settings[name];
+            }
+            status.className = 'text-sm text-green-700 dark:text-green-400';
+            status.textContent = validate ? 'Configuration valid. No servers contacted.' : 'MCP settings saved.';
+        } catch (error) {
+            status.className = 'text-sm text-red-600 dark:text-red-400';
+            status.textContent = error.message;
+        } finally {
+            fieldset.disabled = false;
+        }
+    }
+    document.getElementById('mcp-validate').onclick = () => submit(true);
+    document.getElementById('mcp-save').onclick = () => submit(false);
+}
+</script>

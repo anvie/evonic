@@ -17,6 +17,13 @@ from backend.zip_validator import validate_upload_zip, MAX_UPLOAD_BYTES
 plugins_bp = Blueprint('plugins', __name__)
 
 
+def _public_config(plugin_id, config):
+    if plugin_id == 'mcp_client' and 'MCP_SERVERS' in config:
+        from plugins.mcp_client.backend.config import public_servers
+        return {**config, 'MCP_SERVERS': public_servers(config['MCP_SERVERS'])}
+    return config
+
+
 @plugins_bp.route('/plugins')
 def plugins_page():
     """Plugins management page."""
@@ -82,6 +89,7 @@ def api_get_plugin(plugin_id):
     if not plugin:
         return jsonify({'error': 'Plugin not found'}), 404
     plugin.pop('_dir', None)
+    plugin['config'] = _public_config(plugin_id, plugin['config'])
     return jsonify(plugin)
 
 
@@ -236,7 +244,7 @@ def api_get_plugin_config(plugin_id):
     """Get plugin variables schema and current config values."""
     variables = plugin_manager.get_plugin_variables(plugin_id)
     config = plugin_manager.get_plugin_config(plugin_id)
-    return jsonify({'variables': variables, 'config': config})
+    return jsonify({'variables': variables, 'config': _public_config(plugin_id, config)})
 
 
 @plugins_bp.route('/api/plugins/<plugin_id>/config', methods=['PUT'])
@@ -245,7 +253,18 @@ def api_set_plugin_config(plugin_id):
     data = request.get_json()
     if not data:
         return jsonify({'error': 'No data provided'}), 400
+    if plugin_id == 'mcp_client' and not isinstance(data, dict):
+        return jsonify({'error': 'Expected a JSON object'}), 400
+    if plugin_id == 'mcp_client' and 'MCP_SERVERS' in data:
+        from plugins.mcp_client.backend.config import MCPError, restore_servers
+        previous = plugin_manager.get_plugin_config(plugin_id)
+        try:
+            data['MCP_SERVERS'] = restore_servers(data['MCP_SERVERS'], previous.get('MCP_SERVERS'))
+        except MCPError as exc:
+            return jsonify({'error': str(exc)}), 400
     result = plugin_manager.set_plugin_config(plugin_id, data)
+    if 'config' in result:
+        result['config'] = _public_config(plugin_id, result['config'])
     if 'error' in result:
         return jsonify(result), 400
     return jsonify(result)
@@ -343,9 +362,18 @@ def api_agent_plugin_settings(agent_id):
 def api_set_agent_plugin_settings(agent_id, plugin_id):
     """Save per-agent settings for a specific plugin."""
     data = request.get_json(force=True) or {}
-    result = plugin_manager.set_agent_plugin_settings(plugin_id, agent_id, data)
+    if plugin_id == 'mcp_client':
+        from models.db import db
+        if not db.get_agent(agent_id):
+            return jsonify({'error': 'Agent not found'}), 404
+        if not plugin_manager.is_plugin_enabled(plugin_id):
+            return jsonify({'error': 'MCP Client is disabled'}), 403
+    result = plugin_manager.set_agent_plugin_settings(
+        plugin_id, agent_id, data, validate_only=request.args.get('validate') == '1')
     if 'error' in result:
         return jsonify(result), 400
+    if plugin_id == 'mcp_client' and request.args.get('validate') != '1':
+        result['settings'] = _public_config(plugin_id, plugin_manager.get_agent_plugin_settings(plugin_id, agent_id))
     return jsonify(result)
 
 

@@ -15,8 +15,8 @@ plugin loader does not evict (only 'plugin_pkg_*' modules are). Editing this
 file therefore requires an app restart to take effect.
 
 Concurrency model: fully synchronous, one in-flight request per server,
-guarded by a per-server lock. Processes (and HTTP sessions) are shared across
-agents, started lazily on first use, and reaped at app exit via atexit.
+guarded by a per-server lock. Processes (and HTTP sessions) are isolated by
+agent and server, started lazily on first use, and reaped at app exit via atexit.
 """
 
 from __future__ import annotations
@@ -34,22 +34,14 @@ import urllib.request
 from collections import deque
 from typing import Any, Dict, List, Optional
 
+from plugins.mcp_client.backend.config import MCPError, parse_servers, resolve_settings
+
 logger = logging.getLogger(__name__)
 
 PLUGIN_ID = "mcp_client"
 PROTOCOL_VERSION = "2025-06-18"
 
-_DEFAULT_CALL_TIMEOUT = 120.0
 _DEFAULT_STARTUP_TIMEOUT = 60.0
-
-
-class MCPError(Exception):
-    """Raised for any MCP transport, protocol, or configuration failure."""
-
-    def __init__(self, message: str, code: Optional[int] = None):
-        super().__init__(message)
-        self.message = message
-        self.code = code
 
 
 def content_to_text(content: List[dict]) -> str:
@@ -100,22 +92,28 @@ class _MCPServer:
     def __init__(self, name: str, config: dict):
         self.name = name
         self.config = config
-        self.config_json = json.dumps(config, sort_keys=True)
         self._lock = threading.Lock()
         self._initialized = False
         self._next_id = 0
+        self.retired = False
+        self.last_used = time.monotonic()
 
     # ── Public API ──
 
+    def _start_if_active(self, startup_timeout):
+        if self.retired:
+            raise MCPError("MCP configuration changed. Retry the request.")
+        self._ensure_started_locked(startup_timeout)
+
     def ensure_started(self, startup_timeout: float = _DEFAULT_STARTUP_TIMEOUT) -> None:
         with self._lock:
-            self._ensure_started_locked(startup_timeout)
+            self._start_if_active(startup_timeout)
 
     def list_tools(self, timeout: float,
                    startup_timeout: float = _DEFAULT_STARTUP_TIMEOUT) -> List[dict]:
         """Full tool list from tools/list, following nextCursor pagination."""
         with self._lock:
-            self._ensure_started_locked(startup_timeout)
+            self._start_if_active(startup_timeout)
             tools: List[dict] = []
             cursor = None
             while True:
@@ -130,7 +128,7 @@ class _MCPServer:
                   startup_timeout: float = _DEFAULT_STARTUP_TIMEOUT) -> dict:
         """Invoke tools/call; returns {"content": [...], "isError": bool}."""
         with self._lock:
-            self._ensure_started_locked(startup_timeout)
+            self._start_if_active(startup_timeout)
             result = self._request(
                 "tools/call", {"name": tool, "arguments": arguments}, timeout)
             out = {
@@ -197,7 +195,7 @@ class MCPServerProcess(_MCPServer):
             )
         except (OSError, ValueError) as e:
             raise MCPError(
-                f"Failed to start MCP server '{self.name}' ({' '.join(cmd)}): {e}. "
+                f"Failed to start MCP server '{self.name}': {e}. "
                 f"Is the command installed?"
             )
         threading.Thread(
@@ -390,7 +388,7 @@ class MCPHttpServer(_MCPServer):
                    "notifications/initialized", startup_timeout).close()
         self._initialized = True
         logger.info(
-            f"MCP server '{self.name}' connected ({self.config['url']}, "
+            f"MCP server '{self.name}' connected ("
             f"protocol {self._protocol_version})")
 
     # ── JSON-RPC over HTTP (call with lock held) ──
@@ -515,123 +513,95 @@ class MCPHttpServer(_MCPServer):
         return msg.get("result") or {}
 
 
-class MCPManager:
-    """Registry of MCP server connections keyed by configured server name.
+class AgentConnections:
+    """One consistent snapshot of the agent's settings for a tool invocation."""
 
-    Server configs come from the mcp_client plugin's MCP_SERVERS variable
-    (JSON object). A config edit is picked up on the next call: the cached
-    process is stopped and recreated when its config no longer matches.
-    """
+    def __init__(self, manager, agent_id, configs, timeouts):
+        self.manager = manager
+        self.agent_id = agent_id
+        self.configs = {n: c for n, c in configs.items() if c["enabled"]}
+        self.timeouts = timeouts
+
+    def get_timeouts(self):
+        return self.timeouts
+
+    def server_names(self):
+        return sorted(self.configs)
+
+    def list_servers(self):
+        return [{"name": n, "transport": "http" if "url" in c else "stdio"}
+                for n, c in sorted(self.configs.items())]
+
+    def get(self, name):
+        if name not in self.configs:
+            raise MCPError(f"Unknown MCP server '{name}'. Configured servers: "
+                           f"{', '.join(self.server_names()) or '(none)'}")
+        return self.manager.connection(self.agent_id, name, self.configs[name])
+
+
+class MCPManager:
+    """Keep independent processes and HTTP sessions even for inherited servers."""
+
+    IDLE_SECONDS = 1800
 
     def __init__(self):
-        self._servers: Dict[str, _MCPServer] = {}
+        self._servers = {}
         self._lock = threading.Lock()
+        self._timer = None
 
-    def _load_server_configs(self) -> Dict[str, dict]:
+    def for_agent(self, agent):
         from backend.plugin_manager import plugin_manager
-        raw = plugin_manager.get_plugin_config(PLUGIN_ID).get("MCP_SERVERS", "")
-        if not isinstance(raw, str) or not raw.strip():
-            return {}
-        try:
-            parsed = json.loads(raw)
-        except ValueError as e:
-            raise MCPError(f"MCP_SERVERS config is not valid JSON: {e}")
-        if not isinstance(parsed, dict):
-            raise MCPError(
-                "MCP_SERVERS must be a JSON object mapping server name to "
-                "{command, args, env, cwd, enabled} or {url, headers, enabled}")
+        # Subagents inherit the DB owner's settings but keep their own sessions.
+        agent_id = agent.get("id") or agent.get("agent_id") or agent.get("_db_agent_id")
+        owner = agent.get("_db_agent_id") or agent_id
+        local = plugin_manager.get_agent_plugin_settings(PLUGIN_ID, owner) if owner else {}
+        configs, timeouts = resolve_settings(plugin_manager.get_plugin_config(PLUGIN_ID), local)
+        view = AgentConnections(self, agent_id, configs, timeouts)
+        self._remove(lambda key, srv: key[0] == agent_id and view.configs.get(key[1]) != srv.config)
+        return view
 
-        servers = {}
-        for name, cfg in parsed.items():
-            if not isinstance(cfg, dict):
-                raise MCPError(f"MCP server '{name}': config must be a JSON object")
-            url = cfg.get("url")
-            if url is not None:
-                if cfg.get("command") is not None:
-                    raise MCPError(
-                        f"MCP server '{name}': give either 'command' (stdio) or 'url' (HTTP), not both")
-                if not isinstance(url, str) or not url.strip().startswith(("http://", "https://")):
-                    raise MCPError(f"MCP server '{name}': 'url' must be an http(s) URL")
-                headers = cfg.get("headers") or {}
-                if not isinstance(headers, dict):
-                    raise MCPError(f"MCP server '{name}': 'headers' must be an object")
-                servers[str(name)] = {
-                    "url": url.strip(),
-                    "headers": {str(k): str(v) for k, v in headers.items()},
-                    "enabled": bool(cfg.get("enabled", True)),
-                }
-                continue
-            command = cfg.get("command")
-            if not isinstance(command, str) or not command.strip():
-                raise MCPError(f"MCP server '{name}': 'command' (string) or 'url' is required")
-            args = cfg.get("args") or []
-            env = cfg.get("env") or {}
-            if not isinstance(args, list) or not isinstance(env, dict):
-                raise MCPError(
-                    f"MCP server '{name}': 'args' must be a list and 'env' an object")
-            servers[str(name)] = {
-                "command": command.strip(),
-                "args": args,
-                "env": env,
-                "cwd": cfg.get("cwd") or None,
-                "enabled": bool(cfg.get("enabled", True)),
-            }
-        return servers
-
-    def get_timeouts(self) -> tuple:
-        """(call_timeout, startup_timeout) from plugin config, with fallbacks."""
-        try:
-            from backend.plugin_manager import plugin_manager
-            cfg = plugin_manager.get_plugin_config(PLUGIN_ID)
-        except Exception:
-            cfg = {}
-
-        def _num(key, default):
-            try:
-                val = float(cfg.get(key, default))
-            except (TypeError, ValueError):
-                return default
-            return val if val > 0 else default
-
-        return (_num("CALL_TIMEOUT_SECONDS", _DEFAULT_CALL_TIMEOUT),
-                _num("STARTUP_TIMEOUT_SECONDS", _DEFAULT_STARTUP_TIMEOUT))
-
-    def server_names(self) -> List[str]:
-        return sorted(n for n, c in self._load_server_configs().items() if c["enabled"])
-
-    def list_servers(self) -> List[dict]:
-        """Enabled servers as [{name, transport}] — config only, nothing is started."""
-        return [{"name": n, "transport": "http" if "url" in c else "stdio"}
-                for n, c in sorted(self._load_server_configs().items()) if c["enabled"]]
-
-    def get(self, name: str) -> _MCPServer:
-        configs = self._load_server_configs()
-        cfg = configs.get(name)
-        if cfg is None or not cfg["enabled"]:
-            valid = sorted(n for n, c in configs.items() if c["enabled"])
-            raise MCPError(
-                f"Unknown MCP server '{name}'. Configured servers: "
-                f"{', '.join(valid) if valid else '(none)'}")
-
+    def connection(self, agent_id, name, cfg):
+        key = (agent_id, name)
         with self._lock:
-            existing = self._servers.get(name)
-            cfg_json = json.dumps(cfg, sort_keys=True)
-            if existing is not None and existing.config_json != cfg_json:
-                logger.info(f"MCP server '{name}' config changed — restarting")
-                existing.stop()
-                existing = None
-            if existing is None:
+            srv = self._servers.get(key)
+            if srv is not None and srv.config != cfg:
+                raise MCPError("MCP configuration changed. Retry the request.")
+            if srv is None:
                 cls = MCPHttpServer if "url" in cfg else MCPServerProcess
-                existing = cls(name, cfg)
-                self._servers[name] = existing
-            return existing
+                srv = self._servers[key] = cls(name, cfg)
+            srv.last_used = time.monotonic()
+            self._schedule_cleanup()
+            return srv
 
-    def shutdown_all(self) -> None:
+    def _schedule_cleanup(self):
+        if self._servers and self._timer is None:
+            self._timer = threading.Timer(300, self._cleanup)
+            self._timer.daemon = True
+            self._timer.start()
+
+    def _cleanup(self):
+        cutoff = time.monotonic() - self.IDLE_SECONDS
+        self._remove(lambda key, srv: srv.last_used < cutoff and not srv._lock.locked())
         with self._lock:
-            servers = list(self._servers.values())
-            self._servers.clear()
-        for srv in servers:
+            self._timer = None
+            self._schedule_cleanup()
+
+    def _remove(self, predicate):
+        with self._lock:
+            keys = [key for key, srv in self._servers.items() if predicate(key, srv)]
+            removed = [self._servers.pop(key) for key in keys]
+            for srv in removed:
+                srv.retired = True
+        # A slow shutdown must not block other agents from obtaining connections.
+        for srv in removed:
             srv.stop()
+
+    def shutdown_all(self):
+        with self._lock:
+            if self._timer:
+                self._timer.cancel()
+                self._timer = None
+        self._remove(lambda key, srv: True)
 
 
 mcp_manager = MCPManager()

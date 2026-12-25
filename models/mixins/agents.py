@@ -228,8 +228,18 @@ class AgentMixin:
         with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute("DELETE FROM agents WHERE id = ?", (agent_id,))
+            deleted = cursor.rowcount > 0
+            # A future agent with this ID must never inherit old MCP credentials.
+            prefix = f"plugin_agent_setting:mcp_client:{agent_id}:"
+            if deleted:
+                conn.execute("DELETE FROM app_settings WHERE substr(key, 1, ?) = ?",
+                             (len(prefix), prefix))
             conn.commit()
-            return cursor.rowcount > 0
+            if deleted:
+                for key in list(self._settings_cache):
+                    if key.startswith(prefix):
+                        self.invalidate_settings_cache(key)
+            return deleted
 
     def clone_agent(self, source_id: str, new_id: str, new_name: str,
                     new_description: str = '') -> Optional[str]:

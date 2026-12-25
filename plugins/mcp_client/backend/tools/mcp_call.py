@@ -44,14 +44,18 @@ def execute(agent: dict, args: dict) -> Any:
     if not isinstance(arguments, dict):
         return {"error": "'arguments' must be a JSON object matching the tool's input_schema."}
 
-    call_timeout, startup_timeout = mcp_manager.get_timeouts()
+    try:
+        connections = mcp_manager.for_agent(agent)
+    except MCPError as e:
+        return {"error": str(e), "server": server, "tool": tool}
+    call_timeout, startup_timeout = connections.get_timeouts()
     timeout = call_timeout
     timeout_sec = args.get("timeout_sec")
     if isinstance(timeout_sec, (int, float)) and timeout_sec > 0:
-        timeout = max(1.0, min(float(timeout_sec), call_timeout))
+        timeout = min(call_timeout, max(1.0, float(timeout_sec)))
 
     try:
-        srv = mcp_manager.get(server)
+        srv = connections.get(server)
         result = srv.call_tool(tool, arguments, timeout, startup_timeout)
     except MCPError as e:
         return {"error": str(e), "server": server, "tool": tool}

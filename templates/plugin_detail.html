@@ -1141,6 +1141,9 @@ async function saveConfig() {
             alert(data.error || 'Failed to save');
             return;
         }
+        if (PLUGIN_ID === 'mcp_client' && data.config) {
+            renderSettings(pluginData.variables, data.config);
+        }
         status.textContent = 'Saved';
         status.classList.remove('hidden');
         setTimeout(() => status.classList.add('hidden'), 3000);

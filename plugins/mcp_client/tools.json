@@ -2,10 +2,10 @@
     {
         "type": "function",
         "name": "MCP List Servers",
-        "description": "List the MCP servers configured on this platform.",
+        "description": "List the MCP servers configured for this agent.",
         "function": {
             "name": "mcp_list_servers",
-            "description": "List the external MCP servers configured and enabled on this platform (e.g. 'claude-code'), with their transport (stdio or http). Cheap: it only reads configuration and does not connect to any server. Use it to find out which MCP servers are available, then call mcp_list_tools(server) to see a server's tools and mcp_call to use them. Requires the MCP Client plugin to be enabled.",
+            "description": "List the external MCP servers enabled for this agent (e.g. 'claude-code'), with their transport (stdio or http). Cheap: it only reads configuration and does not connect to any server. Use it to find out which MCP servers are available, then call mcp_list_tools(server) to see a server's tools and mcp_call to use them. Requires the MCP Client plugin to be enabled.",
             "parameters": {
                 "properties": {},
                 "required": [],
@@ -21,7 +21,7 @@
         "description": "List tools available on configured MCP servers.",
         "function": {
             "name": "mcp_list_tools",
-            "description": "List the tools exposed by external MCP servers configured on this platform (e.g. 'claude-code'). By default this returns a compact listing: each tool's name, a short description and an argument signature such as 'presentation_id:string!, title:string?' ('!' = required, '?' = optional, 'mode[a|b]' = allowed values). The raw JSON input schema of every tool would be tens of thousands of characters and gets truncated by the runtime, so schemas are only included on request: pass filter='<substring of the tool name>' to get the matching tools together with their full input_schema, or include_schema=true for every tool (large toolsets have schemas omitted automatically). Use names_only=true when you only need the tool names. Call mcp_list_servers first to see which servers are configured, then call this before mcp_call to discover valid tool names and their expected arguments. Requires the MCP Client plugin to be enabled.",
+            "description": "List the tools exposed by external MCP servers configured for this agent (e.g. 'claude-code'). By default this returns a compact listing: each tool's name, a short description and an argument signature such as 'presentation_id:string!, title:string?' ('!' = required, '?' = optional, 'mode[a|b]' = allowed values). The raw JSON input schema of every tool would be tens of thousands of characters and gets truncated by the runtime, so schemas are only included on request: pass filter='<substring of the tool name>' to get the matching tools together with their full input_schema, or include_schema=true for every tool (large toolsets have schemas omitted automatically). Use names_only=true when you only need the tool names. Call mcp_list_servers first to see which servers are configured, then call this before mcp_call to discover valid tool names and their expected arguments. Requires the MCP Client plugin to be enabled.",
             "parameters": {
                 "properties": {
                     "server": {
@@ -54,7 +54,7 @@
         "description": "Call a tool on a configured MCP server.",
         "function": {
             "name": "mcp_call",
-            "description": "Invoke a tool on an external MCP server configured on this platform (e.g. run Claude Code's Bash tool via the 'claude-code' server). Call mcp_list_servers to see configured server names and mcp_list_tools to discover tool names and each tool's input schema, then pass the tool's arguments as a JSON object. Requires the MCP Client plugin to be enabled.",
+            "description": "Invoke a tool on an external MCP server configured for this agent (e.g. run Claude Code's Bash tool via the 'claude-code' server). Call mcp_list_servers to see configured server names and mcp_list_tools to discover tool names and each tool's input schema, then pass the tool's arguments as a JSON object. Requires the MCP Client plugin to be enabled.",
             "parameters": {
                 "properties": {
                     "server": {

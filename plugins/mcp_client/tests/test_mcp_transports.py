@@ -191,18 +191,18 @@ def test_configs_take_a_command_or_a_url(lib, monkeypatch):
 
     raw.update({"remote": {"url": " https://deck.example/mcp ", "headers": {"Authorization": "Bearer t"}},
                 "local": {"command": "claude", "args": ["mcp", "serve"]}})
-    configs = manager._load_server_configs()
+    configs = manager.for_agent({}).configs
     assert configs["remote"] == {"url": "https://deck.example/mcp", "headers": {"Authorization": "Bearer t"}, "enabled": True}
     assert configs["local"]["command"] == "claude"
-    assert isinstance(manager.get("remote"), lib.MCPHttpServer)
-    assert isinstance(manager.get("local"), lib.MCPServerProcess)
+    assert isinstance(manager.for_agent({}).get("remote"), lib.MCPHttpServer)
+    assert isinstance(manager.for_agent({}).get("local"), lib.MCPServerProcess)
 
     for bad, why in [({"url": "ftp://x"}, "http"), ({"url": "https://x", "command": "c"}, "not both"),
                      ({"url": "https://x", "headers": "Bearer t"}, "headers"), ({}, "'url' is required")]:
         raw.clear()
         raw["s"] = bad
         with pytest.raises(lib.MCPError, match=why):
-            manager._load_server_configs()
+            manager.for_agent({}).configs
 
 
 def test_list_servers_reports_enabled_servers_without_secrets(lib, monkeypatch):
@@ -211,5 +211,41 @@ def test_list_servers_reports_enabled_servers_without_secrets(lib, monkeypatch):
            "off": {"command": "x", "enabled": False}}
     fake = types.SimpleNamespace(plugin_manager=types.SimpleNamespace(get_plugin_config=lambda _: {"MCP_SERVERS": json.dumps(raw)}))
     monkeypatch.setitem(sys.modules, "backend.plugin_manager", fake)
-    assert lib.MCPManager().list_servers() == [{"name": "local", "transport": "stdio"},
+    assert lib.MCPManager().for_agent({}).list_servers() == [{"name": "local", "transport": "stdio"},
                                                {"name": "remote", "transport": "http"}]
+
+
+def test_concurrent_agent_sessions_keep_their_own_credentials(lib, stub, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    other = Stub()
+    other.TOKEN = "Bearer other"
+    servers = {"a": stub, "b": other}
+
+    def settings(_, agent_id):
+        remote = servers[agent_id]
+        return {"CONFIG_MODE": "custom", "MCP_SERVERS": json.dumps({
+            "same": {"url": remote.url, "headers": {"Authorization": remote.TOKEN}}
+        })}
+
+    plugin = types.SimpleNamespace(get_plugin_config=lambda _: {}, get_agent_plugin_settings=settings)
+    monkeypatch.setitem(sys.modules, "backend.plugin_manager", types.SimpleNamespace(plugin_manager=plugin))
+    manager = lib.MCPManager()
+    barrier = threading.Barrier(2)
+
+    def call(agent_id):
+        srv = manager.for_agent({"id": agent_id}).get("same")
+        barrier.wait(timeout=5)
+        srv.list_tools(5)
+        srv.call_tool("echo", {"id": agent_id}, 5)
+
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(call, servers))
+        for remote in servers.values():
+            assert remote.sessions_made == 1
+            assert remote.methods()[-2:] == ["tools/list", "tools/call"]
+            assert all(h["authorization"] == remote.TOKEN for _, h in remote.received)
+    finally:
+        manager.shutdown_all()
+        other.server.shutdown()
