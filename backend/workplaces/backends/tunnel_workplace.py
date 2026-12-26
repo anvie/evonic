@@ -191,6 +191,10 @@ class TunnelWorkplaceBackend(ExecutionBackend):
     # ExecutionBackend interface
     # -------------------------------------------------------------------------
 
+    @property
+    def bash_cwd(self):
+        return self._workspace
+
     def run_bash(self, script: str, timeout: int, env: dict, on_output=None) -> dict:
         # on_output (live streaming) is not supported over the Evonet relay;
         # output is returned batched. Accepted for API compatibility.

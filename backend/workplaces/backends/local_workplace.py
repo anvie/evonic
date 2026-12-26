@@ -59,6 +59,10 @@ class LocalWorkplaceBackend(ExecutionBackend):
         )
         return self._inner
 
+    @property
+    def bash_cwd(self):
+        return self._get_inner().bash_cwd
+
     def run_bash(self, script: str, timeout: int, env: dict, on_output=None) -> dict:
         return self._get_inner().run_bash(script, timeout, env, on_output=on_output)
 

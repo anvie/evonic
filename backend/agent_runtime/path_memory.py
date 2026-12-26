@@ -4,48 +4,122 @@ them later instead of searching the filesystem again. No LLM call, no filesystem
 import logging
 import posixpath
 import re
+import shlex
 from typing import Any, Dict, Set
 
 log = logging.getLogger(__name__)
 
 _FILE_TOOLS = frozenset({'read_file', 'write_file', 'str_replace', 'patch'})
 _DIR_TOOLS = frozenset({'tree', 'stats'})
-_CD_RE = re.compile(r'(?:^|[;&|(\n]|&&)\s*cd\s+("[^"]*"|\'[^\']*\'|[^\s;&|)]+)')
-_IGNORED_PREFIXES = ('/tmp', '/_self', '/proc', '/dev', '/sys')
+
+# Split only at unquoted command boundaries. Never run the script or expand
+# arbitrary shell expressions. Unsupported syntax loses precision, not safety.
+_SHELL_PART = re.compile(
+    r'''(?P<word>(?:[^\s;&|()'"\\<>]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+)|'''
+    r'(?P<heredoc><<<?-?)|(?P<sep>&&|\|\||[;&|()])|(?P<other>\S)'
+)
+_SCRATCH = re.compile(r'^\$(?:SCRATCH|\{SCRATCH\})(?=/|$)')
 
 
-def _clean(path: str, workspace: str) -> str:
-    """Absolute normalized form of `path`, or '' if it should not be remembered."""
-    path = (path or '').strip()
-    if not path or '$' in path or '`' in path or path[0] in '~-':
+def _absolute(path: str, base: str) -> str:
+    if (not path or path.startswith(('~', '-')) or '$' in path or '`' in path
+            or any(ord(c) < 32 or ord(c) == 127 for c in path)):
         return ''
-    if not path.startswith('/'):
-        if not workspace:
-            return ''
-        path = posixpath.join(workspace, path)
-    path = posixpath.normpath(path)
-    if path == '/' or any(path == p or path.startswith(p + '/') for p in _IGNORED_PREFIXES):
+    if not path.startswith('/') and not base.startswith('/'):
         return ''
-    return path
+    # Collapse even a double leading slash before checking reserved roots.
+    return posixpath.normpath('/' + posixpath.join(base, path).lstrip('/'))
 
 
-def extract_dirs(tool_name: str, args: Dict[str, Any], workspace: str) -> Set[str]:
-    """Directories a tool call worked in."""
+def _allowed(path: str, scratch: str) -> bool:
+    if not path or path == '/':
+        return False
+    root = path.split('/', 2)[1]
+    if root == 'tmp':
+        return bool(scratch) and (path == scratch or path.startswith(scratch + '/'))
+    if root == '_self':
+        return path.startswith('/_self/skills/')
+    return root not in ('proc', 'dev', 'sys')
+
+
+def _commands(script: str):
+    # Keep raw quoting until we know whether $SCRATCH may be expanded.
+    pending = []
+    for line in script.splitlines():
+        if pending:
+            delimiter, strip_tabs = pending[0]
+            if (line.lstrip('\t') if strip_tabs else line) == delimiter:
+                pending.pop(0)
+            continue
+        words = []
+        tokens = iter(_SHELL_PART.finditer(line))
+        for token in tokens:
+            part = token.group()
+            if part.startswith('#'):
+                break
+            if token.lastgroup == 'heredoc' and not part.startswith('<<<'):
+                marker = next(tokens, None)
+                if not marker or marker.lastgroup != 'word':
+                    return
+                pending.append((shlex.split(marker.group())[0], part == '<<-'))
+            elif token.lastgroup == 'sep':
+                yield words, part
+                words = []
+            elif part in ("'", '"', '\\'):
+                # An incomplete multiline expression may contain literal commands.
+                return
+            else:
+                words.append(part)
+        yield words, '\n'
+
+
+def _bash_dirs(script: str, cwd: str, scratch: str):
+    parents = []
+    for words, sep in _commands(script):
+        if any(w.startswith('SCRATCH=') for w in words):
+            scratch = ''
+        if words and words[0] == 'cd':
+            args = words[2:] if words[1:2] == ['--'] else words[1:]
+            raw = args[0] if len(args) == 1 else ''
+            target = shlex.split(raw)[0] if raw else ''
+            if scratch and raw.startswith(('$', '"$')):
+                target = _SCRATCH.sub(lambda _: scratch, target)
+            if any(c in target for c in '*?[]{}'):
+                target = ''
+            new_dir = _absolute(target, cwd)
+            if sep not in ('|', '&'):
+                cwd = new_dir
+                yield cwd
+        if sep == '(':
+            parents.append(cwd)
+        elif sep == ')' and parents:
+            cwd = parents.pop()
+
+
+def extract_dirs(tool_name: str, args: Dict[str, Any], workspace: str,
+                 agent_id: str = '') -> Set[str]:
+    """Directories a tool call worked in, in the agent's own namespace."""
+    from backend.tools._workspace import scratch_dir
+
+    scratch = scratch_dir(agent_id) if agent_id and '/' not in agent_id else ''
     args = args or {}
-    raw = []
-    if tool_name in _FILE_TOOLS:
-        fp = args.get('file_path')
-        if isinstance(fp, str):
-            raw.append(posixpath.dirname(fp) or '.')
-    elif tool_name in _DIR_TOOLS:
-        p = args.get('path')
-        if isinstance(p, str):
-            raw.append(p)
-    elif tool_name == 'bash':
+    if tool_name == 'bash':
         script = args.get('script') or args.get('command')
-        if isinstance(script, str):
-            raw.extend(m.strip('"\'') for m in _CD_RE.findall(script))
-    return {d for d in (_clean(p, workspace) for p in raw) if d}
+        if not isinstance(script, str):
+            return set()
+        env = args.get('env')
+        expansion = '' if isinstance(env, dict) and 'SCRATCH' in env else scratch
+        return {d for d in _bash_dirs(script, workspace, expansion) if _allowed(d, scratch)}
+    if tool_name not in _FILE_TOOLS | _DIR_TOOLS:
+        return set()
+    is_file = tool_name in _FILE_TOOLS
+    path = args.get('file_path' if is_file else 'path')
+    if not isinstance(path, str) or not path.strip():
+        return set()
+    directory = _absolute(path.strip(), workspace)
+    if is_file:
+        directory = posixpath.dirname(directory)
+    return {directory} if _allowed(directory, scratch) else set()
 
 
 def on_tool_executed(event: Dict[str, Any]) -> None:
@@ -69,7 +143,10 @@ def on_tool_executed(event: Dict[str, Any]) -> None:
         if not agent:
             return
         from backend.agent_runtime.context import _resolve_workspace
-        dirs = extract_dirs(tool_name, payload.get('tool_args'), _resolve_workspace(agent))
+        cwd = payload.get('bash_cwd') if tool_name == 'bash' else None
+        if not isinstance(cwd, str) or not cwd.startswith('/'):
+            cwd = _resolve_workspace(agent)
+        dirs = extract_dirs(tool_name, payload.get('tool_args'), cwd, agent_id)
         if dirs:
             db.touch_dirs(agent_id, sorted(dirs))
     except Exception:

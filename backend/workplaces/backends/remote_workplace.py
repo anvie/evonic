@@ -53,6 +53,10 @@ class RemoteWorkplaceBackend(ExecutionBackend):
             return f"cd '{escaped}' && "
         return ''
 
+    @property
+    def bash_cwd(self):
+        return self._workspace
+
     def run_bash(self, script: str, timeout: int, env: dict, on_output=None) -> dict:
         prefixed = self._cwd_prefix() + script if self._workspace else script
         return self._ssh.run_bash(prefixed, timeout, env, on_output=on_output)

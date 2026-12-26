@@ -104,6 +104,10 @@ class LocalBackend(ExecutionBackend):
                         proc.wait(timeout=2)
                     return None, None, 'timeout'
 
+    @property
+    def bash_cwd(self) -> str:
+        return self._cwd()
+
     def run_bash(self, script: str, timeout: int, env: dict, on_output=None) -> dict:
         run_env = dict(os.environ)
         run_env.update(env)

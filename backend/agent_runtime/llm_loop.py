@@ -3586,6 +3586,10 @@ def run_tool_loop(agent: Dict[str, Any],
                 if isinstance(tool_result, dict):
                     tool_result.pop('_safety', None)
 
+            # Keep executor metadata out of transcripts, including approved retries.
+            bash_cwd = (tool_result.pop('_bash_cwd', None)
+                        if fn_name == 'bash' and isinstance(tool_result, dict) else None)
+
             # Track lazy-skill state changes and publish their snapshot only after
             # tool_executed, preserving chat-stream ordering for the browser.
             _skill_state_changed = False
@@ -3827,6 +3831,7 @@ def run_tool_loop(agent: Dict[str, Any],
                 'tool_result': result_dict, 'has_error': has_error,
                 'safety': _safety_info or None,
                 'approval': _approval_info,
+                **({'bash_cwd': bash_cwd} if bash_cwd else {}),
             })
 
             from backend.plugin_manager import run_tool_result_gates
