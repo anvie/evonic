@@ -712,7 +712,7 @@ class _LLMSerializer:
         Deadlock risk: NONE — neither is ever held while acquiring
         the other.  Both are short-held (< duration of the operation).
 
-        _summarize_active invariant: the set contains session_ids that
+        _summarize_active invariant: the set contains (agent_id, session_id) pairs that
         currently have a summarization task in flight.  It is modified
         only while holding _summarize_guard.
 
@@ -721,9 +721,7 @@ class _LLMSerializer:
     """
 
     def __init__(self) -> None:
-        # session_ids with active summarization tasks.
-        # Guarded by _summarize_guard — prevents concurrent summarization
-        # runs from overlapping (at most one summarization at a time).
+        # At most one summarization per (agent_id, session_id), guarded below.
         self._summarize_active: set = set()
         self._summarize_guard = threading.Lock()
 
