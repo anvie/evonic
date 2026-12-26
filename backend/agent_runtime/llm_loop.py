@@ -295,11 +295,11 @@ def _reasoning_fallback_safe(reasoning_text: str, finish_reason: str) -> bool:
     return True
 
 
+# Distinguish a rule's input from its result without asking for a second solution.
 _READ_FOLLOWUP = (
-    "Check each requested field against the original task and tool evidence. "
-    "Keep intermediate values at the stage where they were defined, before later "
-    "adjustments unless requested otherwise. Verify the final result independently "
-    "and follow the requested output format."
+    "Reuse verified work. For a field that triggers an adjustment, report its "
+    "pre-adjustment value unless another stage is requested. Briefly check all "
+    "fields against the evidence and follow the requested format."
 )
 
 
