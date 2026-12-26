@@ -472,6 +472,7 @@ from config import (AGENT_MAX_TOOL_ITERATIONS as MAX_TOOL_ITERATIONS,
                     AGENT_TIMEOUT_RETRIES as MAX_TIMEOUT_RETRIES,
                     ACTIVE_CONTEXT_MODE,
                     SELECTIVE_TOOL_EXPOSURE,
+                    DEDUPLICATE_SKILL_CONTEXT,
                     TOOL_RESULT_PAGING, TOOL_COMPRESSION_ENABLED,
                     ACTIVE_CONTEXT_SOFT_TOKENS,
                     ACTIVE_CONTEXT_CAPACITY_PERCENT,
@@ -1595,7 +1596,8 @@ def run_tool_loop(agent: Dict[str, Any],
             update_tasks_available='update_tasks' in _available_tool_names,
         ) if ms is not None else None
         _turn_messages = with_turn_prefix(
-            messages, _skill_system_mds, _state_text, agent_context.get('_turn_clock'))
+            messages, _skill_system_mds, _state_text, agent_context.get('_turn_clock'),
+            deduplicate=DEDUPLICATE_SKILL_CONTEXT)
         try:
             _active_projection = project_active_context(
                 _turn_messages,

@@ -154,3 +154,82 @@ def test_chat_state_api_never_inherits_global_task_or_goal():
             assert response.status_code == 200
             assert ("PRIVATE-A" in response.get_data(as_text=True)) == (sid == "A")
             assert (response.json["mode"] == "execute") == (sid == "A")
+
+
+def test_skill_projection_matches_only_the_correct_call_in_a_batch():
+    text = 'Preserve café, quotes " and newline\n' * 160
+    result = {"status": "success", "id": "a", "message": "Loaded", "system_md": text}
+    raw = json.dumps(result, separators=(",", ":"))
+    history = [
+        {"role": "user", "content": "## Skill Context: a"},
+        {"role": "assistant", "reasoning_content": "prior reasoning", "tool_calls": [
+            {"id": "x", "function": {"name": "read_file", "arguments": "{}"}},
+            {"id": "y", "function": {"name": "use_skill", "arguments": '{"id":"a"}'}},
+        ]},
+        {"role": "tool", "tool_call_id": "x", "content": raw},
+        {"role": "tool", "tool_call_id": "y", "content": raw, "name": "use_skill"},
+    ]
+    original = copy.deepcopy(history)
+    skills = {"a": text, "b": "other"}
+    view = with_turn_prefix(history, skills, "state", "clock")
+    assert view[-4:-1] == history[:-1]
+    assert view[-1] == dict(history[-1], content='{"status":"success","id":"a","message":"Loaded"}')
+    assert view[1]["content"] == "## Skill Context: a\n\n" + text
+    assert with_turn_prefix(history, skills, "state", "clock") == view
+    assert history == original
+    for inactive in ({}, {"b": text}, {"a": text + "changed"}):
+        assert with_turn_prefix(history, inactive, None, None)[-4:] == original
+    history[-1]["tool_call_id"] = "x"
+    assert with_turn_prefix(history, skills, None, None)[-4:] == history
+
+
+def test_skill_projection_preserves_diagnostics_and_ambiguous_content():
+    text = "exact" * 1000
+    result = {"id": "a", "status": "success", "system_md": text}
+    call = {"role": "assistant", "tool_calls": [
+        {"id": "c", "function": {"name": "use_skill", "arguments": '{"id":"a"}'}}]}
+    for content in (
+        json.dumps(dict(result, status="error")), json.dumps(dict(result, error="blocked")),
+        json.dumps(dict(result, system_md=text + "filtered")), json.dumps(dict(result, id=["a"])),
+        '{"id":"a","status":"success","system_md":"first","system_md":"' + text + '"}',
+        json.dumps(result)[:-1], json.dumps(result) + " ...truncated", [{"type": "image"}],
+    ):
+        history = [call, {"role": "tool", "tool_call_id": "c", "content": content}]
+        assert with_turn_prefix(history, {"a": text}, None, None)[-2:] == history
+
+
+def test_skill_projection_leaves_short_skills_unchanged_alongside_long_ones():
+    text = "a" * 4095
+    history = [
+        {"role": "assistant", "tool_calls": [{"id": "x", "function": {"name": "use_skill"}}]},
+        {"role": "tool", "tool_call_id": "x",
+         "content": json.dumps({"status": "success", "id": "a", "system_md": text})},
+    ]
+    assert with_turn_prefix(history, {"a": text, "b": "b" * 4096}, None, None)[-2:] == history
+
+
+def test_long_skill_fits_once_with_status_and_reasoning_under_budget_pressure():
+    from backend.agent_runtime.active_context import validate_tool_pairs
+    from backend.agent_runtime.request_budget import plan_request
+
+    text = "item 1\n" * 1500 + "Required final rule."
+    history = [
+        {"role": "system", "content": "Policy"},
+        {"role": "user", "content": "Inspect"},
+        {"role": "assistant", "reasoning_content": "keep", "tool_calls": [
+            {"id": "c", "function": {"name": "use_skill", "arguments": '{"id":"a"}'}}]},
+        {"role": "tool", "tool_call_id": "c",
+         "content": json.dumps({"status": "success", "id": "a", "system_md": text})},
+    ]
+    def plan(enabled, capacity):
+        messages = with_turn_prefix(history, {"a": text}, None, None, deduplicate=enabled)
+        return plan_request(messages, [], context_window=capacity, max_tokens=512)
+
+    capacity = plan(True, 64000).estimated_tokens + 1200
+    assert not plan(False, capacity).fit
+    after = plan(True, capacity)
+    assert after.fit and after.stage == "initial"
+    validate_tool_pairs(after.messages)
+    assert after.messages[1]["content"] == "## Skill Context: a\n\n" + text
+    assert after.messages[-2]["reasoning_content"] == "keep"
+    assert json.loads(after.messages[-1]["content"]) == {"status": "success", "id": "a"}

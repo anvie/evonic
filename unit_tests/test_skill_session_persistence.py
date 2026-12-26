@@ -415,6 +415,42 @@ class TestClearSessionRemovesSkillState:
         assert 'sess-other' in rt._session_skill_mds
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_duplicate_instructions_only_removed_from_active_provider_view(rt, enabled):
+    from backend.agent_runtime import llm_loop
+
+    text = "Follow this exact procedure.\n" * 300 + "Final instruction: verify the receipt."
+    snapshots = []
+    replies = iter([_llm_tool_call("use_skill", {"id": SKILL_ID}),
+                    _llm_tool_call("unload_skill", {"id": SKILL_ID}, cid="c2"),
+                    _llm_text()])
+
+    def respond(*args, **kwargs):
+        snapshots.append([m.copy() for m in kwargs["messages"]])
+        return next(replies)
+
+    def execute(name, args):
+        if name == "use_skill":
+            return {"status": "success", "id": SKILL_ID, "message": "Loaded", "system_md": text}
+        return _unload_skill_executor()(name, args)
+
+    with patch.object(llm_loop, "DEDUPLICATE_SKILL_CONTEXT", enabled):
+        _, trace, _ = _run_turn(rt, respond, executor=execute)
+    active, unloaded = snapshots[1:]
+    assert any(m["role"] == "system" and m["content"] == f"## Skill Context: {SKILL_ID}\n\n{text}"
+               for m in active)
+    result = json.loads(next(m["content"] for m in active if m.get("tool_call_id") == "c1"))
+    assert result.pop("system_md", None) == (None if enabled else text)
+    assert result == {"status": "success", "id": SKILL_ID, "message": "Loaded"}
+    assert not any(text in m["content"] for m in unloaded if m["role"] == "system")
+    restored = next(m for m in unloaded if m.get("tool_call_id") == "c1")
+    assert json.loads(restored["content"])["system_md"] == text
+    assert trace[0]["result"]["system_md"] == text
+    saved = next(c for c in llm_loop.db.add_chat_message.call_args_list
+                 if c.kwargs.get("tool_call_id") == "c1")
+    assert json.loads(saved.args[2])["system_md"] == text
+
+
 def test_restored_skill_stays_stable_until_unloaded(rt):
     rt._session_skill_mds[SESSION_ID] = {SKILL_ID: SKILL_SYSTEM_MD}
     snapshots = []
