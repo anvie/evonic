@@ -12,10 +12,12 @@ import tiktoken
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from backend.normalizer import normalize_llm_text
+from backend.result_pages import ResultPages, can_page, render_output
 from backend.token_compressor.base64_filter import strip_base64_blobs
 from backend.token_compressor.compressor_registry import get_registry
 from backend.token_compressor.extract_command import extract_command
-from scripts.benchmark_result_pages import before, CAP
+
+CAP = 25000
 
 
 def replay(root, candidate):
@@ -23,8 +25,6 @@ def replay(root, candidate):
     reg = get_registry()
     stats = Counter()
     rng = random.Random(1030)
-    if candidate:
-        from backend.result_pages import ResultPages, can_page, render_output
     for path in sorted(root.glob('*/sessions/*.jsonl')):
         calls = {}
         pages = None
@@ -50,7 +50,7 @@ def replay(root, candidate):
             code = value.get('exit_code', 0) if isinstance(value, dict) else 0
             hint = extract_command(name, calls.get(row.get('tool_call_id')) or {})
             filtered = strip_base64_blobs(reg.compress(hint, code, raw))
-            old = before(filtered)
+            old = render_output(filtered, name, None, CAP)
             new = old
             if candidate:
                 if pages is None:

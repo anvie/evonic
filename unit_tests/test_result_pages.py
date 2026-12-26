@@ -232,10 +232,9 @@ def test_reader_survives_legacy_pruning(rt):
     assert reader_schema() in rt._mock_llm.chat_completion.call_args.kwargs['tools']
 
 
-def test_measurements_include_failed_tasks_and_billed_output():
-    from scripts.benchmark_result_pages import summarize
-    task = dict(duration=1, calls=[], tools_ok=False, operands=False, net=False,
-                correct=False, total=False, requests=[dict(input=15, hit=10, miss=5, output=2, seconds=1)])
-    stats = summarize([task, dict(task, correct=True)], [1, 2, 3])
-    assert stats['tokens'] == 34 and stats['hits'] == 2
-    assert stats['per_success_usd'] == 52 / 1_000_000
+def test_legacy_delivery_respects_cap_before_json_compaction():
+    raw = json.dumps({'stdout': 'example', 'exit_code': 0})
+    assert render_output(raw, 'bash', None, len(raw)) == '{"stdout":"example","exit_code":0}'
+    assert render_output(raw, 'bash', None, len(raw) - 1) == (
+        raw[:-1] + '\n...[truncated — 1 chars omitted]'
+    )
