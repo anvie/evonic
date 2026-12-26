@@ -50,7 +50,9 @@ Rules:
 - Never put secrets, tokens or personal data in a skill.
 - Generalise: parameters instead of the specific file names and values of this one task.
 - If you add a script and have a shell, run it once to check it works before you finish.
-- Write files with your file tools using `/_self/skills/...` paths."""
+- Use write_file for new files and patch or str_replace for edits. Never use bash or runpy
+  for `/_self/skills/...`: this virtual path is not mounted in Docker.
+- Verify skill.json and SYSTEM.md with read_file before replying DONE."""
 
 
 def _is_error(result: Any) -> bool:
@@ -73,10 +75,10 @@ def saved_skill_ids(tool_trace: List[dict]) -> List[str]:
     for step in tool_trace:
         if step.get('tool') not in _FILE_TOOLS or _is_error(step.get('result')):
             continue
-        for value in (step.get('args') or {}).values():
-            m = _SELF_SKILL_RE.match(value) if isinstance(value, str) else None
-            if m and m.group(1) not in ids:
-                ids.append(m.group(1))
+        path = (step.get('args') or {}).get('file_path')
+        m = _SELF_SKILL_RE.match(path) if isinstance(path, str) and '..' not in path.split('/') else None
+        if m and m.group(1) not in ids:
+            ids.append(m.group(1))
     return ids
 
 
@@ -153,15 +155,15 @@ def _learn(agent: dict, session_id: str, external_user_id: str, user_request: st
         tag='SYSTEM/skill-learner', sender='skilllearner', key=key, timeout=ASK_TIMEOUT)
     after = _snapshot(agent)
     changed = [sid for sid, mtime in after.items() if before.get(sid) != mtime]
-    broken = {sid: err for sid in changed if (err := learned_skills.validate(agent, sid))}
+    broken = {sid: err for sid in changed if (err := learned_skills.validate_written_skill(agent, sid))}
     if broken and reply.get('success'):
         # One chance to repair, in the same one-shot session.
-        problems = '\n'.join(f"- {sid}: {err}" for sid, err in broken.items())
+        problems = '\n'.join(f"- /_self/skills/{sid}/: {err}" for sid, err in broken.items())
         agent_oneshot.ask(
             agent_id, "The learned skill you wrote cannot be loaded:\n" + problems +
-            "\nFix the files, then reply with exactly `DONE`.",
+            "\nFix the files using file tools only (never bash or runpy), then reply with exactly `DONE`.",
             tag='SYSTEM/skill-learner', sender='skilllearner', key=key, timeout=ASK_TIMEOUT)
-        broken = {sid: err for sid in changed if (err := learned_skills.validate(agent, sid))}
+        broken = {sid: err for sid in changed if (err := learned_skills.validate_written_skill(agent, sid))}
 
     if not changed and not reply.get('success'):
         _note(agent_id, session_id, external_user_id,
@@ -255,6 +257,12 @@ def on_turn_complete(event: dict) -> None:
 
     # The agent edited a learned skill itself during the turn: report it.
     for sid in saved_skill_ids(tool_trace):
+        error = learned_skills.validate_written_skill(agent, sid)
+        if error:
+            _note(agent_id, session_id, external_user_id,
+                  f"Learned skill `{sid}` cannot be loaded. Fix /_self/skills/{sid}/: {error}",
+                  stage='invalid', id=sid)
+            continue
         _note(agent_id, session_id, external_user_id,
               f"Learned skill `{sid}` was saved by the agent.", stage='saved', id=sid)
 

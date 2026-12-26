@@ -3,6 +3,7 @@ import pytest
 
 from backend import agent_oneshot, ephemeral_sessions
 from backend.agent_runtime import skill_learner
+from backend.tools import _workspace, write_file, use_skill
 from models.db import db
 
 OK = {"exit_code": 0}
@@ -137,12 +138,59 @@ def test_user_request_is_passed_into_learn(learner, monkeypatch):
     assert learner["learned"][0][3] == "make a pdf"
 
 
-def test_inline_edit_of_a_learned_skill_is_reported(learner):
+def test_inline_edit_of_a_learned_skill_is_reported(learner, monkeypatch):
+    monkeypatch.setattr(skill_learner.learned_skills, "validate_written_skill", lambda agent, sid: None)
     trace = [{"tool": "str_replace", "args": {"file_path": "/_self/skills/make-pdf/SYSTEM.md"}, "result": {"result": "success"}},
              {"tool": "write_file", "args": {"file_path": "/_self/skills/broken/SYSTEM.md"}, "result": {"error": "denied"}},
              {"tool": "write_file", "args": {"file_path": "/_self/kb/note.md"}, "result": {"result": "success"}}]
     skill_learner.on_turn_complete(_event(tool_trace=trace))
     assert learner["notes"] == [{"stage": "saved", "id": "make-pdf"}]
+
+
+@pytest.mark.parametrize("filename", ["SYSTEM.md", "SKILL.md"])
+def test_sandbox_inline_instructions_become_loadable(learner, monkeypatch, tmp_path, filename):
+    monkeypatch.setattr(_workspace, "_sim_agents_dir", lambda agent: str(tmp_path))
+    agent = learner["agent"]
+    agent["sandbox_enabled"] = 1
+    args = {"file_path": f"/_self/skills/browser_demo/{filename}", "content": "Open the browser."}
+    result = write_file.execute(agent, args)
+    assert result["result"] == "success"
+    skill_learner.on_turn_complete(_event(tool_trace=[
+        {"tool": "write_file", "args": args, "result": result}]))
+    assert learner["notes"] == [{"stage": "saved", "id": "browser_demo"}]
+    assert use_skill.execute(agent, {"id": "browser_demo"})["system_md"] == args["content"]
+
+
+def test_inline_invalid_manifest_is_reported_and_preserved(learner, monkeypatch, tmp_path):
+    monkeypatch.setattr(_workspace, "_sim_agents_dir", lambda agent: str(tmp_path))
+    folder = tmp_path / "agent-a" / "skills" / "draft"
+    folder.mkdir(parents=True)
+    (folder / "SYSTEM.md").write_text("Instructions")
+    (folder / "skill.json").write_text("{")
+    skill_learner.on_turn_complete(_event(tool_trace=[
+        {"tool": "write_file", "args": {"file_path": "/_self/skills/draft/skill.json"},
+         "result": {"result": "success"}}]))
+    assert learner["notes"] == [{"stage": "invalid", "id": "draft"}]
+    assert (folder / "skill.json").read_text() == "{"
+
+
+def test_background_learner_completes_missing_manifest(monkeypatch, tmp_path):
+    monkeypatch.setattr(_workspace, "_sim_agents_dir", lambda agent: str(tmp_path))
+    agent = {"id": "agent-a", "sandbox_enabled": 1, "learned_skills_enabled": 1}
+    notes = []
+    monkeypatch.setattr(skill_learner, "_note", lambda *args, **meta: notes.append(meta))
+    monkeypatch.setattr(skill_learner, "_decide", lambda *args: "create")
+
+    def ask(*args, **kwargs):
+        result = write_file.execute(agent, {"file_path": "/_self/skills/draft/SYSTEM.md",
+                                           "content": "Instructions"})
+        assert result["result"] == "success"
+        return {"success": True, "reply": "DONE"}
+
+    monkeypatch.setattr(agent_oneshot, "ask", ask)
+    skill_learner._learn(agent, "s1", "web", "task", LONG_TRACE, "done")
+    assert notes[-1] == {"stage": "created", "id": "draft"}
+    assert skill_learner.learned_skills.validate(agent, "draft") is None
 
 
 def _run_learn(monkeypatch, *, decision, write=None, reply=None, purge=None):
@@ -166,7 +214,7 @@ def _run_learn(monkeypatch, *, decision, write=None, reply=None, purge=None):
                         lambda agent, include_invalid=False: [
                             {"id": sid, "updated_at": mtime, "brief": "", "description": ""}
                             for sid, mtime in skills.items()])
-    monkeypatch.setattr(skill_learner.learned_skills, "validate", lambda agent, sid: None)
+    monkeypatch.setattr(skill_learner.learned_skills, "validate_written_skill", lambda agent, sid: None)
     monkeypatch.setattr(skill_learner.learned_skills, "purge_expired",
                         purge or (lambda agent, keep=(), now=None: []))
     monkeypatch.setattr(skill_learner, "_note",

@@ -465,7 +465,10 @@ def _build_static_prompt(agent: Dict[str, Any]) -> str:
             parts.append("(none yet)")
         if _has_file_tools:
             parts.append(
-                "They live in `/_self/skills/<id>/`. When a learned skill turns out "
+                "Use file tools only (never bash or runpy) under `/_self/skills/<id>/`. "
+                "For a new skill, write both `skill.json` (JSON with id matching the folder, "
+                "name, description and brief) and `SYSTEM.md` (instructions). "
+                "When a learned skill turns out "
                 "wrong or outdated, fix its files there right away so the next run "
                 "does not repeat the problem."
             )
