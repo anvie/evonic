@@ -71,7 +71,7 @@ def test_extract_dir_tools():
 
 def test_extract_bash_cd():
     script = 'cd "/a/b" && make; cd ../c\ncd $HOME; cd ~/x; cd -'
-    assert extract_dirs('bash', {'script': script}, '/ws/p') == {'/a/b', '/ws/c'}
+    assert extract_dirs('bash', {'script': script}, '/ws/p') == {'/a/b', '/a/c'}
 
 
 def test_extract_skips_noise():
@@ -128,3 +128,150 @@ def test_production_wiring_registered():
     import backend.agent_runtime  # noqa: F401  (import registers listeners)
     from backend.event_stream import event_stream
     assert on_tool_executed in event_stream._listeners.get('tool_executed', [])
+
+def test_scratch_scope_and_virtual_paths():
+    from backend.tools._workspace import scratch_dir
+
+    own = scratch_dir('alpha')
+    for path in (own, own + '/assets', '/_self/skills/sample_tool'):
+        assert extract_dirs('read_file', {'file_path': path + '/item.txt'},
+                            '/project', 'alpha') == {path}
+    for path in (scratch_dir('beta'), own + '-other', own + '/../private',
+                 '//tmp/other', '/_self/skills/../kb', '/_self/skills-extra',
+                 '/_self/config', '/dev', '/sys/kernel', '/proc/self', '/a\nb'):
+        assert not extract_dirs('tree', {'path': path}, '/project', 'alpha')
+
+
+def test_bash_sequential_scratch_and_heredocs():
+    from backend.tools._workspace import scratch_dir
+
+    root = scratch_dir('alpha')
+    script = """
+cd "$SCRATCH" && cd 'demo app'
+cat <<'END' > job.sh
+cd /not-executed
+END
+# cd /ignored
+echo "prefix; cd /also-ignored"
+(cd child && echo done)
+cd ../assets || exit 1
+cat <<-STOP
+\tcd /not-real
+\tSTOP
+cd -- "${SCRATCH}/reports"
+"""
+    assert extract_dirs('bash', {'script': script}, '/project', 'alpha') == {
+        root, root + '/demo app', root + '/demo app/child',
+        root + '/assets', root + '/reports'}
+
+
+@pytest.mark.parametrize('script', [
+    'cd "$UNSET"; cd child',
+    "cd '$SCRATCH/data'",
+    'cd "${UNKNOWN}/data"',
+    'cd "$(pwd)/data"',
+    'SCRATCH=/another; cd $SCRATCH',
+    'cd /tmp/private; cd child',
+    'cd ../*',
+])
+def test_bash_does_not_guess_paths(script):
+    assert not extract_dirs('bash', {'script': script}, '/project', 'alpha')
+
+
+def test_executor_cwd_and_memory_block(agent_id, monkeypatch):
+    event = {'agent_id': agent_id, 'session_id': 'synthetic', 'tool_name': 'bash',
+             'bash_cwd': '/execution', 'tool_args': {'script': 'cd results'}}
+    monkeypatch.setattr('backend.ephemeral_sessions.is_memory_blocked', lambda _: True)
+    on_tool_executed(event)
+    assert not db.get_frequent_dirs(agent_id)
+    monkeypatch.setattr('backend.ephemeral_sessions.is_memory_blocked', lambda _: False)
+    on_tool_executed(event)
+    assert [r['path'] for r in db.get_frequent_dirs(agent_id)] == ['/execution/results']
+
+
+def test_expiry_and_reuse(agent_id):
+    from backend.tools._workspace import scratch_dir
+
+    root = scratch_dir(agent_id)
+    _emit_via_bus(agent_id, 'bash', {'script': 'cd "$SCRATCH" && cd cache'})
+    _emit_via_bus(agent_id, 'read_file', {'file_path': '/_self/skills/sample_tool/guide.md'})
+    assert len(db.get_frequent_dirs(agent_id)) == 3
+    chat = db._chat_db(agent_id)
+    with chat._connect() as conn:
+        conn.execute("UPDATE frequent_dirs SET last_used = datetime('now', '-25 hours')")
+        conn.commit()
+    assert [r['path'] for r in db.get_frequent_dirs(agent_id)] == ['/_self/skills/sample_tool']
+    assert not db.get_frequent_dirs(agent_id, 'cache')
+    db.touch_dirs(agent_id, [root])
+    assert db.get_frequent_dirs(agent_id, root)[0]['hits'] == 1
+    with chat._connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM frequent_dirs").fetchone()[0] == 2
+
+
+def test_progressive_search_and_hints(agent_id):
+    _, recall = _builtin_recall_factory({'id': agent_id})
+
+    def search(query):
+        return recall({'mode': 'paths', 'query': query})
+
+    assert search('elsewhere')['match_type'] == 'empty'
+    db.touch_dirs(agent_id, ['/project/orange', '/project/orange_kit',
+                             '/project/orange-kit/archive', '/project/other'])
+    for _ in range(3):
+        db.touch_dirs(agent_id, ['/project/orange-kit/archive', '/project/other'])
+    assert search('  ')['match_type'] == 'frequent'
+    literal = search(' ORANGE ')
+    assert literal['match_type'] == 'substring'
+    assert literal['frequent_dirs'][0]['path'] == '/project/orange'
+    assert len(search('orange_kit')['frequent_dirs']) == 1
+    result = search('orange kit directory')
+    assert result['match_type'] == 'tokens'
+    assert [r['path'] for r in result['frequent_dirs']] == [
+        '/project/orange_kit', '/project/orange-kit/archive', '/project/orange']
+    for query in ('%', 'unrelated', 'paths'):
+        miss = search(query)
+        assert miss['match_type'] == 'no_match'
+        assert not miss['frequent_dirs']
+        assert miss['suggested_dirs'] == search('')['frequent_dirs']
+        assert 'empty query' in miss['hint']
+
+
+def test_search_before_limit_and_isolation(agent_id):
+    db.touch_dirs(agent_id, [f'/project/item{i}' for i in range(20)])
+    db.touch_dirs(agent_id, ['/z/rare_entry'])
+    assert db.get_frequent_dirs(agent_id, 'rare entry', limit=1)[0]['path'] == '/z/rare_entry'
+    _, recall = _builtin_recall_factory({'id': agent_id})
+    assert len(recall({'mode': 'paths', 'query': 'absent'})['suggested_dirs']) == 5
+    assert not db.get_frequent_dirs(agent_id + '_other')
+
+
+def test_bash_tool_supplies_executor_directory(monkeypatch):
+    from backend.tools import bash
+    from backend.workplaces.backends.local_workplace import LocalWorkplaceBackend
+
+    backend = LocalWorkplaceBackend({'workspace_path': '/synthetic/work'})
+    monkeypatch.setattr(backend, 'run_bash', lambda *args: {'exit_code': 0, 'stdout': ''})
+    monkeypatch.setattr(bash.registry, 'get_backend', lambda *args: backend)
+    monkeypatch.setattr(bash, 'should_skip_safety', lambda _: True)
+    result = bash.execute({'session_id': 'synthetic'}, {'script': 'cd assets'})
+    assert result['_bash_cwd'] == '/synthetic/work'
+
+
+def test_recent_directories_win_ties(agent_id):
+    from backend.tools._workspace import scratch_dir
+
+    root = scratch_dir(agent_id)
+    db.touch_dirs(agent_id, [root + '/recent', root + '/older'])
+    with db._chat_db(agent_id)._connect() as conn:
+        conn.execute("UPDATE frequent_dirs SET last_used = datetime('now', '-23 hours') "
+                     "WHERE path = ?", (root + '/older',))
+    for query in ('', 'scratchpad', 'scratchpad directory'):
+        assert [r['path'] for r in db.get_frequent_dirs(agent_id, query)] == [
+            root + '/recent', root + '/older']
+
+
+def test_unknown_shell_context_is_skipped():
+    for script in ('cd "unfinished\ncd /literal', 'cat <<END\ncd /literal',
+                   'cd "$SCRATCH/other"'):
+        args = {'script': script, 'env': {'SCRATCH': '/custom'}}
+        assert not extract_dirs('bash', args, '/project', 'alpha')

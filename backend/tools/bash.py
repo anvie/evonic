@@ -491,6 +491,9 @@ def execute(agent: dict, args: dict) -> dict:
     # result is serialized for the model or the user.
     if isinstance(result, dict):
         result['_safety'] = _safety_prov
+        cwd = getattr(backend, 'bash_cwd', None)
+        if isinstance(cwd, str):
+            result['_bash_cwd'] = cwd
     return result
 
 

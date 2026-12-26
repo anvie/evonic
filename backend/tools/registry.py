@@ -1175,7 +1175,7 @@ def _builtin_recall_factory(agent_context: dict):
                           references, dangling links, same-tag docs); 'query' is the
                           KB filename
       - paths           : directories this agent's tools worked in most, recorded
-                          automatically ('query' optionally filters by substring)
+                          automatically ('query' filters by substring, then keywords)
     """
     from backend.agent_runtime.evomem_writer import EDGE_TYPES
     _edge_enum = sorted(EDGE_TYPES)
@@ -1192,7 +1192,7 @@ def _builtin_recall_factory(agent_context: dict):
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Keywords to search for; the memory key (e.g. 'user.deploy_target') when mode='key'; the entity name when mode='graph'; the KB filename (e.g. 'evonic.md') when mode='links'; or an optional substring filter (may be empty) when mode='paths'."
+                        "description": "Keywords to search for; the memory key (e.g. 'user.deploy_target') when mode='key'; the entity name when mode='graph'; the KB filename (e.g. 'evonic.md') when mode='links'; or a path fragment or keywords when mode='paths' (empty string lists frequent directories)."
                     },
                     "mode": {
                         "type": "string",
@@ -1250,10 +1250,21 @@ def _builtin_recall_factory(agent_context: dict):
 
         if mode == 'paths':
             from models.db import db
+            query = (query or '').strip()
             dirs = db.get_frequent_dirs(agent_id, query)
-            if not dirs:
-                return {'frequent_dirs': [], 'hint': 'No directories recorded yet.'}
-            return {'frequent_dirs': dirs}
+            if dirs:
+                match = 'frequent'
+                if query:
+                    match = ('substring' if query.casefold() in dirs[0]['path'].casefold()
+                             else 'tokens')
+                return {'frequent_dirs': dirs, 'match_type': match}
+            suggestions = db.get_frequent_dirs(agent_id, limit=5) if query else []
+            if suggestions:
+                return {'frequent_dirs': [], 'match_type': 'no_match',
+                        'suggested_dirs': suggestions,
+                        'hint': 'No matching directories. Try a shorter keyword or an empty query.'}
+            return {'frequent_dirs': [], 'match_type': 'empty',
+                    'hint': 'No directories recorded yet.'}
         if mode == 'key':
             return _augment(recall_by_key(agent_id, query))
         if mode == 'think':

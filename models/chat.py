@@ -1,5 +1,7 @@
+import heapq
 import json
 import os
+import re
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -1098,9 +1100,14 @@ class AgentChatDB:
                 (limit,))
             return [r[0] for r in cursor.fetchall()]
 
+    # Only the agent scratchpad is recorded under /tmp. Filter on read too,
+    # so expiry does not depend on another tool call or a scheduled cleanup.
+    _EXPIRED_DIR = "path GLOB '/tmp/*' AND last_used <= datetime('now', '-24 hours')"
+
     def touch_dirs(self, paths):
         """Count one more use of each directory in `paths`."""
         with self._connect() as conn:
+            conn.execute("DELETE FROM frequent_dirs WHERE " + self._EXPIRED_DIR)
             conn.executemany(
                 "INSERT INTO frequent_dirs (path) VALUES (?) "
                 "ON CONFLICT(path) DO UPDATE SET hits = hits + 1, "
@@ -1109,15 +1116,47 @@ class AgentChatDB:
             conn.commit()
 
     def get_frequent_dirs(self, query: str = '', limit: int = 15) -> List[Dict[str, Any]]:
-        """Most used directories first; `query` filters by substring of the path."""
+        """Prefer literal matches, falling back to ranked path tokens."""
+        query = (query or '').strip().casefold()
+        sql = ("SELECT path, hits, last_used FROM frequent_dirs WHERE NOT ("
+               + self._EXPIRED_DIR + ")")
         with self._connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT path, hits, last_used FROM frequent_dirs "
-                "WHERE path LIKE ? ORDER BY hits DESC, last_used DESC LIMIT ?",
-                (f"%{query}%", limit))
-            return [{'path': r[0], 'hits': r[1], 'last_used': r[2]}
-                    for r in cursor.fetchall()]
+            if not query:
+                rows = conn.execute(sql + " ORDER BY hits DESC, last_used DESC, path LIMIT ?",
+                                    (limit,)).fetchall()
+            else:
+                # Run the common literal search in SQLite. instr treats % and _
+                # literally, including in directory names.
+                rows = conn.execute(
+                    sql + " AND instr(lower(path), ?) > 0"
+                    " ORDER BY lower(path) = ? DESC,"
+                    " substr(lower(path), -length(?) - 1) = '/' || ? DESC,"
+                    " hits DESC, last_used DESC, path LIMIT ?",
+                    (query, query, query, query, limit)).fetchall()
+                if not rows:
+                    rows = self._rank_dir_tokens(conn, sql, query, limit)
+            return [{'path': r[0], 'hits': r[1], 'last_used': r[2]} for r in rows]
+
+    @staticmethod
+    def _rank_dir_tokens(conn, sql, query, limit):
+        """Score all eligible paths before limiting, keeping only the best K."""
+        ignored = {'path', 'paths', 'directory', 'directories', 'folder', 'folders'}
+        words = re.compile(r'[^\W_]+')
+        terms = set(words.findall(query)) - ignored
+        if not terms:
+            return []
+
+        def candidates():
+            for row in conn.execute(sql):
+                path = row[0].casefold()
+                matches = terms.intersection(words.findall(path))
+                if matches:
+                    name = path.rsplit('/', 1)[-1]
+                    score = (len(matches), len(matches.intersection(words.findall(name))),
+                             row[1], row[2], row[0])
+                    yield score, row
+
+        return [row for _, row in heapq.nlargest(limit, candidates(), key=lambda item: item[0])]
 
     def supersede_memory(self, old_memory_id: int, new_memory_id: int):
         """Mark old_memory_id as superseded by new_memory_id."""

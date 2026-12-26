@@ -1420,6 +1420,18 @@ function buildToolResultDetail(ev) {
     }
     // recall — show full memory contents for all modes (fts, think, graph)
     if (ev.tool === 'recall' && typeof ev.result === 'object' && ev.result !== null) {
+        if (Array.isArray(ev.result.frequent_dirs)) {
+            const { frequent_dirs, suggested_dirs, hint } = ev.result;
+            const suggestions = !frequent_dirs.length && Array.isArray(suggested_dirs);
+            const rows = suggestions ? suggested_dirs : frequent_dirs;
+            const lines = hint ? [String(hint)] : [];
+            if (suggestions) lines.push('Suggested directories');
+            for (const row of rows) {
+                if (!row || typeof row.path !== 'string') continue;
+                lines.push(row.path + (Number.isFinite(row.hits) ? '  ×' + row.hits : ''));
+            }
+            return $('<pre class="text-xs whitespace-pre-wrap break-all max-h-[300px] overflow-auto p-2 rounded bg-purple-50 text-purple-800 dark:bg-gray-900 dark:text-purple-200">').text(lines.join('\n'));
+        }
         if ('memories' in ev.result) return _renderRecallResult(ev.result);
         if ('facts' in ev.result)    return _renderRecallThinkResult(ev.result);
         if ('edges' in ev.result)    return _renderRecallGraphResult(ev.result);

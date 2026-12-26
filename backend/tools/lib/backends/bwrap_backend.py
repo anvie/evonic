@@ -814,6 +814,10 @@ class BwrapBackend(LocalBackend):
                                             time.time(), on_output)
         return self._exec(cmd, input_data, timeout, run_env)
 
+    @property
+    def bash_cwd(self) -> str:
+        return self._workdir()
+
     def run_bash(self, script: str, timeout: int, env: dict, on_output=None) -> dict:
         err = _availability_error()
         if err:

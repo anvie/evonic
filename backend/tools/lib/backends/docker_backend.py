@@ -844,6 +844,10 @@ class DockerBackend(ExecutionBackend):
                 return f'/workspace/shared/agents/{self._agent_id}/artifacts{rel}'
         return path
 
+    @property
+    def bash_cwd(self) -> str:
+        return self._workdir or '/workspace'
+
     def run_bash(self, script: str, timeout: int, env: dict, on_output=None) -> dict:
         # on_output (live streaming) is not supported for Docker exec; output is
         # returned batched. Accepted for API compatibility.
