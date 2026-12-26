@@ -19,6 +19,28 @@ def _messages():
     ]
 
 
+def test_tool_followup_is_budgeted_after_the_batch_and_dropped_before_real_context():
+    history = _messages()[:-1]
+    original = copy.deepcopy(history)
+    params = dict(context_window=64000, max_tokens=512, calibration=1.2)
+    baseline = plan_request(history, [], **params)
+    checked = plan_request(history, [], tool_followup="Verify requested fields.", **params)
+    assert checked.tool_followup_added
+    assert checked.messages[:-1] == history
+    assert checked.messages[-1] == {"role": "user", "content": "Verify requested fields."}
+    assert checked.estimated_tokens > baseline.estimated_tokens
+    validate_tool_pairs(checked.messages)
+    params["context_window"] -= baseline.input_budget - baseline.estimated_tokens
+    tight = plan_request(history, [], tool_followup="Verify requested fields.", **params)
+    assert tight == plan_request(history, [], **params)
+    assert not tight.tool_followup_added and tight.messages == history == original
+
+
+def test_tool_followup_skips_new_instructions_and_incomplete_batches():
+    for history in (_messages(), _messages()[:-2]):
+        assert plan_request(history, [], tool_followup="Verify.") == plan_request(history, [])
+
+
 def test_budget_reduces_completed_groups_without_mutating_or_orphaning():
     messages = _messages()
     original = copy.deepcopy(messages)

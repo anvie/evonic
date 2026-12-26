@@ -354,6 +354,8 @@ AGENT_PARALLEL_TOOL_WAIT_TIMEOUT = _get_env_int(
 SELECTIVE_TOOL_EXPOSURE = _get_env_bool("SELECTIVE_TOOL_EXPOSURE", True)
 DEDUPLICATE_SKILL_CONTEXT = _get_env_bool("DEDUPLICATE_SKILL_CONTEXT", True)
 TOOL_RESULT_PAGING = _get_env_bool("TOOL_RESULT_PAGING", True)
+# Opt in only after verifying task accuracy with the target reasoning model.
+REUSE_OVER_BUDGET_READS = _get_env_bool("REUSE_OVER_BUDGET_READS", False)
 
 # Same-turn context projection. Enforced mode sends the validated bounded payload;
 # shadow mode emits attribution while sending canonical messages, and off disables

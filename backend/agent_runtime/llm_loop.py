@@ -295,6 +295,73 @@ def _reasoning_fallback_safe(reasoning_text: str, finish_reason: str) -> bool:
     return True
 
 
+_READ_FOLLOWUP = (
+    "Check each requested field against the original task and tool evidence. "
+    "Keep intermediate values at the stage where they were defined, before later "
+    "adjustments unless requested otherwise. Verify the final result independently "
+    "and follow the requested output format."
+)
+
+
+def _can_keep_budget_tool_calls(choice: dict, tools: Optional[list],
+                                required_tool: Optional[str]) -> bool:
+    """Keep only complete native reads offered on this attempt.
+
+    This is a retry decision, never authorization. Normal tool guards,
+    approvals and execution still run. Free text cannot be checked this way.
+    """
+    msg = choice.get("message") or {}
+    calls = msg.get("tool_calls")
+    if (choice.get("finish_reason") != "tool_calls" or msg.get("refusal")
+            or not isinstance(calls, list) or not calls):
+        return False
+
+    offered = {}
+    for tool in tools or ():
+        fn = tool.get("function") if isinstance(tool, dict) else None
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+            offered[fn["name"]] = fn
+    seen = set()
+    for call in calls:
+        if not isinstance(call, dict) or call.get("type") != "function":
+            return False
+        cid, fn = call.get("id"), call.get("function")
+        if not isinstance(cid, str) or not cid.strip() or cid in seen or not isinstance(fn, dict):
+            return False
+        seen.add(cid)
+        name = fn.get("name")
+        if (not isinstance(name, str) or name not in _READ_ONLY_TOOLS or name not in offered
+                or (required_tool and name != required_tool)):
+            return False
+        raw = fn.get("arguments")
+        if not isinstance(raw, str) or len(raw) > MAX_TOOL_RESULT_CHARS:
+            return False
+        try:
+            args = json.loads(raw)
+        except (ValueError, RecursionError):
+            return False
+        params = offered[name].get("parameters")
+        if not isinstance(args, dict) or not isinstance(params, dict) or params.get("type") != "object":
+            return False
+        required = params.get("required", [])
+        fields = params.get("properties", {})
+        if not isinstance(required, list) or not isinstance(fields, dict):
+            return False
+        if not all(isinstance(k, str) and k in args for k in required):
+            return False
+        # Only skip recovery for the simple scalar schemas used by built-in reads.
+        for key, value in args.items():
+            field = fields.get(key)
+            if not isinstance(field, dict):
+                return False
+            if field.get("type") == "string":
+                if not isinstance(value, str) or not value.strip():
+                    return False
+            elif field.get("type") != "integer" or type(value) is not int:
+                return False
+    return True
+
+
 def _shutdown_parallel_pool(pool, futures) -> None:
     """Cancel pending parallel work and release the pool without waiting.
 
@@ -472,6 +539,7 @@ from config import (AGENT_MAX_TOOL_ITERATIONS as MAX_TOOL_ITERATIONS,
                     AGENT_TIMEOUT_RETRIES as MAX_TIMEOUT_RETRIES,
                     ACTIVE_CONTEXT_MODE,
                     SELECTIVE_TOOL_EXPOSURE,
+                    REUSE_OVER_BUDGET_READS,
                     DEDUPLICATE_SKILL_CONTEXT,
                     TOOL_RESULT_PAGING, TOOL_COMPRESSION_ENABLED,
                     ACTIVE_CONTEXT_SOFT_TOKENS,
@@ -898,7 +966,8 @@ def run_tool_loop(agent: Dict[str, Any],
     _scanned_message_hashes: set = set()
     # Thinking budget cap state (Phase 2: small model efficiency)
     _thinking_token_count: int = 0       # running tally of thinking tokens this turn
-    _thinking_budget_aborted: bool = False  # set True after first budget abort — prevents re-triggering
+    _thinking_disabled = False  # request thinking-off for the remainder of this turn
+    _verify_read = False
     # After a generation_timeout (reasoning ate the whole output budget) the retry
     # reuses the same output budget for ONE call; None = use the model's normal
     # budget. It must never be shrunk: a smaller cap only shortens the window in
@@ -1685,7 +1754,7 @@ def run_tool_loop(agent: Dict[str, Any],
         })
 
         # LOCK ORDERING: Main path — llm_lock only. No other locks held here.
-        _enable_thinking_this_call = not _thinking_budget_aborted
+        _enable_thinking_this_call = not _thinking_disabled
         _thinking_stream = _new_thinking_stream(agent_id, session_id)
         # This final preflight is intentionally adjacent to the provider call:
         # prior projection is advisory; every actual provider/model target gets
@@ -1698,6 +1767,8 @@ def run_tool_loop(agent: Dict[str, Any],
         _planned_max_tokens = _retry_output_cap or effective_output_tokens(
             _cfg_primary.get('max_tokens'), bool(_cfg_primary.get('thinking')),
             _enable_thinking_this_call, _cfg_primary.get('thinking_budget'))
+        # Restore a verification step without repeating the read. Keep this
+        # hint out of canonical history and never follow an injected user turn.
         _budget_plan = plan_request(
             _request.messages, _request.tools, tool_choice=_required_choice,
             context_window=_cfg_primary.get('context_window') or _global_context_window,
@@ -1708,7 +1779,9 @@ def run_tool_loop(agent: Dict[str, Any],
             enforce=REQUEST_BUDGET_MODE == 'enforced',
             calibration=_budget_calibration,
             stub_through=_budget_stub_through,
+            tool_followup=_READ_FOLLOWUP if _verify_read else None,
         )
+        _verify_read = False
         _budget_stub_through = _budget_plan.stub_through
         _sent_local_tokens = _budget_plan.local_tokens
         event_stream.emit('llm_request_budget', {
@@ -1858,6 +1931,10 @@ def run_tool_loop(agent: Dict[str, Any],
 
         if not result.get('success'):
             error_type = result.get('error_type', '')
+            # A different target may have less room. Never let a transient
+            # hint replace the real last user message during recovery.
+            if _budget_plan.tool_followup_added:
+                _request = _request.derive(messages=_request.messages[:-1])
 
             # llama.cpp failed to parse tool call arguments as JSON. Two common causes:
             # 1. Content was truncated mid-generation (max_tokens hit) — string never closed.
@@ -1972,7 +2049,7 @@ def run_tool_loop(agent: Dict[str, Any],
                         # (Kanban #928).
                         if _planned_max_tokens:
                             _retry_output_cap = _planned_max_tokens
-                        _thinking_budget_aborted = True   # enable_thinking=False from now on
+                        _thinking_disabled = True   # enable_thinking=False from now on
                         _logger.warning(
                             "generation_timeout retry: keeping output budget %s, thinking disabled on the wire",
                             _planned_max_tokens)
@@ -2569,45 +2646,45 @@ def run_tool_loop(agent: Dict[str, Any],
         else:
             content = ''
 
-        # ── Thinking Budget Cap (Phase 2) ──────────────────────────────────
-        # Track thinking tokens per turn. If the model spends too much of its
-        # context window deliberating instead of acting, abort the current
-        # response and retry with thinking disabled to force commitment.
-        if _thinking_budget > 0 and not _thinking_budget_aborted:
+        # The cap is checked after generation. Keep complete native calls
+        # on the normal guarded path instead of asking for them twice.
+        if _thinking_budget > 0 and not _thinking_disabled:
             _thinking_text = reasoning_text or thinking or ''
             _new_tokens = _count_tokens(_thinking_text)
             _thinking_token_count += _new_tokens
             if _thinking_token_count > _thinking_budget:
-                _thinking_budget_aborted = True
-                _budget_msg = (
-                    f"Thinking budget exceeded ({_thinking_token_count} > {_thinking_budget} tokens). "
-                    "Aborting turn — retrying with thinking disabled."
-                )
+                _thinking_disabled = True
+                _verify_read = (
+                    REUSE_OVER_BUDGET_READS and REQUEST_BUDGET_MODE == 'enforced'
+                    and _can_keep_budget_tool_calls(
+                        choice, _request.tools, _required_tool if _required_tool_pending else None))
                 _logger.warning("THINKING_BUDGET_EXCEEDED agent=%s session=%s tokens=%d/%d",
                                 agent_id, session_id, _thinking_token_count, _thinking_budget)
                 event_stream.emit('thinking_budget_exceeded', {
                     'agent_id': agent_id, 'session_id': session_id,
                     'external_user_id': external_user_id, 'channel_id': channel_id,
                     'tokens_used': _thinking_token_count, 'budget': _thinking_budget,
+                    'retry': not _verify_read,
                 })
-                # Save the current (aborted) response as intermediate context so
-                # the model sees its own output on the retry.
-                _thinking_budget_nudge = (
-                    "[thinking budget exceeded] Please commit to an implementation "
-                    "now. Stop deliberating and use your tools to make progress."
-                )
-                if reasoning_text:
-                    _asst_abort_msg: Dict[str, Any] = {
-                        "role": "assistant", "content": content or ''
-                    }
-                    _asst_abort_msg["reasoning_content"] = reasoning_text
-                    messages.append(_asst_abort_msg)
-                elif content:
-                    messages.append({"role": "assistant", "content": content})
-                messages.append({"role": "user", "content": _thinking_budget_nudge})
-                # Yield to ensure clean state transition (setImmediate-style).
-                time.sleep(0)
-                continue
+                if not _verify_read:
+                    # Save the current (aborted) response as intermediate context so
+                    # the model sees its own output on the retry.
+                    _thinking_budget_nudge = (
+                        "[thinking budget exceeded] Please commit to an implementation "
+                        "now. Stop deliberating and use your tools to make progress."
+                    )
+                    if reasoning_text:
+                        _asst_abort_msg: Dict[str, Any] = {
+                            "role": "assistant", "content": content or ''
+                        }
+                        _asst_abort_msg["reasoning_content"] = reasoning_text
+                        messages.append(_asst_abort_msg)
+                    elif content:
+                        messages.append({"role": "assistant", "content": content})
+                    messages.append({"role": "user", "content": _thinking_budget_nudge})
+                    # Yield to ensure clean state transition (setImmediate-style).
+                    time.sleep(0)
+                    continue
 
         # Fallback: recover tool calls from thinking/CoT content.
         # Handles models that emit tool calls inside thinking blocks instead
