@@ -1,51 +1,40 @@
+"""Check what the application exposes to usage observers."""
 import json
-from unittest.mock import Mock
+from unittest.mock import patch
 
-import requests
-
-from scripts import audit_inference, benchmark_result_pages
-
-
-def test_audit_groups_aliases_without_exporting_trace_labels(tmp_path, monkeypatch):
-    # Keep this fixture independent of the tokenizer download and cache.
-    monkeypatch.setattr(audit_inference.tiktoken, "get_encoding", lambda _: Mock(encode_ordinary=list))
-    directory = tmp_path / "private-directory" / "llm_traces"
-    directory.mkdir(parents=True)
-    rows = []
-    for i, model in enumerate(("private-a", "private-a", "private-b")):
-        rows.append({
-            "agent_id": "private-agent", "agent_kind": "private-kind",
-            "session_id": "private-session", "turn_index": 1,
-            "duration_ms": 100, "model": model,
-            "request": {"messages": [{"role": "private-role", "content": f"private-{i}"}]},
-            "response": {"usage": {"prompt_tokens": 10, "completion_tokens": 2}},
-        })
-    (directory / "sample.jsonl").write_text("\n".join(map(json.dumps, rows)), encoding="utf8")
-
-    report = audit_inference.audit(tmp_path, str)
-    assert "private-" not in json.dumps(report)
-    assert report["groups"]["model 1"]["prompt"] == 20
-    assert report["groups"]["model 2"]["prompt"] == 10
-    assert report["groups"]["kind 1"]["n"] == 3
-    assert report["transitions"]["other"] == 1
+from backend.event_stream import event_stream
+from backend.llm_usage_events import record_llm_usage, usage_context
 
 
-def test_synthetic_report_keeps_elapsed_time_without_timestamp_or_raw_reply(monkeypatch, capsys):
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "private-key")
-    response = Mock()
-    response.json.return_value = {
-        "model": benchmark_result_pages.MODEL,
-        "usage": {"prompt_tokens": 10, "completion_tokens": 2,
-                  "prompt_cache_hit_tokens": 6, "prompt_cache_miss_tokens": 4},
-        "choices": [{"finish_reason": "stop", "message": {"content": "private-reply"}}],
-    }
-    monkeypatch.setattr(requests, "post", Mock(return_value=response))
-    benchmark_result_pages.live(False, [0])
-    output = capsys.readouterr().out
-    assert "private-" not in output
-    row = json.loads(output)
-    assert row["duration"] >= 0
-    request, = row["requests"]
-    assert set(request) == {"seconds", "model", "input", "hit", "miss", "output", "finish"}
-    assert request["seconds"] >= 0
-    assert request["input"] == request["hit"] + request["miss"] == 10
+def test_usage_event_reports_counts_without_request_or_reply_content():
+    with patch.object(event_stream, "emit") as emit:
+        record_llm_usage(
+            model="example", prompt_tokens=10, cached_tokens=6, completion_tokens=2,
+            duration_ms=123, messages=[{"role": "user", "content": "private-prompt"}],
+            tools=[{"type": "function", "function": {"name": "private-tool"}}],
+            response_text="private-reply",
+        )
+
+    emit.assert_called_once()
+    name, record = emit.call_args.args
+    assert name == "llm_usage"
+    assert "private-" not in json.dumps(record)
+    assert record["duration_ms"] == 123
+    assert record["cached_tokens"] == 6
+    assert record["total_tokens"] == 12
+
+
+def test_usage_context_does_not_leak_session_across_calls():
+    with patch.object(event_stream, "emit") as emit:
+        with usage_context("agent", agent_id="agent-a", session_id="session-a"):
+            record_llm_usage(model="example")
+            with usage_context("agent", agent_id="agent-b", session_id="session-b"):
+                record_llm_usage(model="example")
+            record_llm_usage(model="example")
+        record_llm_usage(model="example")
+
+    records = [call.args[1] for call in emit.call_args_list]
+    assert [(record["agent_id"], record["session_id"]) for record in records] == [
+        ("agent-a", "session-a"), ("agent-b", "session-b"),
+        ("agent-a", "session-a"), (None, None),
+    ]
