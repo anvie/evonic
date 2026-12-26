@@ -372,3 +372,24 @@ def test_importing_a_new_skill_purges_expired_ones(skills_root, tmp_path):
     assert learned_skills.import_zip(other, zip_path) == {"id": "make-pdf"}
     assert not os.path.isdir(stale)
     assert learned_skills.validate(other, "make-pdf") is None
+
+
+@pytest.mark.parametrize("case", ["blank", "tools", "script", "symlink", "ambiguous"])
+def test_incomplete_or_ambiguous_draft_stays_invalid(skills_root, case):
+    folder = skills_root / AGENT["id"] / "draft"
+    folder.mkdir(parents=True)
+    system = folder / "SYSTEM.md"
+    if case == "symlink":
+        target = skills_root / "private.md"
+        target.write_text("Private")
+        system.symlink_to(target)
+    else:
+        system.write_text(" " if case == "blank" else "Instructions")
+    if case == "tools":
+        (folder / "tools.json").write_text("[]")
+    if case == "script":
+        (folder / "scripts").mkdir()
+    if case == "ambiguous":
+        (folder / "SKILL.md").write_text("Different instructions")
+    assert "skill.json" in learned_skills.validate_written_skill(AGENT, "draft")
+    assert not (folder / "skill.json").exists()

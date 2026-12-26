@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from backend.skills_manager import SKILLS_DIR
@@ -132,7 +133,9 @@ def _load(agent: dict, skill_id: str):
     try:
         with open(os.path.join(skill_dir, 'skill.json'), encoding='utf-8') as f:
             manifest = json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
+    except FileNotFoundError:
+        return None, [], f'Missing skill.json. Create it with write_file using {json.dumps({"id": skill_id})}.'
+    except (OSError, ValueError) as e:
         return None, [], f"skill.json is missing or not valid JSON: {e}"
     if not isinstance(manifest, dict) or manifest.get('id') != skill_id:
         return None, [], f"skill.json must be an object whose \"id\" is \"{skill_id}\"."
@@ -164,6 +167,44 @@ def _load(agent: dict, skill_id: str):
 def validate(agent: dict, skill_id: str) -> Optional[str]:
     """Return why learned skill *skill_id* is unusable, or None when it is fine."""
     return _load(agent, skill_id)[2]
+
+
+def _complete_instruction_draft(folder: Path, skill_id: str) -> None:
+    # Only a single instruction file is unambiguous. Never infer tools or
+    # replace an existing manifest, even if it fails validation.
+    manifest = folder / 'skill.json'
+    if folder.is_symlink() or manifest.exists():
+        return
+    system = folder / 'SYSTEM.md'
+    draft = folder / 'SKILL.md'
+    files = set(folder.iterdir())
+    if files not in ({system}, {draft}):
+        return
+    source = files.pop()
+    if source.is_symlink() or not source.is_file():
+        return
+    instructions = source.read_text(encoding='utf-8')
+    if not instructions.strip():
+        return
+
+    if source == draft:
+        with system.open('x', encoding='utf-8') as f:
+            f.write(instructions)
+    name = skill_id.replace('_', ' ').replace('-', ' ')
+    with manifest.open('x', encoding='utf-8') as f:
+        json.dump({'id': skill_id, 'name': name, 'brief': name,
+                   'description': name, 'version': '1.0.0'}, f)
+
+
+def validate_written_skill(agent: dict, skill_id: str) -> Optional[str]:
+    """Finish an instruction-only draft at turn end. Reads and imports stay strict."""
+    directory = _skill_dir(agent, skill_id)
+    if directory and not os.path.isdir(os.path.join(SKILLS_DIR, skill_id)):
+        try:
+            _complete_instruction_draft(Path(directory), skill_id)
+        except (OSError, UnicodeError):
+            log.warning("Could not complete learned skill %s", skill_id, exc_info=True)
+    return validate(agent, skill_id)
 
 
 def list_skills(agent: dict, include_invalid: bool = False) -> List[Dict[str, Any]]:
