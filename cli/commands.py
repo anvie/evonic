@@ -913,7 +913,7 @@ def skill_add(source):
             git_url = source
 
         # Remove .git suffix if present
-        git_url = git_url.rstrip(".git")
+        git_url = git_url.removesuffix(".git")
 
         try:
             result = subprocess.run(
