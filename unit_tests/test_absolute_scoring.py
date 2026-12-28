@@ -1,4 +1,5 @@
 """Absolute point scoring: a run's total depends only on its own tests."""
+import json
 import threading
 
 from evaluator.points import calculate_points, definition_hash, max_points, run_score, run_set_hash
@@ -239,6 +240,10 @@ def test_summary_api_carries_what_the_run_card_shows():
         with client.session_transaction() as sess:
             sess['authenticated'] = True
         body = client.get(f'/api/summary/{run_id}').get_json()
+        detail = client.get(f'/history/{run_id}').get_data(as_text=True)
+        assert 'id="history-run-card"' in detail and 'EvRunCard.render' in detail
+        card, _ = json.JSONDecoder().raw_decode(detail.split('const historyCardData = ', 1)[1])
+        assert card == {k: v for k, v in body.items() if k not in ('success', 'test_results', 'stats')}
     assert body['success'] and body['run_id'] == run_id and body['model_name'] == 'card-model'
     assert body['total_points'] == 2 and body['score'] == run_score(2.0) == 1.3
     assert body['summary'] == 'A short summary.'

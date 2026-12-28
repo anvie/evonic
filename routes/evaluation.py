@@ -4,29 +4,13 @@ import queue
 from flask import Blueprint, render_template, jsonify, request, abort
 
 from evaluator.engine import evaluation_engine
-from evaluator.points import run_score
+from routes.run_card import build_run_card, model_display_name as _model_display_name
 from models.db import db
 import config
 
 evaluation_bp = Blueprint('evaluation', __name__)
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def _model_display_name(model_name):
-    """Resolve the model's display name from the stored upstream model_name.
-
-    Falls back to the raw value when the model is not in the registry.
-    """
-    if not model_name:
-        return None
-    try:
-        rec = db.get_model_by_model_name(model_name)
-        if rec and rec.get('name'):
-            return rec['name']
-    except Exception:
-        pass
-    return model_name
 
 
 @evaluation_bp.route('/evaluate/domains')
@@ -394,39 +378,11 @@ def api_summary(run_id):
         test_results = db.get_test_results(run_id)
         stats = db.get_run_stats(run_id)
 
-        total_tokens = run_info.get('total_tokens', 0)
-        total_duration_ms = run_info.get('total_duration_ms', 0)
-        tok_per_sec = None
-        if total_duration_ms and total_duration_ms > 0:
-            tok_per_sec = round((total_tokens / total_duration_ms) * 1000, 1)
-
-        from evaluator.points import calculate_points
         from evaluator.test_manager import test_manager
-        individual = db.get_individual_test_results(run_id)
-        by_domain = calculate_points(individual)['by_domain']
-        # one slim entry per test for the run card's heatmap: id, domain, level, score, status, error flag
-        tests = [{'id': r['test_id'], 'd': r['domain'], 'l': r['level'], 's': r['score'], 'st': r['status'],
-                  'e': '"llm_error"' in (r.get('details') or '')} for r in individual]
         domain_names = {d['id']: d.get('name', d['id']) for d in test_manager.list_domains(include_disabled=True)}
-
         return jsonify({
             'success': True,
-            'run_id': run_id,
-            'model_name': run_info.get('model_name'),
-            'model_display_name': _model_display_name(run_info.get('model_name')),
-            'completed_at': run_info.get('completed_at') or run_info.get('started_at'),
-            'by_domain': by_domain,
-            'tests': tests,
-            'domain_names': domain_names,
-            'summary': run_info.get('summary'),
-            'overall_score': run_info.get('overall_score'),
-            'total_points': run_info.get('total_points'),
-            'score': run_score(run_info.get('total_points')),
-            'max_points': run_info.get('max_points'),
-            'tests_run': run_info.get('tests_run'),
-            'total_tokens': total_tokens,
-            'tok_per_sec': tok_per_sec,
-            'total_duration_ms': total_duration_ms,
+            **build_run_card(run_info, domain_names),
             'test_results': test_results,
             'stats': stats,
         })

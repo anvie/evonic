@@ -16,11 +16,21 @@
         </div>
     </div>
     
+    {% set show_card = run_card.max_points and run_card.total_points is not none and run_card.by_domain %}
+    {% if show_card %}
+    <section id="history-run-card" aria-label="Evaluation summary" style="max-width: 46rem; margin: 1.5rem auto 0;"></section>
+    <details class="mt-4">
+        <summary class="cursor-pointer text-sm text-gray-600 dark:text-gray-300">
+            Run details{% if not readonly %} &amp; edit model{% endif %}
+            {% if run_info.set_status == 'different' %} · Different test set
+            {% elif run_info.set_status == 'legacy' %} · Legacy test set{% endif %}
+        </summary>
+    {% endif %}
     <!-- Run Info Panel -->
     <div style="margin-top: 1.5rem; padding: 1.5rem; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.1);" class="bg-white dark:bg-gray-800">
-        {% if run_info.summary %}
-        <div class="mb-4 pb-4 border-b border-gray-200">
-            <p class="text-sm text-gray-600 dark:text-gray-300 leading-relaxed whitespace-pre-wrap">{{ run_info.summary }}</p>
+        {% if not show_card %}
+        <div class="mb-4 pb-4 border-b border-gray-200" {% if not run_info.summary %}hidden{% endif %}>
+            <p class="run-summary text-sm text-gray-600 dark:text-gray-300 leading-relaxed whitespace-pre-wrap">{{ run_info.summary or "" }}</p>
         </div>
         {% endif %}
         <div class="run-info-grid">
@@ -97,6 +107,8 @@
             {% endif %}
         </div>
     </div>
+
+    {% if show_card %}</details>{% endif %}
 
     <!-- Tabbed: Test Matrix / Evaluation Logs -->
     <div style="margin-top: 1.5rem;">
@@ -205,10 +217,24 @@
 
 <!-- Shared JS -->
 <script src="{{ url_for('static', filename='js/eval-matrix.js') }}?v=6"></script>
+<script src="{{ url_for('static', filename='js/run-card.js') }}?v=8"></script>
 <script src="{{ url_for('static', filename='js/test-modal.js') }}?v=3"></script>
 <script src="{{ url_for('static', filename='js/training-data.js') }}?v=3"></script>
 
 <script>
+const historyCardData = {{ (run_card if show_card else none)|tojson }};
+function updateRunCard(changes) {
+    if (historyCardData) {
+        Object.assign(historyCardData, changes);
+        document.getElementById('history-run-card').innerHTML = EvRunCard.render(historyCardData);
+    } else if ('summary' in changes) {
+        const summary = document.querySelector('.run-summary');
+        summary.textContent = changes.summary;
+        summary.parentElement.hidden = !changes.summary;
+    }
+}
+updateRunCard({});
+
 let testResultsData = {};  // Store all test results for modal access
 
 // Initialize on page load
@@ -295,13 +321,15 @@ function initNotes() {
                 if (summaryEditor.value === lastSaved) return;
                 summaryStatus.textContent = 'Saving...';
                 summaryStatus.style.color = '#9ca3af';
+                const summary = summaryEditor.value;
                 fetch('/api/run/{{ run_info.run_id }}/summary', {
                     method: 'PATCH',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({summary: summaryEditor.value})
+                    body: JSON.stringify({summary})
                 }).then(r => r.json()).then(data => {
                     if (data.success) {
-                        lastSaved = summaryEditor.value;
+                        lastSaved = summary;
+                        updateRunCard({summary: summary.trim()});
                         summaryStatus.textContent = 'Saved';
                         summaryStatus.style.color = '#059669';
                         setTimeout(() => { if (summaryStatus.textContent === 'Saved') summaryStatus.textContent = ''; }, 2000);
@@ -381,6 +409,7 @@ function initModelNameEditor() {
         .then(({ok, body}) => {
             if (ok && body.success) {
                 savedValue = body.model_name || next;
+                updateRunCard({model_name: savedValue, model_display_name: body.model_display_name});
                 input.value = savedValue;
                 textEl.textContent = savedValue || 'default';
                 closeEditor();

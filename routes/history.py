@@ -9,6 +9,7 @@ from flask import Blueprint, render_template, jsonify, request, redirect, send_f
 
 from evaluator.points import run_score
 from models.db import db
+from routes.run_card import build_run_card, model_display_name
 import config
 
 history_bp = Blueprint('history', __name__)
@@ -183,13 +184,6 @@ def history_detail(run_id):
     if not run_info:
         return "Run not found", 404
 
-    # Individual test counts (from individual_test_results)
-    with db._connect() as _conn:
-        _c = _conn.cursor()
-        _c.execute("SELECT COUNT(*), SUM(status='passed') FROM individual_test_results WHERE run_id=?", (run_id,))
-        _row = _c.fetchone()
-    individual_stats = {'total': _row[0] or 0, 'passed': _row[1] or 0}
-
     # Extract unique domains from actual test results (preserving order)
     from evaluator.test_manager import test_manager
     all_domain_meta = {d['id']: d.get('name', d['id']) for d in test_manager.list_domains(include_disabled=True)}
@@ -201,12 +195,18 @@ def history_detail(run_id):
             seen.add(d)
             domains.append(d)
 
+    run_card = build_run_card(run_info, all_domain_meta)
+    individual_stats = {
+        'total': len(run_card['tests']),
+        'passed': sum(t['st'] == 'passed' for t in run_card['tests']),
+    }
     run_info['set_status'] = _set_status(run_info.get('test_set_hash'), db.current_test_set_hash())
     return render_template('history_detail.html',
                            run_info=run_info,
                            test_results=test_results,
                            stats=stats,
                            individual_stats=individual_stats,
+                           run_card=run_card,
                            domains=domains,
                            domain_names=all_domain_meta,
                            has_log_files=os.path.isdir(_run_log_dir(run_id)))
@@ -288,7 +288,7 @@ def api_update_run_model_name(run_id):
     success = db.update_run_model_name(run_id, model_name)
     if not success:
         return jsonify({'error': 'Run not found'}), 404
-    return jsonify({'success': True, 'model_name': model_name})
+    return jsonify({'success': True, 'model_name': model_name, 'model_display_name': model_display_name(model_name)})
 
 
 @history_bp.route('/api/run/<int:run_id>/matrix')
