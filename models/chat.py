@@ -365,6 +365,52 @@ class AgentChatDB:
                 conn.commit()
                 return slug
 
+    def personal_activity_times(self, session_id, uid, channel, since, until):
+        """Classify locally so only times and event kinds leave this conversation."""
+        with self._connect() as conn:
+            rows = conn.execute("""
+                SELECT m.created_at, m.role, m.metadata
+                FROM chat_messages m JOIN chat_sessions s ON m.session_id = s.id
+                WHERE s.id = ? AND s.external_user_id = ? AND s.channel_id IS ?
+                  AND s.archived = 0 AND m.role IN ('user', 'assistant')
+                  AND m.created_at >= ? AND m.created_at < ?
+                ORDER BY m.created_at, m.id
+            """, (session_id, uid, channel, since, until)).fetchall()
+        events = []
+        awaiting_response = False
+        previous_at = None
+        id_key = 'channel_message_id' if channel else 'client_message_id'
+        for at, role, raw in rows:
+            try:
+                meta = json.loads(raw or '{}')
+            except (ValueError, TypeError):
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            # A standalone assistant turn may be proactive even without a plugin marker.
+            current_at = datetime.fromisoformat(at)
+            proactive = role == 'assistant' and (
+                previous_at is None or current_at - previous_at >= timedelta(hours=1))
+            previous_at = current_at
+            if proactive or any(meta.get(k) for k in (
+                    'privnt_notify', 'privnt_lease', 'admin_takeover', 'no_memory', 'no_memory_turn',
+                    'agent_message', 'agent_reply', 'from_agent_id', 'scheduler',
+                    'notified_by_background_request', 'escalated_from_agent_session',
+                    'skip_escalation_consume')):
+                awaiting_response = True
+                kind = 'outbound'
+            elif role == 'user' and meta.get(id_key):
+                reply = any(k.startswith(('reply_to', 'quoted', 'callback', 'reaction',
+                                          'slash_command', 'bash_exec')) for k in meta)
+                # Older channel history lacks a reliable distinction between a quote and a new turn.
+                ambiguous = channel and meta.get('is_reply') is not False
+                kind = 'reply' if reply or ambiguous or meta.get('is_reply') or awaiting_response else 'human'
+                awaiting_response = False
+            else:
+                kind = 'activity'
+            events.append((at, kind))
+        return events
+
     def get_session_messages(self, session_id: str, limit: int = 50) -> List[Dict[str, Any]]:
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row

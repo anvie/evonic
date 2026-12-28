@@ -1332,7 +1332,8 @@ class WhatsAppChannel(BaseChannel):
             return
 
         _logger.info("WhatsApp message received from %s (channel %s)", sender, self.channel_id)
-        inbound_metadata = {"channel_message_id": str(payload.get("message_id") or "")}
+        inbound_metadata = {"channel_message_id": str(payload.get("message_id") or ""),
+                            "is_reply": bool(quoted_message or quoted_text or quoted_is_bot or quoted_sender)}
         if attachment_info:
             inbound_metadata["attachment_info"] = attachment_info
         options = {}

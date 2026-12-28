@@ -489,7 +489,7 @@ class TelegramChannel(BaseChannel):
                 result = agent_runtime.handle_message(
                     agent_id, user_id, final_text, channel_id,
                     image_url=image_url,
-                    metadata={"channel_message_id": str(update.message.message_id)},
+                    metadata={"channel_message_id": str(update.message.message_id), "is_reply": reply_to is not None},
                 )
                 if result.get('buffered'):
                     return  # message buffered, response will come from the first caller

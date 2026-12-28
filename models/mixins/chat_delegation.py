@@ -432,6 +432,31 @@ class ChatDelegationMixin:
             pass
 
 
+    def personal_activity_times(self, since: str, until: str, gateway: tuple, bindings: set) -> list:
+        """UTC activity without chat text, identifiers or metadata. Only local web chats,
+        the recipient on the specified transport and explicitly bound direct conversations.
+        Timestamps use SQLite's UTC format. Session flags take precedence over bindings.
+        """
+        with self._connect() as conn:
+            sessions = conn.execute("""
+                SELECT si.agent_id, si.session_id, si.external_user_id, si.channel_id, ch.type
+                FROM session_index si JOIN agents a ON a.id = si.agent_id
+                LEFT JOIN channels ch ON ch.id = si.channel_id
+                LEFT JOIN session_flags f ON f.session_id = si.session_id
+                WHERE si.archived = 0 AND COALESCE(f.no_memory, 0) = 0
+                AND si.updated_at >= ? AND (si.external_user_id IN ('web_test', ?) OR si.channel_id IS NOT NULL)
+            """, (since, gateway[0])).fetchall()
+        events = []
+        for agent, sid, uid, channel, transport in sessions:
+            web = channel is None and uid == 'web_test'
+            if not web and not (channel and (
+                    (agent, sid, uid) in bindings or
+                    (uid == gateway[0] and gateway[1] in (channel, transport)))):
+                continue
+            events.extend(self._chat_db(agent).personal_activity_times(
+                sid, uid, channel, since, until))
+        return events
+
     def get_all_sessions(self, search: str = None, limit: int = 50, offset: int = 0,
                           exclude_test: bool = True, agent_id: str = None) -> tuple:
         """Query session_index (materialized view in main DB) joined with agents/channels.
