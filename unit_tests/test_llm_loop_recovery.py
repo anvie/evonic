@@ -333,6 +333,17 @@ class TestEmptyResponseRecovery(unittest.TestCase):
         self.assertEqual(seen, [('bash', {'pring_notify': True})])
         self.assertEqual(ran, [])
 
+    def test_private_reply_keeps_the_flag_in_both_chat_stores(self):
+        llm = MagicMock()
+        llm.chat_completion.return_value = _ok('Here is the summary.')
+        save = MagicMock(return_value=42)
+        ctx = {**self._make_agent_context(), 'no_memory_turn': True}
+        with patch.object(self, '_make_agent_context', return_value=ctx), patch('models.chatlog.chatlog_manager.get') as log:
+            self._run_tool_loop(llm, [{'role': 'user', 'content': 'Brief'}], 'private', {'add_chat_message': save})
+        self.assertTrue(save.call_args.kwargs['metadata']['no_memory'])
+        finals = [c.args[0] for c in log.return_value.append.call_args_list if c.args[0].get('type') == 'final']
+        self.assertTrue(finals[0]['metadata']['no_memory'])
+
     def test_trivial_response_treated_as_empty(self):
         """'>' response should be treated as empty and trigger recovery sentinel."""
         llm = MagicMock()

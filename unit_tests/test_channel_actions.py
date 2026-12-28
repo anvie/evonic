@@ -240,3 +240,15 @@ def test_sdk_send_message_rejects_invalid_actions():
                               actions=[{'label': 'x', 'namespace': 'approve', 'payload': '1'}])
     assert result['success'] is False
     assert 'reserved' in result['error']
+
+
+def test_sdk_delivery_can_stay_in_chat_without_becoming_memory():
+    from backend.plugin_sdk import PluginSDK
+    sdk = PluginSDK('demo-plugin', {}, {})
+    with patch.object(sdk, '_resolve_channel_id', return_value='ch'), \
+            patch('models.db.db.get_or_create_session', return_value='session'), \
+            patch('backend.agent_runtime.agent_runtime.deliver_as_bot', return_value={'status': 'sent'}) as send:
+        assert sdk.send_message('a', 'u', 'ch', 'news', save_memory=False)['success']
+        assert send.call_args.kwargs['metadata'] == {'no_memory': True}
+        sdk.send_message('a', 'u', 'ch', 'ordinary')
+        assert 'metadata' not in send.call_args.kwargs

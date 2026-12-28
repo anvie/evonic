@@ -238,7 +238,7 @@ def notify_agent(agent_id: str, tag: str, message: str,
         except Exception:
             _logger.exception("notify_agent: could not flag session '%s'.", target_session_id)
         if not save_memory:
-            metadata = {**(metadata or {}), 'no_memory': True}
+            metadata = {**(metadata or {}), 'no_memory': True, 'no_memory_turn': True}
 
     if override_model_id:
         _apply_session_model_override(target_session_id, _db_agent_id, override_model_id,

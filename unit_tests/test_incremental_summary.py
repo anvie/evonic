@@ -155,3 +155,17 @@ def test_guard_is_scoped_by_owner_and_rechecks_memory_flag(monkeypatch):
     assert not s.maybe_summarize({"id": "owner"}, "session", guard, active, lock)
     worker.assert_called_once()
     assert active == {("another", "session")}
+
+
+@pytest.mark.parametrize("source", ["jsonl", "sqlite"])
+@pytest.mark.parametrize("marker", ["privnt_notify", "no_memory_turn"])
+def test_notification_replies_stay_out_of_memory_across_batches(io, source, marker, monkeypatch):
+    db, call, event = io
+    monkeypatch.setattr(s, "MAX_SUMMARIZE_BATCH", 1)
+    data = rows("private brief", "private digest", "real question", "real answer", "private again", "private tail")
+    for i in (0, 4):
+        data[i]["metadata"] = json.dumps({"no_memory": True, marker: True})
+    assert run(source, data)
+    assert "real answer" in str(call.call_args_list)
+    assert "private" not in str((call.call_args_list, event.call_args, db.upsert_summary.call_args))
+    assert "metadata" not in data[1]

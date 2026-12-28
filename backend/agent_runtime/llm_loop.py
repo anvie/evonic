@@ -869,9 +869,12 @@ def run_tool_loop(agent: Dict[str, Any],
     _guard_context = {**_gate_context,
                       'turn_metadata': dict(agent_context.get('trusted_turn_metadata') or {})}
 
+    # Preserve the turn's memory policy even if a new user message arrives before we save the reply.
+    reply_flags = {'no_memory': True} if agent_context.get('no_memory_turn') else {}
+
     def _finalize_gate_response(response: str, source: str):
         duration = round(time.time() - _loop_start_time, 1)
-        metadata = {'plugin_gate': source, 'thinking_duration': duration}
+        metadata = {'plugin_gate': source, 'thinking_duration': duration, **reply_flags}
         message_id = _message_id(db.add_chat_message(
             session_id, 'assistant', response,
             agent_id=db_agent_id, metadata=metadata,
@@ -3027,7 +3030,9 @@ def run_tool_loop(agent: Dict[str, Any],
                 else "(No response)"
             )
             _display_content = content or _empty_placeholder
-            _cl_meta = {'thinking_duration': _final_dur}
+            if reply_flags:
+                meta = {**(meta or {}), **reply_flags}
+            _cl_meta = {'thinking_duration': _final_dur, **reply_flags}
             if agent.get('send_intermediate_responses'):
                 _cl_meta['send_intermediate_responses'] = True
             if not content:

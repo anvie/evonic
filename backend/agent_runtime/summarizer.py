@@ -263,7 +263,7 @@ def _do_summarize_jsonl(agent: dict, session_id: str, llm_lock: threading.Lock,
     agent_id = agent['id']
 
     # Derive both the cut and the delta from one snapshot of the log.
-    all_entries = chatlog.get_all_for_session(types=summary_count_types)
+    all_entries = _mark_private_replies(chatlog.get_all_for_session(types=summary_count_types))
     total = len(all_entries)
     if total < threshold:
         print(f"[AgentRuntime] Summarize skipped: only {total} message(s), threshold is {threshold}")
@@ -373,7 +373,7 @@ def _do_summarize_sqlite(agent: dict, session_id: str, llm_lock: threading.Lock,
 
     summary_record = db.get_summary(session_id, agent_id=agent_id)
 
-    all_messages = db.get_session_messages(session_id, limit=9999, agent_id=agent_id)
+    all_messages = _mark_private_replies(db.get_session_messages(session_id, limit=9999, agent_id=agent_id))
     if len(all_messages) <= tail_size:
         print(f"[AgentRuntime] Summarize skipped (sqlite): only {len(all_messages)} message(s), tail_size is {tail_size}")
         return False
@@ -397,6 +397,9 @@ def _do_summarize_sqlite(agent: dict, session_id: str, llm_lock: threading.Lock,
         msgs_to_summarize = db.get_messages_between(
             session_id, summary_record['last_message_id'],
             new_last_message_id, agent_id=agent_id)
+        # A delta may begin midway through a private turn.
+        private_ids = {m['id'] for m in all_messages if _summary_metadata(m).get('no_memory')}
+        msgs_to_summarize = _mark_private_replies(msgs_to_summarize, private_ids)
         existing_summary = summary_record['summary']
     else:
         msgs_to_summarize = all_messages[:cut_index]
@@ -474,14 +477,34 @@ def _adjust_cut_for_tool_chain(messages: list, cut_index: int) -> int:
     return cut_index
 
 
-def _excluded_from_summary(row: dict) -> bool:
+def _summary_metadata(row: dict) -> dict:
     meta = row.get('metadata')
     if isinstance(meta, str):
         try:
             meta = json.loads(meta)
         except json.JSONDecodeError:
             meta = None
-    return isinstance(meta, dict) and any(
+    return meta if isinstance(meta, dict) else {}
+
+
+def _mark_private_replies(rows, private_ids=()):
+    """Keep turn boundaries before slicing batches, without modifying chat history or watermarks."""
+    result = []
+    private = False
+    for row in rows:
+        role = row.get('role') or row.get('type')
+        if role == 'user':
+            meta = _summary_metadata(row)
+            private = meta.get('no_memory') and (meta.get('no_memory_turn') or meta.get('privnt_notify'))
+        elif role in ('assistant', 'final', 'intermediate') and (private or row.get('id') in private_ids):
+            row = {**row, 'metadata': {**_summary_metadata(row), 'no_memory': True}}
+        result.append(row)
+    return result
+
+
+def _excluded_from_summary(row: dict) -> bool:
+    meta = _summary_metadata(row)
+    return any(
         meta.get(key) for key in ('agent_state', 'bash_exec', 'slash_command', 'no_memory')
     )
 
