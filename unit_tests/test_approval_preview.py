@@ -42,3 +42,31 @@ for (const [tool, args, lang, expected] of [
 }
 """
     subprocess.run([node, "-e", script, renderer], check=True)
+
+
+def test_web_trust_is_opt_in_and_resets_for_each_approval():
+    node = node_bin()
+    if not node:
+        pytest.skip("A working Node.js runtime is required")
+    source = (JS / "approval-modal.js").read_text()
+    option = source[source.index("window.evTrustOption ="):source.index("function escapeHtml")]
+    script = """
+const assert = require('node:assert/strict');
+const window = {};
+const document = {createElement: () => ({checked: false, append(...items) {this.items = items;}})};
+""" + option + """
+const button = {};
+const candidate = {origin:'https://scm.example.com', credential:'DEMO_API_TOKEN'};
+const label = window.evTrustOption({trust_candidate: candidate}, button);
+const [box, text, hint] = label.items;
+assert.equal(box.checked, false);
+assert.match(text, /scm.example.com.*DEMO_API_TOKEN/);
+assert.match(hint.textContent, /current and future/);
+box.checked = true;
+box.onchange();
+assert.equal(button.textContent, 'Approve & Trust');
+assert.equal(window.evTrustOption({}, button), null);
+assert.equal(button.textContent, 'Approve');
+assert.equal(window.evTrustOption({trust_candidate: candidate}, button).items[0].checked, false);
+"""
+    subprocess.run([node, "-e", script], check=True)

@@ -49,12 +49,13 @@ const MODAL_HTML = `
                 <ul id="ev-approval-reasons" class="text-xs text-gray-600 dark:text-gray-300 list-disc list-inside space-y-0.5"></ul>
             </div>
 
+            <div id="ev-trust-option"></div>
             <!-- Action buttons -->
             <div class="flex gap-3 mt-4">
                 <button id="ev-approval-approve-btn" class="flex-1 px-4 py-2.5 rounded-lg text-sm font-semibold bg-green-600 text-white hover:bg-green-700 active:bg-green-800 transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
                     <span class="flex items-center justify-center gap-2">
                         <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/></svg>
-                        Approve
+                        <span id="ev-approve-label">Approve</span>
                     </span>
                 </button>
                 <button id="ev-approval-reject-btn" class="flex-1 px-4 py-2.5 rounded-lg text-sm font-semibold bg-red-600 text-white hover:bg-red-700 active:bg-red-800 transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
@@ -74,6 +75,28 @@ const MODAL_HTML = `
 let _modalRoot = null;
 let _currentData = null;
 let _open = false;
+
+window.evTrustOption = function (info, buttonLabel) {
+    const candidate = info && info.trust_candidate;
+    buttonLabel.textContent = 'Approve';
+    if (!candidate) return null;
+    const label = document.createElement('label');
+    label.className = 'block text-xs my-3 text-gray-700 dark:text-gray-200 break-all';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.className = 'ev-trust-checkbox';
+    box.autocomplete = 'off';
+    box.onchange = () => { buttonLabel.textContent = box.checked ? 'Approve & Trust' : 'Approve'; };
+    const hint = document.createElement('span');
+    hint.className = 'block mt-1 text-gray-500 dark:text-gray-400';
+    hint.textContent = 'Applies to all current and future agents with this credential. Other safety checks still apply.';
+    if (candidate.credential_file) {
+        hint.textContent += ' If ' + candidate.credential + ' is empty, only a matching HTTPS entry in ~/' +
+            candidate.credential_file + ' can be used.';
+    }
+    label.append(box, ' Trust ' + candidate.origin + ' for future ' + candidate.credential + ' authentication', hint);
+    return label;
+};
 
 function escapeHtml(text) {
     const div = document.createElement('div');
@@ -229,6 +252,8 @@ function populateModal(data) {
         reasonsBlock.classList.add('hidden');
     }
 
+    const option = window.evTrustOption(info, document.getElementById('ev-approve-label'));
+    document.getElementById('ev-trust-option').replaceChildren(...(option ? [option] : []));
     // Reset buttons and status
     document.getElementById('ev-approval-approve-btn').disabled = false;
     document.getElementById('ev-approval-reject-btn').disabled = false;
@@ -252,7 +277,8 @@ async function resolveApproval(decision) {
         const res = await fetch('/api/agents/' + encodeURIComponent(agentId) + '/chat/approve', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({approval_id: approvalId, decision: decision}),
+            body: JSON.stringify({approval_id: approvalId, decision: decision,
+                trust_destination: decision === 'approve' && !!document.querySelector('#ev-trust-option input:checked')}),
         });
         if (res.ok) {
             statusEl.textContent = decision === 'approve' ? '\u2713 Approved' : '\u2717 Rejected';

@@ -22,6 +22,7 @@ mode/configuration, rewrite execution history, or affect an in-flight decision.
 """
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -173,7 +174,7 @@ _EVENT_COLUMNS = [
     "final_level", "decision_source", "agreement", "fallback_reason", "error_category",
     "final_unsafe", "model_unsafe", "deterministic_unsafe", "disposition",
     "command_fingerprint", "command_length", "correlation_id", "expires_at", \
-            "detection_type", "detection_command", "agent_id", "hmads_duration_ms",
+            "detection_type", "detection_command", "agent_id", "hmads_duration_ms", "decision_details",
 ]
 
 
@@ -195,6 +196,7 @@ def record_comparison(
     correlation_id: str | None = None,
     final_level: str | None = None,
     hmads_duration_ms: int | None = None,
+    decision_details: dict | None = None,
 ) -> str | None:
     """Insert one sanitized comparison event.  Returns the event id or None.
 
@@ -225,6 +227,14 @@ def record_comparison(
         retention_days = int(getattr(settings, "retention_days", 30) or 30)
         expires_at = _iso(_now() + timedelta(days=retention_days))
         categories = deterministic.get("blocked_patterns") or []
+        details = dict(decision_details or {})
+        if final_level == "requires_approval" and not details.get("reason"):
+            if det_level == "requires_approval":
+                details["reason"] = "HMADS requires approval for " + (", ".join(categories) or "the combined rule score") + "."
+            elif model_decision == "review":
+                details["reason"] = "The decision model requested manual review."
+            else:
+                details["reason"] = "The safety policy requires manual review."
 
         with _connect() as conn:
             epoch = _current_epoch(conn)
@@ -237,8 +247,8 @@ def record_comparison(
                 "final_level, decision_source, agreement, fallback_reason, error_category, "
                 "final_unsafe, model_unsafe, deterministic_unsafe, disposition, "
                 "command_fingerprint, command_length, correlation_id, expires_at, "
-                "detection_type, detection_command, agent_id, hmads_duration_ms"
-                ") VALUES (" + ", ".join("?" for _ in range(35)) + ")",
+                "detection_type, detection_command, agent_id, hmads_duration_ms, decision_details"
+                ") VALUES (" + ", ".join("?" for _ in range(len(_EVENT_COLUMNS))) + ")",
                 (
                     event_id, occurred, epoch, mode, tool_type, _execution_boundary(agent_context),
                     1 if getattr(settings, "enabled", False) else 0,
@@ -258,7 +268,7 @@ def record_comparison(
                     correlation_id, expires_at,
                     detection_label(deterministic, model_decision, accepted=accepted),
                     command_preview(code),
-                    (agent_context or {}).get("id"), hmads_duration_ms,
+                    (agent_context or {}).get("id"), hmads_duration_ms, json.dumps(details),
                 ),
             )
             conn.execute(
@@ -295,7 +305,9 @@ def update_disposition(event_id: str | None, disposition: str) -> bool:
 
 
 def _row_to_dict(row, columns: list[str]) -> dict[str, Any]:
-    return {name: row[idx] for idx, name in enumerate(columns)}
+    result = {name: row[idx] for idx, name in enumerate(columns)}
+    result["decision_details"] = json.loads(result.get("decision_details") or "{}")
+    return result
 
 
 # Which engine's verdict became final.  DMSS decides only when its accepted

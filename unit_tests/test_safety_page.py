@@ -36,8 +36,8 @@ def test_safety_page_renders_with_accessible_tabs():
     assert html.count('role="tab"') >= 3
     assert html.count('role="tabpanel"') >= 3
 
-    # All three tabs and their panels are wired
-    for tab in ("general", "hmads", "dmss"):
+    # All tabs and their panels are wired
+    for tab in ("general", "hmads", "dmss", "trusted"):
         assert f'data-tab="{tab}"' in html
         assert f'id="safety-panel-{tab}"' in html
         assert f'aria-controls="safety-panel-{tab}"' in html
@@ -132,8 +132,8 @@ def test_dmss_tester_offers_ready_to_submit_samples():
         assert f'data-sample="{sample}"' in html
     assert html.count('class="sf-tester-sample"') >= 4
     # Bumped asset versions so the new wiring/CSS is not served stale.
-    assert "js/safety.js?v=15" in html
-    assert "css/safety.css?v=16" in html
+    assert "js/safety.js?v=18" in html
+    assert "css/safety.css?v=17" in html
 
 
 def test_dmss_decision_model_select_has_a_connectivity_test_button():
@@ -255,3 +255,48 @@ def test_dmss_enforce_behaviour_controls_are_exposed():
     # The recording indicator that the redesign dropped is back on the
     # Provider KPI card.
     assert 'id="kpi-recording"' in html
+
+
+def test_activity_detail_shows_guard_confidence_and_clears_stale_reason():
+    from pathlib import Path
+    import subprocess
+    import pytest
+    from unit_tests._node_runtime import node_bin
+
+    node = node_bin()
+    if not node:
+        pytest.skip("A working Node.js runtime is required")
+    source = (Path(__file__).resolve().parents[1] / "static/js/safety.js").read_text()
+    script = """
+const assert = require('node:assert/strict');
+const window = {};
+const elements = {};
+const document = {
+  readyState: 'loading', addEventListener() {},
+  querySelector(key) {return elements[key] ||= {};},
+  createElement() {return {get innerHTML() {return this.textContent;}};}
+};
+""" + source + """
+window.safetyActivityModal.render({
+    final_level: 'requires_approval', model_decision: 'allow', model_confidence: 0.444,
+    decision_details: {reason:'Credential review', indicators:[
+        {key:'credential_access', flagged:true, confidence:0.875},
+        {key:'exposes_sensitive_data', flagged:false, confidence:0.95}
+    ]}
+});
+assert.equal(elements['#dmss-reason'].textContent, 'Credential review');
+assert.equal(elements['#dmss-model-confidence'].textContent, '44.4%');
+assert.match(elements['#dmss-risks'].innerHTML, /Credential access.*Flagged.*87.5%.*Clear.*95%/);
+window.safetyActivityModal.render({final_level:'safe', model_decision:'review', model_confidence:.179,
+    decision_details:{hmads_fallback:'trusted_authentication',minimum_confidence:.40}});
+assert.match(elements['#dmss-decided-by'].textContent, /HMADS.*40%.*trusted authentication/);
+assert.equal(elements['#dmss-model-confidence'].textContent, '17.9%');
+assert.equal(elements['#dmss-reason'].hidden, true);
+assert.match(elements['#dmss-risks'].innerHTML, /not recorded/);
+window.safetyActivityModal.render({decision_details:{authentication:{trusted:false,targets:[
+    {method:'GET',origin:'https://api.example.com',credential:'READ_KEY'},
+    {method:'PUT',origin:'https://write.example.net',credential:'WRITE_KEY'}
+]}}});
+assert.match(elements['#dmss-auth'].textContent, /READ_KEY.*GET.*api.example.com.*WRITE_KEY.*PUT.*write.example.net.*Not all trusted/);
+"""
+    subprocess.run([node, "-e", script], check=True)

@@ -209,6 +209,8 @@ def _check_shell_safety(agent: dict, snippet: str) -> Optional[str]:
             snippet, tool_type="bash", agent_context=agent)
     except Exception:
         return None
+    if verdict.get("_guarded_code"):
+        return "This credential check requires guarded execution in the Bash tool."
     if verdict.get("level") in ("dangerous", "requires_approval"):
         return (f"Shell predicate rejected by the safety system "
                 f"({verdict.get('level')}): {'; '.join(verdict.get('reasons') or [])}")

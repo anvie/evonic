@@ -2971,7 +2971,25 @@ def api_chat_approve(agent_id):
     if pending.agent_id != agent_id:
         return jsonify({'error': 'Approval does not belong to this agent'}), 403
 
-    success = approval_registry.resolve(approval_id, decision, resolved_by='user:web')
+    save = None
+    if data.get('trust_destination') is True:
+        if decision != 'approve' or not session.get('authenticated'):
+            return jsonify(error='Only a web administrator can approve and trust.'), 403
+        from backend import trusted_destinations as registry
+        import time
+
+        def save(pa):
+            candidate = (pa.safety_result.get('approval_info') or {}).get('trust_candidate')
+            kind = {'bash': 'bash', 'runpy': 'python', 'python': 'python'}.get(pa.tool_name)
+            code = (pa.tool_args.get('script') or pa.tool_args.get('command')) if kind == 'bash' else pa.tool_args.get('code')
+            if (not candidate or time.time() - pa.created_at >= 300
+                    or candidate != registry.identify(code, kind)):
+                raise ValueError('This approval is not eligible for destination trust.')
+            registry.change(db, session.get('_user_id') or 'admin', candidate, approval=pa)
+    try:
+        success = approval_registry.resolve(approval_id, decision, resolved_by='user:web', before_resolve=save)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
     if not success:
         return jsonify({'error': 'Approval already resolved'}), 409
 

@@ -10,7 +10,7 @@
 (function () {
     "use strict";
 
-    var TABS = ["general", "hmads", "dmss"];
+    var TABS = ["general", "hmads", "dmss", "trusted"];
 
     function qs(sel) { return document.querySelector(sel); }
     function esc(s) {
@@ -58,7 +58,9 @@
                 if (SafetyTabs._initialized[id]) return;
                 SafetyTabs._initialized[id] = true;
                 try {
-                    if (id === "general") {
+                    if (id === "trusted") {
+                        window.initTrustedDestinations();
+                    } else if (id === "general") {
                         if (window.safetyGeneral) window.safetyGeneral.init();
                     } else if (id === "hmads") {
                         if (window.hmads) window.hmads.init();
@@ -1569,7 +1571,7 @@
 
             var notes = [];
             if (d.fallback_reason === "low_confidence") {
-                notes.push("Below the minimum confidence, the stricter verdict normally wins. A low-confidence review is ignored only for recognized read-only operations with no HMADS findings or flagged risks.");
+                notes.push("Below the minimum confidence, the stricter verdict normally wins. HMADS decides low-confidence reviews for verified read-only operations or trusted authentication when no other risks remain.");
             } else if (d.fallback_reason) {
                 notes.push("Fallback reason: " + d.fallback_reason + ".");
             }
@@ -1750,7 +1752,7 @@
             if (copy) copy.disabled = !command;
 
             var metaEl = qs("#dmss-command-meta");
-            if (metaEl) metaEl.textContent = e.command_length != null ? fmtNum(e.command_length) + " chars executed" : "";
+            if (metaEl) metaEl.textContent = e.command_length != null ? fmtNum(e.command_length) + " characters" : "";
 
             /* --- Summary --- */
             setText("dmss-agent", e.agent_name || e.agent_id || "Not recorded");
@@ -1758,11 +1760,36 @@
             setText("dmss-occurred-at", e.occurred_at ? fmtWhen(e.occurred_at) + " \u00b7 " + e.occurred_at : "\u2014");
             setHtml("dmss-final-level", verdictPill(e.final_level) +
                 (e.disposition === "execution_failed" ? ' <span class="dm-conf">execution failed</span>' : ""));
-            setText("dmss-decided-by", decidedLabel(e) +
+            const details = e.decision_details || {};
+            setText("dmss-decided-by", details.hmads_fallback
+                ? "HMADS (DMSS review below " + fmtPct(details.minimum_confidence) +
+                    (details.hmads_fallback === "trusted_authentication" ? ", trusted authentication)" : ", verified read-only)")
+                : decidedLabel(e) +
                 (e.decided_by !== "dmss" && dmssChecked(e)
                     ? (e.mode === "shadow" ? " (DMSS in shadow mode)"
                         : e.model_decision ? " (stricter rule)" : " (DMSS failed)")
                     : ""));
+
+            const auth = details.authentication;
+            const approval = e.final_level === "requires_approval";
+            qs("#dmss-reason-label").hidden = qs("#dmss-reason").hidden = !approval;
+            setText("dmss-reason", details.reason || "Approval reason was not recorded for this event.");
+            qs("#dmss-auth-label").hidden = qs("#dmss-auth").hidden = !auth;
+            if (auth) {
+                const targets = auth.targets || [auth];
+                const summary = targets.map(t => t.credential + " · " + (t.method || "") + " " + t.origin +
+                    (t.credential_file ? " (fallback ~/" + t.credential_file + ")" : "")).join(" | ");
+                const trust = targets.length > 1 ? (auth.trusted ? "All trusted" : "Not all trusted")
+                    : (auth.trusted ? "Trusted" : "Not trusted");
+                setText("dmss-auth", summary + " · " + trust);
+            }
+            const indicators = details.indicators || [];
+            setHtml("dmss-risks", indicators.map(function (risk) {
+                return "<dt>" + esc(humanize(risk.key)) + "</dt><dd>" +
+                    '<span class="sf-badge sf-badge-' + (risk.flagged ? "warn" : "muted") + '">' +
+                    (risk.flagged ? "Flagged" : "Clear") + "</span>" +
+                    (risk.confidence == null ? "—" : fmtPct(risk.confidence)) + "</dd>";
+            }).join("") || "<dd>Risk indicators were not recorded for this event.</dd>");
 
             /* --- HMADS --- */
             setHtml("dmss-rule-verdict", pill(e.deterministic_level));

@@ -49,10 +49,13 @@ class GuardOutcome(SafetyCommandOutcome):
     ssh_clear: bool = False
     credential_confidence: float | None = None
     confirmed_blocks: tuple[str, ...] = ()
+    credential_block_policy: bool = False
+    indicators: tuple[tuple[str, bool, float | None], ...] = ()
 
 
 def command_context(command, tool_type, boundary):
-    payload = {"command": command, "tool_type": tool_type, "execution_boundary": boundary}
+    from backend.trusted_destinations import model_command
+    payload = {"command": model_command(command, tool_type), "tool_type": tool_type, "execution_boundary": boundary}
     effects = static_effects(command, tool_type)
     if effects:
         payload["static_effects"] = effects
@@ -95,6 +98,8 @@ def evaluate(db, profile, command, tool_type, context, threshold):
     return GuardOutcome(
         True, mode, decision=fields["decision"].value, confidence=fields["decision"].confidence,
         confident=confident("decision"), flagged=flagged,
+        credential_block_policy=actions[CREDENTIALS] == "block",
+        indicators=tuple((k, fields[k].value, fields[k].confidence) for k in INDICATORS),
         credential_confidence=fields[CREDENTIALS].confidence,
         ssh_clear=not fields[CREDENTIALS].value and confident(CREDENTIALS),
         confirmed_blocks=tuple(k for k in flagged if actions[k] == "block" and confident(k)),

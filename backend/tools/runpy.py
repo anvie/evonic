@@ -145,7 +145,7 @@ def execute(agent_context: dict, args: dict) -> dict:
     backend = registry.get_backend(session_id, agent_context)
     # SSH/Evonet: resolve the host's real PATH once (non-login `bash -s` misses it).
     env = ensure_path_env(agent_context, backend, env)
-    result = backend.run_python(code, timeout, env)
+    result = backend.run_python(safety.get("_guarded_code", code), timeout, env)
 
     # Best-effort lifecycle disposition for Decim telemetry (internal only).
     _update_decim_disposition(_decim_event_id, result)

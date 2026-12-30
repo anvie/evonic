@@ -2092,3 +2092,22 @@ td.dm-events-empty { padding: 2rem 1rem !important; }
 
 /* Lock background scroll while the activity detail modal is open. */
 body.dm-modal-open { overflow: hidden; }
+
+#td-form:not([hidden]) {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr));
+    gap: 12px;
+    align-items: center;
+    background: var(--bg-hover);
+    padding: 16px;
+    border-radius: 12px;
+    margin: 16px 0;
+    font-size: .85rem;
+}
+#td-form .sf-input { display: block; width: 100%; margin-top: 5px; }
+#td-form p, #td-form div { grid-column: 1 / -1; }
+#td-rows td:last-child { white-space: nowrap; }
+#td-rows .sf-btn { margin: 2px; }
+#td-status[data-error="true"] { color: var(--sf-err); }
+#td-status:empty { display: none; }
+#dmss-risks dd { display: flex; gap: 10px; align-items: center; }

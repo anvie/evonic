@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block content %}
 <link rel="stylesheet" href="{{ url_for('static', filename='css/settings.css') }}?v=19">
-<link rel="stylesheet" href="{{ url_for('static', filename='css/safety.css') }}?v=16">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/safety.css') }}?v=17">
 
 <div class="settings-console safety-console">
     <div class="settings-console-header">
@@ -29,7 +29,12 @@
                 data-tab="dmss" aria-selected="false" aria-controls="safety-panel-dmss" tabindex="-1">
             <i data-lucide="brain-circuit"></i><span>DMSS</span>
         </button>
+        <button type="button" class="safety-tab" role="tab" id="safety-tab-trusted"
+                data-tab="trusted" aria-selected="false" aria-controls="safety-panel-trusted" tabindex="-1">
+            <i data-lucide="shield-check"></i><span>Trusted Destinations</span>
+        </button>
     </div>
+    {% include 'partials/trusted-destinations.html' %}
 
     <!-- ==================== General ==================== -->
     <div role="tabpanel" id="safety-panel-general" aria-labelledby="safety-tab-general" class="safety-panel"
@@ -210,7 +215,7 @@
                         <li>the circuit breaker is open</li>
                         <li>the decision is malformed</li>
                     </ul>
-                    <p>Below <code>minimum_confidence</code>, the stricter verdict normally wins. A low-confidence review is ignored only for recognized read-only operations with no HMADS findings or flagged risks.</p>
+                    <p>Below <code>minimum_confidence</code>, the stricter verdict normally wins. HMADS decides low-confidence reviews for verified read-only operations or trusted authentication when no other risks remain.</p>
                     <p>Identical inputs always produce identical outcomes.</p>
                 </div>
             </aside>
@@ -334,7 +339,7 @@
                             <label class="dc-label" for="dc-confidence">Minimum confidence</label>
                             <span class="save-status" id="dc-status-confidence" aria-live="polite"></span>
                         </div>
-                        <span class="dc-desc">Below this threshold, a review alone can be cleared for recognized read-only commands and literal Python output. At or above it, review requires approval. Risk flags, local findings and block decisions still apply.</span>
+                        <span class="dc-desc">Below this threshold, HMADS decides for verified read-only commands or trusted authentication without other risk flags. At or above it, review requires approval. Blocks and local rules still apply.</span>
                     </div>
                     <div class="dc-row-control">
                         <div class="dc-conf">
@@ -604,5 +609,6 @@
 </div>
 
 {% include 'partials/dmss/activity-modal.html' %}
-<script src="{{ url_for('static', filename='js/safety.js') }}?v=15"></script>
+<script src="{{ url_for('static', filename='js/trusted-destinations.js') }}?v=1"></script>
+<script src="{{ url_for('static', filename='js/safety.js') }}?v=18"></script>
 {% endblock %}

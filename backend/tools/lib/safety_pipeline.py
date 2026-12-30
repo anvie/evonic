@@ -489,7 +489,8 @@ class SafetyPipeline:
                                 decision_source=result["decision_source"],
                                 correlation_id=outcome.correlation_id,
                                 provider_key=outcome.provider_key, model_id=outcome.model_id,
-                                final_level=result["level"])
+                                final_level=result["level"],
+                                decision_details=result.get("decision_details"))
         if event_id:
             result["decim_safety"]["event_id"] = event_id
 
@@ -555,7 +556,7 @@ class SafetyPipeline:
     def _record(self, settings, code, tool_type, agent_context, deterministic, *,
                 model_decision, confidence, latency_ms, fallback_reason,
                 decision_source, correlation_id=None, provider_key=None,
-                model_id=None, policy_version=None, final_level=None) -> str | None:
+                model_id=None, policy_version=None, final_level=None, decision_details=None) -> str | None:
         """Best-effort telemetry recording; never affects execution safety.
 
         ``shadow`` always records; ``enforce`` records allowed executions only
@@ -594,6 +595,7 @@ class SafetyPipeline:
                 correlation_id=correlation_id,
                 final_level=final_level,
                 hmads_duration_ms=deterministic.get("hmads_duration_ms"),
+                decision_details=decision_details,
             )
             if event_id:
                 logger.info("%s recorded=true event_id=%s", audit, event_id)
@@ -729,10 +731,25 @@ def _command_guard_verdict(code, tool_type, hmads, outcome, minimum_confidence=0
             "model_decision": outcome.decision, "model_confidence": outcome.confidence,
             "model_id": outcome.model_id, "provider_key": outcome.provider_key,
             "model_latency_ms": outcome.latency_ms, "command_guard": list(outcome.flagged)}
+    details = {"indicators": [
+        {"key": k, "flagged": value, "confidence": confidence}
+        for k, value, confidence in outcome.indicators
+    ]}
     shadow = outcome.mode == "shadow"
     withheld = {"payload_too_large": "Command exceeds the inspection limit.",
                 "secret_detected": "Command contains credential-like text withheld from the model."}
     manual = withheld.get(outcome.fallback_reason)
+    # Resolve only closed, supported request forms. A missed model flag must
+    # never turn an unregistered destination into a trusted one.
+    from backend.trusted_destinations import inspect_request, trusted
+    detected = guarded_code = None
+    verified = False
+    low_review = (outcome.decision == "review" and outcome.confidence is not None
+                  and 0 <= outcome.confidence < minimum_confidence)
+    if not shadow and not manual and ("curl" in code or "requests" in code or "urllib" in code):
+        detected, guarded_code = inspect_request(code, tool_type)
+        if detected and outcome.fallback_reason:
+            manual = "Command Guard could not verify this authentication request."
     if shadow or (outcome.fallback_reason and not manual):
         source = "deterministic_shadow" if shadow else "deterministic_fallback"
     else:
@@ -746,22 +763,38 @@ def _command_guard_verdict(code, tool_type, hmads, outcome, minimum_confidence=0
             if user_rules and _LEVEL_RANK[user_rules["level"]] > _LEVEL_RANK[hmads["level"]]:
                 hmads = {**hmads, **user_rules}
         source = "guard_floor" if hmads["level"] != "safe" else "command_guard"
-        if CREDENTIALS in outcome.flagged:
+        flags = outcome.flagged
+        candidate = None
+        if (detected and flags in ((), (CREDENTIALS,)) and not outcome.confirmed_blocks
+                and not manual and (outcome.decision == "allow" or low_review)
+                and hmads["level"] in {"safe", "warning"}):
+            flags = (CREDENTIALS,)
+            if not outcome.credential_block_policy:
+                candidate = detected
+                verified = trusted(candidate)
+                details["authentication"] = {**candidate, "trusted": verified}
+                if verified:
+                    flags = ()
+                    if guarded_code:
+                        hmads = {**hmads, "_guarded_code": guarded_code}
+        if CREDENTIALS in flags:
             hmads = _raise_for_credential_guard(hmads, _GuardVote([CREDENTIALS], outcome.credential_confidence))
             if hmads.get("decision_source") == "command_guard":
                 source = "command_guard"
         block = outcome.confirmed_blocks or (outcome.decision == "block" and outcome.confident)
-        review = manual or outcome.flagged or outcome.decision in {"review", "block"}
+        review = manual or flags or outcome.decision in {"review", "block"}
         # Use the Safety page threshold for standalone reviews. The profile
         # still controls confident blocks and SSH clearance.
-        # Keep the model response for audit and preserve every positive risk.
-        if (outcome.decision == "review" and not outcome.flagged
-                and not manual and outcome.confidence is not None and outcome.confidence < minimum_confidence
-                and _clean_read_only(code, tool_type, hmads)):
+        # Only verified authentication can consume a credential flag. Preserve
+        # the raw classifier fields and all independent HMADS findings.
+        if (low_review and not flags and not manual and not block
+                and (verified or _clean_read_only(code, tool_type, hmads))):
             review = False
             source = "guard_floor"
             meta["low_confidence_review_ignored"] = True
             meta["minimum_confidence"] = minimum_confidence
+            details["hmads_fallback"] = "trusted_authentication" if verified else "read_only"
+            details["minimum_confidence"] = minimum_confidence
         target = "dangerous" if block else "requires_approval" if review else "safe"
         if _LEVEL_RANK[target] > _LEVEL_RANK[hmads["level"]]:
             source = "command_guard"
@@ -783,7 +816,40 @@ def _command_guard_verdict(code, tool_type, hmads, outcome, minimum_confidence=0
                     **info, "description": (info.get("description", "") + " " + reason).strip(),
                     "categories": list(dict.fromkeys([*info.get("categories", []), *extra])),
                 }
-    return {**hmads, "decision_source": source,
+        if hmads["level"] == "requires_approval":
+            reasons = []
+            if source == "guard_floor":
+                reasons.append("HMADS requires approval for " + (", ".join(hmads.get("blocked_patterns") or []) or "the combined rule score") + ".")
+            if manual:
+                reasons.append(manual)
+            if candidate:
+                if "targets" in candidate:
+                    reasons.append("Every destination and credential pair must be trusted. Check Trusted Destinations in Safety.")
+                elif not verified:
+                    reasons.append(f"{candidate['origin']} is not trusted for {candidate['credential']} authentication.")
+                    hmads["approval_info"] = {**(hmads.get("approval_info") or {}), "trust_candidate": candidate}
+            elif flags:
+                if detected and outcome.credential_block_policy:
+                    reasons.append("Credential access is restricted by the Command Guard policy.")
+                else:
+                    reasons.append("Command Guard flagged " + ", ".join(k.replace("_", " ") for k in flags) + ".")
+            if outcome.decision == "review":
+                reasons.append("The decision model requested manual review.")
+                if outcome.confidence is not None and outcome.confidence < minimum_confidence:
+                    if candidate:
+                        reasons.append("The trusted authentication exception does not apply.")
+                    elif outcome.flagged:
+                        reasons.append("Flagged risks require review even at low model confidence.")
+                    else:
+                        reasons.append("The command could not be verified as read-only.")
+            elif outcome.decision == "block":
+                reasons.append("Model confidence was too low to enforce a block.")
+            if reasons:
+                details["reason"] = " ".join(reasons)
+                if candidate:
+                    hmads["reasons"] = reasons
+                    hmads["approval_info"]["description"] = details["reason"]
+    return {**hmads, "decision_details": details, "decision_source": source,
             "decim_safety": {**(hmads.get("decim_safety") or {}), **meta, "decision_source": source}}
 
 

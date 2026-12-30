@@ -865,6 +865,22 @@ class SchemaMixin:
                 )
             """)
             self._migrate_decim_safety_events(cursor)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS trusted_destinations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, origin TEXT NOT NULL,
+                    credential TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+                    created_by TEXT NOT NULL, source_agent TEXT,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT DEFAULT CURRENT_TIMESTAMP, last_used_at TEXT,
+                    UNIQUE(origin, credential))
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS trusted_destination_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, rule_id INTEGER NOT NULL,
+                    action TEXT NOT NULL, actor TEXT NOT NULL, origin TEXT NOT NULL,
+                    credential TEXT NOT NULL, enabled INTEGER NOT NULL,
+                    approval_id TEXT, agent_id TEXT, occurred_at TEXT DEFAULT CURRENT_TIMESTAMP)
+            """)
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_decim_events_occurred ON decim_safety_events(occurred_at)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_decim_events_unsafe ON decim_safety_events(final_unsafe)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_decim_events_epoch ON decim_safety_events(telemetry_epoch)")
@@ -1981,6 +1997,7 @@ class SchemaMixin:
     _DECIM_EVENT_ADDED_COLUMNS = (
         ("agent_id", "TEXT"),
         ("hmads_duration_ms", "INTEGER"),
+        ("decision_details", "TEXT"),
         ("detection_type", "TEXT"),
         ("detection_command", "TEXT"),
     )

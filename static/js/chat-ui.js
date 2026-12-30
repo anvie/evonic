@@ -3486,6 +3486,9 @@ class Turn {
         $actions.append($approveBtn, $rejectBtn);
 
         const $statusEl = $('<div class="approval-status text-xs font-semibold mt-1 hidden">');
+        if (window.evTrustOption && data.approval_info && data.approval_info.trust_candidate) {
+            $details.append(window.evTrustOption(data.approval_info, $approveBtn[0]));
+        }
         $details.append($actions, $statusEl);
         $card.append($summary, $details);
 
@@ -3518,7 +3521,8 @@ class Turn {
             const res = await fetch(`/api/agents/${encodeURIComponent(this._agentId)}/chat/approve`, {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({approval_id: approvalId, decision}),
+                body: JSON.stringify({approval_id: approvalId, decision,
+                    trust_destination: decision === 'approve' && $card.find('.ev-trust-checkbox:checked').length > 0}),
             });
             if (res.ok) {
                 this._markApprovalResolved($card, decision, false, 'user:web');
@@ -3541,6 +3545,7 @@ class Turn {
     }
 
     _markApprovalResolved($card, decision, timedOut, decidedBy) {
+        $card.find('.ev-trust-checkbox').closest('label').remove();
         $card.find('.approval-actions').addClass('hidden');
         const actor = decidedBy || (timedOut ? 'timeout' : 'user:web');
         const badge = describeBadge(null, { decision: decision, decided_by: actor });

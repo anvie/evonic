@@ -1,0 +1,37 @@
+<div role="tabpanel" id="safety-panel-trusted" aria-labelledby="safety-tab-trusted" class="safety-panel" hidden>
+    <section class="sf-card">
+        <div class="sf-card-head">
+            <h3 class="sf-card-title">Trusted Destinations</h3>
+            <button type="button" class="sf-btn sf-btn-primary" id="td-add">Add destination</button>
+        </div>
+        <p class="sf-card-desc">All current and future agents with access to the named credential can use it for recognized HTTPS authentication. Other safety checks still apply.</p>
+        <details class="sf-card-desc">
+            <summary>When does trust apply?</summary>
+            <p>Command Guard checks each HTTPS destination and credential pair before execution. Every pair must have an active rule. Trust covers authentication only.</p>
+            <pre class="dm-command-text">curl -q -H "Authorization: Bearer $SERVICE_TOKEN" https://api.example.com/v1/items</pre>
+            <p>Supported calls include curl with startup files disabled and Python requests or urllib with resolvable URLs. Guarded Python calls disable redirects. A credential file fallback must contain an HTTPS entry matching the destination and port.</p>
+            <p>Below the minimum review confidence, HMADS decides when all pairs are trusted and no other risks remain. Other safety checks still apply.</p>
+        </details>
+        <form id="td-form" hidden>
+            <label>HTTPS origin or wildcard
+                <input class="sf-input" name="origin" placeholder="*.example.com" maxlength="270" required>
+            </label>
+            <label>Credential variable
+                <input class="sf-input" name="credential" placeholder="SERVICE_TOKEN" maxlength="96" pattern="[A-Z_][A-Z0-9_]*" autocomplete="off" required>
+            </label>
+            <label><input type="checkbox" name="enabled" checked> Enabled</label>
+            <p class="sf-card-desc">Enter the variable name only. Never paste a token. A wildcard covers every subdomain, including nested ones, and excludes the root domain. Only trust domains you control. The default port is 443.</p>
+            <div>
+                <button class="sf-btn sf-btn-primary" type="submit">Save destination</button>
+                <button class="sf-btn" type="button" id="td-cancel">Cancel</button>
+            </div>
+        </form>
+        <p role="status" id="td-status" class="sf-card-desc"></p>
+        <div class="sf-table-wrap">
+            <table class="sf-table">
+                <thead><tr><th>Destination</th><th>Credential</th><th>Status</th><th>Added by</th><th>Last used (UTC)</th><th>Actions</th></tr></thead>
+                <tbody id="td-rows"></tbody>
+            </table>
+        </div>
+    </section>
+</div>

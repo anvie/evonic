@@ -204,3 +204,27 @@ def _invalidate_checker_cache():
         custom_rule_checker.invalidate_cache()
     except Exception:
         pass
+
+
+@safety_rules_bp.route('/api/admin/trusted-destinations', methods=['GET', 'POST'])
+@safety_rules_bp.route('/api/admin/trusted-destinations/<int:rule_id>', methods=['PUT', 'DELETE'])
+def api_trusted_destinations(rule_id=None):
+    import sqlite3
+    from flask import session
+    from backend import trusted_destinations as registry
+
+    if not session.get('authenticated'):
+        return jsonify(error='Sign in as a web administrator.'), 403
+    if request.method == 'GET':
+        return jsonify(rules=registry.list_rules(db))
+    try:
+        delete = request.method == 'DELETE'
+        saved = registry.change(db, session.get('_user_id') or 'admin',
+                                {} if delete else request.get_json(silent=True), rule_id, delete=delete)
+        return jsonify(id=saved), 201 if request.method == 'POST' else 200
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    except LookupError as exc:
+        return jsonify(error=str(exc)), 404
+    except sqlite3.IntegrityError:
+        return jsonify(error='This destination and credential already have a rule.'), 409

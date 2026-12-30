@@ -59,12 +59,16 @@ class ApprovalRegistry:
         return pa
 
     def resolve(self, approval_id: str, decision: str,
-                resolved_by: Optional[str] = None) -> bool:
+                resolved_by: Optional[str] = None, *, before_resolve=None) -> bool:
         """Set the decision and signal the waiting loop thread. Returns False if not found."""
         with self._lock:
             pa = self._pending.get(approval_id)
             if pa is None or pa.decision is not None:
                 return False
+            # Claim and persist a web trust decision under the same lock as
+            # competing channel resolutions. A failed save leaves it pending.
+            if before_resolve:
+                before_resolve(pa)
             pa.decision = decision
             pa.resolved_by = resolved_by
         pa.decision_event.set()

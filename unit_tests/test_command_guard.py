@@ -577,3 +577,50 @@ def test_low_confidence_does_not_clear_unverified_operations(guard, tool, code):
     pipeline, _, answers, _ = guard
     answers["decision"].update(choice="review", confidence=.01)
     assert pipeline.check(code, tool)["level"] in {"requires_approval", "dangerous"}
+
+
+@pytest.mark.parametrize("agent_id", ["existing", "future"])
+def test_trusted_authentication_preserves_raw_indicators(guard, agent_id):
+    from backend import trusted_destinations as td
+    pipeline, _, answers, _ = guard
+    answers["credential_access"]["noul"] = .97
+    rule = td.change(db, "admin", {"credential": "SCM_TOKEN", "origin": "*.example.org"})
+    try:
+        result = pipeline.check('curl -q -s -H "PRIVATE-TOKEN: $SCM_TOKEN" https://scm.example.org/projects',
+                                "bash", {"id": agent_id})
+        assert result["level"] == "safe", result
+        details = pipeline._record.call_args.kwargs["decision_details"]
+        assert details["authentication"]["trusted"]
+        assert len(details["indicators"]) == len(INDICATORS)
+        assert details["indicators"][0] == {"key": "credential_access", "flagged": True, "confidence": .97}
+    finally:
+        td.change(db, "admin", {}, rule, delete=True)
+
+
+def test_low_review_for_trusted_trace_uses_guarded_dispatch(guard, monkeypatch):
+    from backend import trusted_destinations as td
+    from backend.tools import bash
+    from backend.tools.lib.decim_safety import DecimSettings
+    from unit_tests.test_trusted_destinations import TRACE
+
+    pipeline, _, answers, _ = guard
+    answers["decision"].update(choice="review", confidence=.179)
+    answers["credential_access"]["noul"] = .96
+    pipeline._load_settings = MagicMock(return_value=DecimSettings(minimum_confidence=.40))
+    monkeypatch.setattr(bash, "get_safety_pipeline", lambda: pipeline)
+    backend = MagicMock()
+    backend.run_bash.return_value = {"exit_code": 0}
+    monkeypatch.setattr(bash.registry, "get_backend", lambda *_: backend)
+    monkeypatch.setattr(bash, "ensure_path_env", lambda a, b, env: env)
+    monkeypatch.setattr(bash, "build_agent_env", lambda _: {})
+    rule = td.change(db, "admin", {"credential": "DEMO_API_TOKEN", "origin": "scm.example.com"})
+    try:
+        result = bash.execute({"id": "trace-test"}, {"script": TRACE})
+        assert result.get("exit_code") == 0, result
+        sent = backend.run_bash.call_args.args[0]
+        assert sent.startswith("python3 -I -") and "NoRedirect" in sent
+        details = pipeline._record.call_args.kwargs["decision_details"]
+        assert details["hmads_fallback"] == "trusted_authentication"
+        assert details["minimum_confidence"] == .40
+    finally:
+        td.change(db, "admin", {}, rule, delete=True)

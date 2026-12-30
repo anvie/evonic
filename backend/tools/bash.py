@@ -462,7 +462,7 @@ def execute(agent: dict, args: dict) -> dict:
     # SSH/Evonet backends run `bash -s`, which never sources ~/.profile or
     # ~/.bashrc: resolve the host's real PATH once (see lib/shell_path.py).
     env = ensure_path_env(agent, backend, env)
-    result = backend.run_bash(script, timeout, env)
+    result = backend.run_bash(safety.get("_guarded_code", script), timeout, env)
 
     # Best-effort lifecycle disposition for Decim telemetry (internal only).
     _update_decim_disposition(_decim_event_id, result)
