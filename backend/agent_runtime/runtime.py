@@ -202,6 +202,24 @@ WORKER_JOIN_MIN_TIMEOUT = 0.1       # Minimum timeout per worker join iteration 
 DEFAULT_BUFFER_SECONDS = 2          # Default message buffering delay when agent has no config (seconds)
 
 
+def _initial_agent_state(agent, messages) -> AgentState:
+    """Ask the classifier only when it can change the initial mode."""
+    if agent.get('is_subagent'):
+        return AgentState(mode="execute", auto_trivial=True)
+    if agent.get('always_execute'):
+        return AgentState(always_execute=True)
+
+    from backend.task_classifier import classify_task
+    content = next((m.get('content', '') for m in reversed(messages)
+                    if m.get('role') == 'user'), '')
+    if isinstance(content, list):
+        content = next((part.get('text', '') for part in content
+                        if isinstance(part, dict) and part.get('type') == 'text'), '')
+    if classify_task(content) == "trivial":
+        return AgentState(mode="execute", auto_trivial=True)
+    return AgentState()
+
+
 def _llm_log_path(agent_id: str) -> str:
     return os.path.join(_LOGS_DIR, 'agents', agent_id, 'llm.log')
 
@@ -2912,26 +2930,12 @@ class AgentRuntime:
 
         # Agent state: restore or create, then check for user approval
         if agent.get('enable_agent_state'):
-            ms = self._restore_agent_state(db_agent_id, session_id=ctx.session_id)
+            # Delegated tasks always start fresh, independent of any prior plan.
+            ms = (None if agent.get('is_subagent') else
+                  self._restore_agent_state(db_agent_id, session_id=ctx.session_id))
             is_new_session = ms is None
             if is_new_session:
-                # Classify task complexity to decide initial mode
-                from backend.task_classifier import classify_task
-                _user_text = ""
-                for _msg in reversed(messages):
-                    if _msg.get('role') == 'user':
-                        _c = _msg.get('content', '')
-                        if isinstance(_c, list):
-                            _user_text = next(
-                                (p.get('text', '') for p in _c
-                                 if isinstance(p, dict) and p.get('type') == 'text'), '')
-                        else:
-                            _user_text = _c
-                        break
-                if classify_task(_user_text) == "trivial":
-                    ms = AgentState(mode="execute", auto_trivial=True, always_execute=bool(agent.get('always_execute')))
-                else:
-                    ms = AgentState(always_execute=bool(agent.get('always_execute')))
+                ms = _initial_agent_state(agent, messages)
             # Hybrid approval: only check if state was restored (agent already presented a plan).
             # Skip for new sessions so the first user message never auto-approves a non-existent plan.
             if not is_new_session and ms.mode == 'plan':
@@ -2998,10 +3002,6 @@ class AgentRuntime:
                     from backend.agent_runtime.llm_loop import _persist_agent_state_split
                     _persist_agent_state_split(ms, agent_id, ctx.session_id, db_agent_id)
 
-            # Sub-agents receive delegated tasks from their parent and
-            # should never require plan/approval cycles. Force execute mode.
-            if agent.get('is_subagent'):
-                ms = AgentState(mode="execute", auto_trivial=True)
             agent_context['agent_state'] = ms
 
         # --- Staleness detection ---

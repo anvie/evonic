@@ -146,3 +146,38 @@ def test_structural_humanization_explains_the_shape_problem():
     assert "malformed" in message.lower()
     assert "try again" not in message.lower()
     assert "temporary outage" in message.lower()
+
+
+def test_context_overflow_avoids_transport_retries():
+    for status, body in [
+        (500, 'x' * 300 + ' exceed_context_size_error'),
+        (200, json.dumps({'error': {'code': 500, 'message': 'context_length_exceeded'}})),
+    ]:
+        with patch("backend.llm_client.requests.post", return_value=_response(status, body)) as post, \
+             patch("backend.llm_client.log_api_call"), patch("backend.llm_client.time.sleep") as sleep:
+            result = _client(max_retries=2).chat_completion([{"role": "user", "content": "ping"}])
+        post.assert_called_once()
+        sleep.assert_not_called()
+        assert not result["success"]
+        if status == 500:
+            assert result["error_type"] == "context_length_error"
+
+
+def test_transient_error_mentioning_context_still_retries():
+    with patch("backend.llm_client.requests.post", return_value=_response(
+            503, "service unavailable while checking context length")) as post, \
+         patch("backend.llm_client.log_api_call"), patch("backend.llm_client.time.sleep"):
+        result = _client(max_retries=1).chat_completion([{"role": "user", "content": "ping"}])
+    assert post.call_count == 2
+    assert result["error_type"] == "api_error"
+
+
+def test_overflow_after_truncated_detail_preserves_shape_policy():
+    body = json.dumps({"error": {"type": "invalid_request_error", "message": "x" * 300,
+                                 "code": "context_length_exceeded"}})
+    with patch("backend.llm_client.requests.post", return_value=_response(400, body)), \
+         patch("backend.llm_client.log_api_call"):
+        result = _client().chat_completion([{"role": "user", "content": "ping"}])
+    assert result["error_type"] == "request_shape_error"
+    assert "context_length_exceeded" not in result["error_detail"]
+    assert result["context_overflow"] is True

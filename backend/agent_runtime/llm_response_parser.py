@@ -241,6 +241,10 @@ def _emergency_compact_messages(messages: list, llm, llm_lock: threading.Lock,
             old_summary_idx = i
             break
 
+    # Keeping every message and adding a new summary only grows the payload.
+    if old_summary_idx is None and len(last_5) == len(conv_msgs):
+        return None
+
     # --- 4. Format last 5 conversations for the compaction prompt ---
     recent_lines = []
     for m in last_5:

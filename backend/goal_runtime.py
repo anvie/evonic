@@ -170,6 +170,7 @@ def evaluate_active_goal(*, ms: Any, candidate: str,
     - ``action``: ``finalize`` (commit the response) or ``nudge`` (keep working).
     - ``clear``: whether the runtime must clear the goal (only for ``finalize``).
     - ``decision``/``reason``/``next_action``: the evaluator verdict.
+    - ``budget_exhausted``: no evaluation was needed and no verdict was inferred.
     - ``goal``: the normalized goal, when present.
     """
     goal = normalize_active_goal(getattr(ms, "active_goal", None))
@@ -182,6 +183,7 @@ def evaluate_active_goal(*, ms: Any, candidate: str,
         "next_action": "",
         "goal": goal,
         "max_nudges": None,
+        "budget_exhausted": False,
     }
     if not goal:
         return result
@@ -190,6 +192,12 @@ def evaluate_active_goal(*, ms: Any, candidate: str,
         max_nudges if max_nudges is not None else load_max_goal_nudges()
     )
     result["max_nudges"] = budget
+    if goal_nudges_exhausted(goal, budget):
+        # No verdict can authorize another iteration. Retire the goal without
+        # claiming it was completed or spending a call judging the last reply.
+        result["budget_exhausted"] = True
+        result["clear"] = True
+        return result
 
     verdict = evaluator(
         goal=goal,
@@ -212,16 +220,13 @@ def evaluate_active_goal(*, ms: Any, candidate: str,
         result["clear"] = True
         return result
 
-    # ``continue`` (or any unrecognized verdict that failed to parse) within the
-    # budget keeps the agent working.
-    if decision == DECISION_CONTINUE and not goal_nudges_exhausted(goal, budget):
+    if decision == DECISION_CONTINUE:
         result["action"] = ACTION_NUDGE
         return result
 
-    # Budget exhausted: finalize and abandon the goal.
+    # Preserve the terminal fallback for an unrecognized verdict.
     result["clear"] = True
-    if decision != DECISION_CONTINUE:
-        result["decision"] = DECISION_CONTINUE
+    result["decision"] = DECISION_CONTINUE
     return result
 
 

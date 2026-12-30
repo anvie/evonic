@@ -223,7 +223,10 @@ from backend.agent_runtime.output_parser import (
 )
 
 from models.db import db
-from backend.llm_client import llm_client, strip_thinking_tags, LLMClient, _split_trailing_think_close, effective_output_tokens
+from backend.llm_client import (
+    llm_client, strip_thinking_tags, LLMClient, _split_trailing_think_close,
+    effective_output_tokens, is_context_overflow,
+)
 
 # ── Tiktoken-based token counter (cached encoding) ────────────────────────
 _tiktoken_enc = None
@@ -1939,6 +1942,16 @@ def run_tool_loop(agent: Dict[str, Any],
             if _budget_plan.tool_followup_added:
                 _request = _request.derive(messages=_request.messages[:-1])
 
+            _resp_val = result.get('response', 'Unknown error')
+            if isinstance(_resp_val, dict):
+                _resp_val = _resp_val.get('error') or str(_resp_val)
+            error_detail = result.get('error_detail') or str(_resp_val)
+            _is_context_exceeded = (
+                error_type == 'context_length_error'
+                or result.get('context_overflow')
+                or is_context_overflow(str(error_detail))
+            )
+
             # llama.cpp failed to parse tool call arguments as JSON. Two common causes:
             # 1. Content was truncated mid-generation (max_tokens hit) — string never closed.
             # 2. Unescaped special characters inside a string value.
@@ -1971,7 +1984,8 @@ def run_tool_loop(agent: Dict[str, Any],
                 continue
 
             # Auto-retry on transient provider/connection errors (no partial output to preserve)
-            if error_type in ('provider_error', 'connection_error') and timeout_retries < max_timeout_retries:
+            if (error_type in ('provider_error', 'connection_error')
+                    and not _is_context_exceeded and timeout_retries < max_timeout_retries):
                 timeout_retries += 1
                 from backend.agent_runtime import explorer as _explorer
                 _has_fallback = bool(
@@ -2081,13 +2095,8 @@ def run_tool_loop(agent: Dict[str, Any],
             # to fall through to the compaction logic below — a blind retry would
             # just fail again with the same error, and the compaction/recovery
             # machinery never gets a chance to run.
-            _ctx_err_detail = (result.get('error_detail') or '').lower()
-            _ctx_is_exceeded = (
-                'context length' in _ctx_err_detail or 'context size' in _ctx_err_detail
-                or 'exceed_context' in _ctx_err_detail or 'exceeds the available context' in _ctx_err_detail
-            )
             if (error_type in ('llm_error', 'unknown_error') and timeout_retries < 1
-                    and not _ctx_is_exceeded):
+                    and not _is_context_exceeded):
                 timeout_retries += 1
                 _logger.warning(
                     "%s -- single retry for llm/unknown error before fallback", error_type)
@@ -2106,21 +2115,16 @@ def run_tool_loop(agent: Dict[str, Any],
             # primary model at least MIN_IMAGE_RETRIES attempts before
             # falling back — falling back to a non-vision model is a
             # dead-end for image requests.
+            # Output-budget exhaustion was handled above. A blind image
+            # retry cannot change the model's thinking settings or budget.
             _img_transient_types = (
-                'request_timeout', 'generation_timeout',
+                'request_timeout',
                 'provider_error', 'connection_error',
                 'llm_error', 'unknown_error',
             )
             if error_type in _img_transient_types:
                 # Don't retry context-exceeded errors — those need compaction
-                _img_err_lower = (result.get('error_detail') or '').lower()
-                _img_is_ctx = (
-                    'context length' in _img_err_lower
-                    or 'context size' in _img_err_lower
-                    or 'exceed_context' in _img_err_lower
-                    or 'exceeds the available context' in _img_err_lower
-                )
-                if (not _img_is_ctx
+                if (not _is_context_exceeded
                         and _messages_have_images(messages)
                         and timeout_retries < MIN_IMAGE_RETRIES):
                     _img_wait = min(2 ** (timeout_retries + 1), 30)  # 2s, 4s, 8s
@@ -2143,18 +2147,9 @@ def run_tool_loop(agent: Dict[str, Any],
                     timeout_retries += 1
                     continue
 
-            _resp_val = result.get('response', 'Unknown error')
-            if isinstance(_resp_val, dict):
-                _resp_val = _resp_val.get('error') or str(_resp_val)
-            error_detail = result.get('error_detail') or str(_resp_val)
             _logger.error("LLM error [%s]: %s", result.get('error_type', 'unknown'), error_detail)
 
             # Auto-compact on context size exceeded (one attempt only)
-            _err_lower = error_detail.lower()
-            _is_context_exceeded = (
-                'context length' in _err_lower or 'context size' in _err_lower
-                or 'exceed_context' in _err_lower or 'exceeds the available context' in _err_lower
-            )
             if _is_context_exceeded and not _compaction_attempted:
                 _compaction_attempted = True
                 _logger.warning("Context size exceeded for session %s — attempting emergency compaction", session_id)

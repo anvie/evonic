@@ -165,14 +165,18 @@ def test_evaluate_continue_within_budget_nudges(wired):
     assert outcome["clear"] is False
 
 
-def test_evaluate_continue_with_exhausted_budget_clears(wired):
+@pytest.mark.parametrize("used,limit", [(0, 0), (5, 5), (5, 2)])
+def test_exhausted_budget_clears_without_inferring_a_verdict(wired, used, limit):
     goal = create_active_goal(RAW)
-    goal["nudges_used"] = 5
+    goal["nudges_used"] = used
     ms = _FakeAgentState(goal=goal)
 
     outcome = goal_runtime.evaluate_active_goal(
-        ms=ms, candidate="still partial", max_nudges=5,
-        evaluator=_verdict(DECISION_CONTINUE))
+        ms=ms, candidate="still partial", max_nudges=limit,
+        evaluator=lambda **kwargs: pytest.fail("unnecessary evaluation"))
+
+    assert outcome["budget_exhausted"] is True
+    assert outcome["decision"] is None
 
     assert outcome["action"] == goal_runtime.ACTION_FINALIZE
     assert outcome["clear"] is True

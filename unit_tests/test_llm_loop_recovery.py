@@ -139,6 +139,16 @@ class TestEmergencyCompactMessages(unittest.TestCase):
         }
         return llm
 
+    def test_no_summary_and_all_messages_retained_skip_compaction(self):
+        messages = _make_messages(with_summary=False, n_conv=2)
+        messages.append({"role": "user", "content": "latest"})
+        llm = self._make_llm()
+        with patch('models.db.db.upsert_summary') as persist:
+            result = _emergency_compact_messages(messages, llm, threading.Lock(), 's', 'a')
+        self.assertIsNone(result)
+        llm.chat_completion.assert_not_called()
+        persist.assert_not_called()
+
     def test_returns_shorter_messages_list(self):
         messages = _make_messages(with_summary=True, n_conv=20)
         llm = self._make_llm()
@@ -463,6 +473,25 @@ class TestContextSizeCompaction(unittest.TestCase):
                 llm_log_path=None,
             )
             return result, mock_es
+
+    def test_provider_overflow_compacts_before_retry_even_with_images(self):
+        llm = MagicMock()
+        llm.chat_completion.side_effect = [
+            dict(_err("context_length_exceeded"), error_type="provider_error"),
+            _ok("- Shorter summary"),
+            _ok("Recovered"),
+        ]
+        messages = _make_messages()
+        messages[3]["content"] = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
+        model = dict(TestGenerationTimeoutRetry.MODEL, vision_supported=True)
+        (answer, _, _), _ = self._run_tool_loop(
+            llm, messages, 'overflow', extra_db_attrs={'get_agent_model': MagicMock(return_value=model)})
+        self.assertIsInstance(llm.chat_completion.call_args_list[0].kwargs['messages'][3]['content'], list)
+        self.assertEqual(answer, "Recovered")
+        self.assertEqual(llm.chat_completion.call_count, 3)
+        args, kwargs = llm.chat_completion.call_args_list[1]
+        compact = args[0] if args else kwargs["messages"]
+        self.assertIn("context compaction engine", compact[0]["content"])
 
     def test_context_error_triggers_compaction_then_retry(self):
         """exceed_context_size_error should compact messages and retry successfully."""
@@ -977,14 +1006,14 @@ class TestGenerationTimeoutRetry(unittest.TestCase):
              'model_name': 'm', 'timeout': 900, 'thinking': 1, 'thinking_budget': 0,
              'max_tokens': 64000, 'context_window': 256000, 'enabled': True}
 
-    def _run(self, can_toggle_thinking=True):
+    def _run(self, can_toggle_thinking=True, content="go"):
         llm = MagicMock()
         llm.chat_completion.side_effect = [_gen_timeout(), _ok('answered')]
         llm.supports_thinking_toggle.return_value = can_toggle_thinking
         mock_db = MagicMock()
         mock_db.get_setting.side_effect = lambda key, default=None: default or '0'
         mock_db.add_chat_message.return_value = None
-        mock_db.get_agent_model.return_value = dict(self.MODEL)
+        mock_db.get_agent_model.return_value = dict(self.MODEL, vision_supported=isinstance(content, list))
         mock_db.get_agent_default_model.return_value = None
         mock_db.get_agent_state.return_value = None
         mock_db.get_agent_fallback_model.return_value = None
@@ -1003,7 +1032,7 @@ class TestGenerationTimeoutRetry(unittest.TestCase):
                        'send_intermediate_responses': False, 'summarize_threshold': 0},
                 agent_context={'user_id': 'u1', 'channel_id': 'ch1', 'is_super': False,
                                'agent_state': None},
-                messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": "go"}],
+                messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": content}],
                 tools=[], session_id='sess_gen_timeout', llm_lock=threading.Lock(),
                 stop_event=threading.Event(), session_skill_mds={}, session_skill_tools={},
                 llm_log_path=None)
@@ -1024,6 +1053,17 @@ class TestGenerationTimeoutRetry(unittest.TestCase):
         self.assertIn('entire output budget', second.kwargs['messages'][-1]['content'])
         # the planner's output reserve matches what is sent, before and after
         self.assertEqual(budgets[:2], [64000, 64000])
+
+    def test_image_guard_does_not_replay_exhausted_generation(self):
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+        with patch("time.sleep") as sleep:
+            llm, _, events = self._run(can_toggle_thinking=False, content=[image])
+        sleep.assert_not_called()
+        self.assertIn({"role": "user", "content": [image]},
+                      llm.chat_completion.call_args_list[0].kwargs['messages'])
+        primary = [call for call in events.emit.call_args_list
+                   if call.args[0] == 'llm_request_budget' and call.args[1].get('path') != 'fallback']
+        self.assertEqual(len(primary), 1)
 
     def test_unrepresentable_thinking_off_skips_retry_and_falls_back(self):
         # A provider with no chat-template support cannot express "thinking off";

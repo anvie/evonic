@@ -165,6 +165,17 @@ _REQUEST_SHAPE_MARKERS = (
 )
 
 
+def is_context_overflow(detail: str) -> bool:
+    """Recognize a rejected input, not a transient error mentioning context."""
+    text = detail.lower().replace("_", " ")
+    return bool(re.search(
+        r"\b(?:exceed(?:s|ed)? (?:the )?(?:model's )?(?:available |maximum )?context"
+        r"|maximum context length (?:is|of) \d+"
+        r"|context (?:length|size|window)(?: limit)?(?: is| has been)? (?:exceeded|too (?:long|large)|overflow))\b",
+        text,
+    ))
+
+
 def is_request_shape_error(status_code: int, body_text: Optional[str]) -> bool:
     """True when a non-200 response describes a malformed request, not an outage.
 
@@ -1650,6 +1661,16 @@ class LLMClient:
                             "error_type": "tool_call_json_error",
                             "error_detail": detail,
                         }
+                    # Some backends wrap a deterministic context rejection in a 5xx.
+                    if is_context_overflow(body):
+                        log_api_call(messages, None, duration_ms, error=error_msg, log_file=log_file)
+                        return {
+                            "response": {"error": _format_llm_error("context_length_error")},
+                            "duration_ms": duration_ms,
+                            "success": False,
+                            "error_type": "context_length_error",
+                            "error_detail": detail,
+                        }
                     # Generic server error — retryable with exponential backoff
                     log_api_call(
                         messages,
@@ -1692,6 +1713,10 @@ class LLMClient:
                         "duration_ms": duration_ms,
                         "success": False,
                         "error_type": _err_type,
+                        # Preserve the request-shape fallback policy while checking
+                        # for overflow beyond the truncated diagnostic.
+                        "context_overflow": (response.status_code in _REQUEST_SHAPE_STATUS_CODES
+                                             and is_context_overflow(body)),
                         "error_detail": detail,
                     }
 
@@ -1761,6 +1786,8 @@ class LLMClient:
                         or "server_error" in error_msg_lower
                     )
                     error_detail = str(error_obj)
+                    if is_transient and is_context_overflow(error_detail):
+                        is_transient = False
                     log_api_call(
                         messages,
                         None,
@@ -1859,6 +1886,8 @@ class LLMClient:
                         or "unavailable" in error_msg_str
                     )
                     error_detail = str(error_obj)
+                    if is_transient and is_context_overflow(error_detail):
+                        is_transient = False
                     log_api_call(
                         messages,
                         None,
