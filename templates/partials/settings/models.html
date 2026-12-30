@@ -686,6 +686,21 @@
 </div>
 
 <!-- Test Connection Modal (model endpoint test) -->
+<div id="model-error-modal" class="modal" data-dismissible role="dialog" aria-modal="true" aria-labelledby="model-error-title">
+    <div class="bg-white dark:bg-gray-800 rounded-xl w-[90%] shadow-xl p-5" style="max-width: 640px">
+        <h3 id="model-error-title" class="m-0 text-red-700 dark:text-red-400">Model unreachable</h3>
+        <div id="model-error-name" class="mt-2 font-medium"></div>
+        <pre id="model-error-detail" tabindex="0" class="my-4 p-3 rounded-lg bg-gray-100 dark:bg-gray-700 text-sm"></pre>
+        <div class="flex items-center justify-end gap-2">
+            <span id="model-error-copy-status" role="status" class="text-sm"></span>
+            <button type="button" onclick="settingsModels.copyPingError()"
+                class="px-4 py-2 text-sm font-medium rounded-lg bg-gray-100 dark:bg-gray-700 hover:bg-gray-200 dark:hover:bg-gray-600">Copy</button>
+            <button type="button" onclick="closeModal('model-error-modal')"
+                class="px-4 py-2 text-sm font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700">Close</button>
+        </div>
+    </div>
+</div>
+
 <div id="connection-test-modal" class="modal">
     <div
         class="bg-white dark:bg-gray-800 rounded-xl w-[90%] max-w-[500px] max-h-[90vh] overflow-y-auto shadow-xl"

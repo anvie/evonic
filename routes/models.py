@@ -528,6 +528,7 @@ def api_ping_model(model_id):
         "base_url": model.get("base_url"),
         "api_key": model.get("api_key"),
         "model_name": model.get("model_name"),
+        "full_error_detail": True,
         # A ping that hangs for minutes is itself an answer.
         "timeout": min(int(model.get("timeout") or 60), 30),
         "thinking": False,
@@ -552,7 +553,7 @@ def api_ping_model(model_id):
         )
     except Exception as exc:  # network errors, bad credentials, missing CLI ...
         _logger.info("Model ping failed for %s: %s", model_id, exc)
-        return jsonify({"success": False, "error": str(exc)[:300],
+        return jsonify({"success": False, "error": str(exc),
                         "latency_ms": int((time.monotonic() - started) * 1000)})
     latency = int((time.monotonic() - started) * 1000)
     if not result.get("success"):
@@ -570,8 +571,8 @@ def api_ping_model(model_id):
             })
         detail = result.get("error_detail") or result.get("error") or result.get("error_type") or "No response"
         if isinstance(detail, dict):
-            detail = detail.get("message") or json.dumps(detail)
-        return jsonify({"success": False, "error": str(detail)[:300], "latency_ms": latency})
+            detail = json.dumps(detail, ensure_ascii=False, indent=2)
+        return jsonify({"success": False, "error": str(detail), "latency_ms": latency})
     reply = ""
     try:
         message = (result.get("response") or {}).get("choices", [{}])[0].get("message", {})

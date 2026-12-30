@@ -480,7 +480,7 @@ window.settingsModels = {
             ${facts ? `<div class="mcd-facts">${facts}</div>` : ""}
             <div class="mcd-foot">
                 <span class="mcd-state"><span class="mcd-dot${model.enabled ? "" : " off"}"></span>${state}</span>
-                <span class="mcd-ping" aria-live="polite">${this._pingHtml(this._pings[id])}</span>
+                <span class="mcd-ping" aria-live="polite">${this._pingHtml(id)}</span>
                 <span class="mcd-sc" title="Use /model ${shortcode} in chat">#${shortcode}</span>
             </div>
         </article>`;
@@ -499,7 +499,8 @@ window.settingsModels = {
     },
 
     // ---- ping: one short prompt through the model itself ----
-    _pingHtml(r) {
+    _pingHtml(modelId) {
+        const r = this._pings[modelId];
         if (!r) return "";
         if (r.busy) return '<span class="mcd-pingres busy">Pinging…</span>';
         const e = (v) => this._escapeHtml(v);
@@ -507,16 +508,46 @@ window.settingsModels = {
             const tip = r.reply ? `Replied: ${r.reply}` : (r.note || "Model answered");
             return `<span class="mcd-pingres ok" title="${e(tip)}">${this._ICON.check}Reachable · ${r.latency_ms} ms</span>`;
         }
-        const msg = String(r.error || "No answer");
-        const short = msg.length > 42 ? msg.slice(0, 41) + "…" : msg;
-        return `<span class="mcd-pingres bad" title="${e(msg)}">Unreachable · ${e(short)}</span>`;
+        return `<button type="button" class="mcd-pingres bad" data-model-id="${e(modelId)}"
+            onclick="settingsModels.showPingError(this.dataset.modelId)" aria-haspopup="dialog">Unreachable · Details</button>`;
+    },
+
+    showPingError(modelId) {
+        const model = this.models.find((m) => m.id === modelId);
+        const error = this._pings[modelId]?.error || "No answer";
+        document.getElementById("model-error-name").textContent = model?.name || model?.model_name || modelId;
+        const detail = document.getElementById("model-error-detail");
+        detail.textContent = typeof error === "string" ? error : JSON.stringify(error, null, 2);
+        document.getElementById("model-error-copy-status").textContent = "";
+        openModal("model-error-modal");
+        detail.scrollTop = 0;
+        detail.focus();
+    },
+
+    async copyPingError() {
+        const detail = document.getElementById("model-error-detail");
+        const status = document.getElementById("model-error-copy-status");
+        const message = detail.textContent;
+        try {
+            await navigator.clipboard.writeText(message);
+            if (detail.textContent === message) status.textContent = "Copied!";
+        } catch {
+            if (detail.textContent !== message) return;
+            detail.focus();
+            window.getSelection().selectAllChildren(detail);
+            status.textContent = "Copy blocked. Copy the selected text manually.";
+        }
     },
 
     async pingModel(modelId, btn) {
         const card = btn.closest(".mcd-card");
         const slot = card && card.querySelector(".mcd-ping");
         if (btn.classList.contains("is-busy")) return;
-        const show = (r) => { this._pings[modelId] = r; if (slot) slot.innerHTML = this._pingHtml(r); };
+        const show = (r) => {
+            this._pings[modelId] = r;
+            if (slot) slot.innerHTML = this._pingHtml(modelId);
+            if (!r.busy && !r.success) this.showPingError(modelId);
+        };
         btn.classList.add("is-busy");
         btn.disabled = true;
         show({ busy: true });

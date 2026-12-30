@@ -1360,7 +1360,9 @@ html.dark .mcd-chip.think { color: #f2b84b; }
 .mcd-pingres svg { width: 12px; height: 12px; flex: none; }
 .mcd-pingres.ok { color: #0f9d6b; }
 html.dark .mcd-pingres.ok { color: #4fd49a; }
-.mcd-pingres.bad { color: var(--st-err); }
+.mcd-pingres.bad { color: var(--st-err); background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+#model-error-modal > div { max-height: 90vh; overflow-y: auto; overflow-wrap: anywhere; }
+#model-error-detail { max-height: 55vh; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .mcd-pingres.busy { color: var(--text-muted); font-weight: 500; }
 
 /* Skeleton loading for /system#models & Fetch Models modal */

@@ -755,6 +755,8 @@ class LLMClient:
         # OpenAI-compatible endpoint is self-hosted (llama.cpp/vLLM) and can be
         # told to skip chain-of-thought via chat_template_kwargs.
         self.provider_type = None
+        # Model diagnostics can show the full provider response while logs stay bounded.
+        self.full_error_detail = bool(model_config and model_config.get("full_error_detail"))
         self.service_tier = model_config.get("service_tier") if model_config else None
         # Opt-in escape hatch for OpenAI-compatible servers that expose chat
         # template switches (llama.cpp/vLLM: {"enable_thinking": false}).
@@ -1617,14 +1619,22 @@ class LLMClient:
                     )
                 duration_ms = int((time.time() - start_time) * 1000)
 
+                if response.status_code != 200:
+                    body = response.text or ""
+                    prefix = "LLM API server error" if response.status_code >= 500 else "LLM API error"
+                    tool_parse_error = response.status_code >= 500 and "Failed to parse tool call arguments" in body
+                    limit = 300 if tool_parse_error else 200
+                    error_msg = f"{prefix}: {response.status_code} - {body[:limit]}"
+                    detail = error_msg
+                    if getattr(self, "full_error_detail", False):
+                        detail = f"{prefix}: {response.status_code} - {body}"
+
                 if response.status_code >= 500:
-                    raw_text = response.text
                     # llama.cpp returns 500 when it cannot parse tool call arguments
                     # as JSON (e.g. unescaped quotes from Jinja templates). Retrying
                     # regenerates the identical broken call — return a distinct error
                     # type so the caller can inject a correction prompt instead.
-                    if "Failed to parse tool call arguments" in raw_text:
-                        error_msg = f"LLM API server error: {response.status_code} - {raw_text[:300]}"
+                    if tool_parse_error:
                         log_api_call(
                             messages,
                             None,
@@ -1638,10 +1648,9 @@ class LLMClient:
                             "duration_ms": duration_ms,
                             "success": False,
                             "error_type": "tool_call_json_error",
-                            "error_detail": error_msg,
+                            "error_detail": detail,
                         }
                     # Generic server error — retryable with exponential backoff
-                    error_msg = f"LLM API server error: {response.status_code} - {raw_text[:200]}"
                     log_api_call(
                         messages,
                         None,
@@ -1654,7 +1663,7 @@ class LLMClient:
                         "duration_ms": duration_ms,
                         "success": False,
                         "error_type": "api_error",
-                        "error_detail": error_msg,
+                        "error_detail": detail,
                     }
                     if attempt < max_retries:
                         time.sleep(min(2 ** (attempt + 1), 60))
@@ -1662,23 +1671,19 @@ class LLMClient:
                     return last_error_result
 
                 if response.status_code != 200:
-                    _raw_body = response.text or ""
-                    error_msg = (
-                        f"LLM API error: {response.status_code} - {_raw_body[:200]}"
-                    )
                     # Distinguish a deterministic request-shape rejection from a
                     # transient API failure. The caller (agent loop) must not
                     # persist a fallback for the former, because the primary's
                     # request will be valid again on the next turn (Kanban #933).
                     _err_type = (
                         "request_shape_error"
-                        if is_request_shape_error(response.status_code, _raw_body)
+                        if is_request_shape_error(response.status_code, body)
                         else "api_error"
                     )
                     if _err_type == "request_shape_error":
                         _logger.warning(
                             "LLM request rejected as malformed (%s): %s",
-                            response.status_code, _raw_body[:300])
+                            response.status_code, body[:300])
                     log_api_call(
                         messages, None, duration_ms, error=error_msg, log_file=log_file
                     )
@@ -1687,7 +1692,7 @@ class LLMClient:
                         "duration_ms": duration_ms,
                         "success": False,
                         "error_type": _err_type,
-                        "error_detail": error_msg,
+                        "error_detail": detail,
                     }
 
                 if use_stream and "text/event-stream" in (response.headers.get("Content-Type") or "").lower():

@@ -128,3 +128,20 @@ def test_remote_thinking_model_ping_sends_no_provider_specific_options():
 
 def test_ping_unknown_model_is_404():
     assert _client().post("/api/models/nope/ping").status_code == 404
+
+
+def test_ping_returns_full_provider_error_but_keeps_logs_short():
+    from models.db import db
+    from requests import Response
+
+    _model(db)
+    response = Response()
+    response.status_code = 402
+    body = '{"error":{"message":"' + "long message " * 60 + 'end of error"}}'
+    response._content = body.encode()
+    with patch("backend.llm_client.requests.post", return_value=response), \
+         patch("backend.llm_client.log_api_call") as log:
+        data = _client().post("/api/models/pg-a/ping").get_json()
+    assert data["success"] is False
+    assert data["error"] == "LLM API error: 402 - " + body
+    assert log.call_args.kwargs["error"] == "LLM API error: 402 - " + body[:200]
