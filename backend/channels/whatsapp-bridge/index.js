@@ -656,6 +656,7 @@ async function startBaileys() {
 }
 
 async function postCallback(payload) {
+    const body = JSON.stringify(payload);
     try {
         const response = await fetch(CALLBACK_URL, {
             method: 'POST',
@@ -663,11 +664,15 @@ async function postCallback(payload) {
                 'Content-Type': 'application/json',
                 'Authorization': `Bearer ${CALLBACK_SECRET}`,
             },
-            body: JSON.stringify(payload),
+            body,
             signal: AbortSignal.timeout(30000),
         });
         if (!response.ok) {
             await response.body?.cancel();
+            if (response.status >= 400) {
+                console.error('[whatsapp-bridge] Callback HTTP %d bytes=%d document=%s',
+                    response.status, Buffer.byteLength(body), !!payload.document);
+            }
             throw new Error(`HTTP ${response.status}`);
         }
         return await response.json();

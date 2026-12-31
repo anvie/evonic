@@ -1802,7 +1802,12 @@ def api_whatsapp_callback(channel_id):
     expected = f'Bearer {instance._callback_secret}'
     if not hmac.compare_digest(auth_header, expected):
         return jsonify({'error': 'Unauthorized'}), 401
-    payload = request.get_json(silent=True) or {}
+    # Large documents arrive as base64 inside the JSON envelope, so the callback
+    # needs a higher ceiling than the app-wide cap. Validated limits still apply
+    # in media_preflight and handle_callback. cache=False keeps oversized bodies
+    # out of the request cache.
+    request.max_content_length = 135 * 1024 * 1024
+    payload = request.get_json(silent=True, cache=False) or {}
     if payload.get('event') == 'media_preflight':
         return jsonify(instance.media_preflight(payload))
     if payload.get('event') == 'media_release':

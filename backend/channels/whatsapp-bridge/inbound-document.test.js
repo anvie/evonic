@@ -82,3 +82,14 @@ test('non-document messages do not invoke media download', async () => {
     assert.equal(result, null);
     assert.equal(called, false);
 });
+
+test('WhatsApp documents allow 100 MiB but reject larger declarations before download', async () => {
+    const max = 100 * 1024 * 1024;
+    const args = {
+        content: { documentMessage: { fileLength: max } },
+        downloadMediaMessage: async () => { throw new Error('download attempted'); },
+    };
+    await assert.rejects(downloadInboundDocument(args), /download attempted/);
+    args.content.documentMessage.fileLength++;
+    await assert.rejects(downloadInboundDocument(args), /exceeds limit/);
+});
