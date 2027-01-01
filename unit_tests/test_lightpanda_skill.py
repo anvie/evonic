@@ -151,8 +151,11 @@ def test_binary_override_from_env(tmp_path, monkeypatch):
     assert LP.resolve_binary({}) == fake.resolve()
 
 
-def test_binary_missing_when_nothing_available(monkeypatch):
+def test_binary_missing_when_nothing_available(tmp_path, monkeypatch):
+    # Hermetic: a real skills/lightpanda/bin/lightpanda on the host must not leak in.
     monkeypatch.setattr(LP.shutil, "which", lambda name: None)
+    monkeypatch.setattr(LP, "SKILL_DIR", tmp_path / "skill")
+    monkeypatch.delenv("LIGHTPANDA_BIN", raising=False)
     assert LP.resolve_binary({"lightpanda_bin": "/nonexistent/lightpanda"}) is None
 
 
