@@ -106,13 +106,18 @@ def _is_safe_redirect_url(target):
     return target.startswith('/')
 
 
+def _env_is_encrypted() -> bool:
+    """True when this host keeps its secrets in an envcrypt-encrypted .env."""
+    return os.path.exists(os.path.join(os.path.expanduser('~'), '.envcrypt.yaml'))
+
+
 def _refresh_admin_password_hash() -> None:
     """Pick up an ADMIN_PASSWORD_HASH changed in .env (e.g. by `evonic pass`).
 
     The hash is read once at import time, so without this a running server
     would need a restart before a new password worked.
     """
-    if os.path.exists(os.path.join(os.path.expanduser('~'), '.envcrypt.yaml')):
+    if _env_is_encrypted():
         return  # .env is encrypted; nothing to read
     from backend.dotenv_loader import read_dotenv_value
     from backend.setup import apply_admin_password_hash

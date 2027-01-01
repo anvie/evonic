@@ -9,6 +9,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 import config
 from app import app
 from backend import dotenv_loader, setup as setup_backend
+from routes import auth as auth_routes
 
 
 @pytest.fixture
@@ -23,6 +24,9 @@ def env_file(monkeypatch, tmp_path):
         setup_backend, "initial_admin_password_path",
         lambda: str(tmp_path / "data" / "initial_admin_password"),
     )
+    # A plaintext .env only exists when the host does not use an
+    # envcrypt-encrypted one; pin that so the test is host-independent.
+    monkeypatch.setattr(auth_routes, "_env_is_encrypted", lambda: False)
     return path
 
 
@@ -57,3 +61,16 @@ def test_login_picks_up_hash_written_to_env_after_start(env_file):
 
     assert response.status_code == 302
     assert config.ADMIN_PASSWORD_HASH.startswith("pbkdf2:sha256")
+
+
+def test_encrypted_env_host_ignores_a_plaintext_dotenv(env_file, monkeypatch):
+    """With an envcrypt-encrypted .env there is no plaintext hash to re-read."""
+    monkeypatch.setattr(auth_routes, "_env_is_encrypted", lambda: True)
+    env_file.write_text("ADMIN_PASSWORD_HASH=" + generate_password_hash(
+        "fresh-secret", method="pbkdf2:sha256") + "\n")
+    client = app.test_client()
+
+    response = client.post("/login", data={"password": "fresh-secret"})
+
+    assert response.status_code == 200
+    assert config.ADMIN_PASSWORD_HASH == ""
