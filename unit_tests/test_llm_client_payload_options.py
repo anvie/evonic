@@ -299,3 +299,83 @@ def test_cache_read_zero_missing_and_deepseek_fallback():
             _client().chat_completion([{"role": "user", "content": "ping"}])
         assert record.call_args.kwargs["cached_tokens"] == (expected or 0)
         assert record.call_args.kwargs["cache_read_available"] == (expected is not None)
+
+
+def test_reasoning_effort_is_dropped_when_the_call_turns_thinking_off():
+    # The describe_image shape: a vLLM-served Qwen model whose row carries a
+    # reasoning_effort, called with enable_thinking=False. Sending both options
+    # is rejected with HTTP 400 conflicting_template_option ("reasoning effort
+    # conflicts with enable_thinking"), so the effort hint is dropped and the
+    # explicit "thinking off" switch is what reaches the provider.
+    client = _client(provider="vllm", reasoning_effort="high")
+    with patch("backend.llm_client.requests.post", return_value=_response(_openai_body())) as post, \
+         patch("backend.llm_client.log_api_call"):
+        result = client.chat_completion(
+            [{"role": "user", "content": "ping"}], enable_thinking=False)
+
+    assert result["success"] is True, result
+    sent = post.call_args.kwargs["json"]
+    assert sent["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "reasoning_effort" not in sent
+
+
+def test_reasoning_effort_is_dropped_when_static_template_turns_thinking_off():
+    # Same conflict with no call-time flag: the model's static
+    # chat_template_kwargs already say enable_thinking=false.
+    client = _client(provider="vllm",
+                     chat_template_kwargs={"enable_thinking": False},
+                     reasoning_effort="max")
+    with patch("backend.llm_client.requests.post", return_value=_response(_openai_body())) as post, \
+         patch("backend.llm_client.log_api_call"):
+        result = client.chat_completion([{"role": "user", "content": "ping"}])
+
+    assert result["success"] is True, result
+    sent = post.call_args.kwargs["json"]
+    assert sent["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "reasoning_effort" not in sent
+
+
+def test_thinking_off_drop_keeps_other_static_template_keys():
+    # The effort hint is dropped, nothing else about the payload changes.
+    client = _client(provider="llama.cpp",
+                     chat_template_kwargs={"custom_flag": True, "enable_thinking": True},
+                     reasoning_effort="low")
+    with patch("backend.llm_client.requests.post", return_value=_response(_openai_body())) as post, \
+         patch("backend.llm_client.log_api_call"):
+        result = client.chat_completion(
+            [{"role": "user", "content": "ping"}], enable_thinking=False)
+
+    assert result["success"] is True, result
+    sent = post.call_args.kwargs["json"]
+    assert sent["chat_template_kwargs"] == {
+        "custom_flag": True, "enable_thinking": False}
+    assert "reasoning_effort" not in sent
+
+
+def test_reasoning_effort_is_still_forwarded_when_thinking_stays_on():
+    client = _client(provider="vllm", reasoning_effort="high")
+    with patch("backend.llm_client.requests.post", return_value=_response(_openai_body())) as post, \
+         patch("backend.llm_client.log_api_call"):
+        result = client.chat_completion(
+            [{"role": "user", "content": "ping"}], enable_thinking=True)
+
+    assert result["success"] is True, result
+    sent = post.call_args.kwargs["json"]
+    assert sent["reasoning_effort"] == "high"
+    assert "chat_template_kwargs" not in sent
+
+
+def test_static_enable_thinking_true_keeps_both_options():
+    # No false positive: thinking stays on, so the provider receives both the
+    # template switch and the effort hint.
+    client = _client(provider="vllm",
+                     chat_template_kwargs={"enable_thinking": True},
+                     reasoning_effort="high")
+    with patch("backend.llm_client.requests.post", return_value=_response(_openai_body())) as post, \
+         patch("backend.llm_client.log_api_call"):
+        result = client.chat_completion([{"role": "user", "content": "ping"}])
+
+    assert result["success"] is True, result
+    sent = post.call_args.kwargs["json"]
+    assert sent["chat_template_kwargs"] == {"enable_thinking": True}
+    assert sent["reasoning_effort"] == "high"

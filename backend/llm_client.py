@@ -1581,8 +1581,32 @@ class LLMClient:
             # providers such as DeepSeek accept "low"/"medium"/"high"/"max";
             # an unset value omits the key so the provider default applies.
             # Anthropic and Ollama use their own protocols and never see it.
+            #
+            # An explicit "thinking off" switch conflicts with the effort hint.
+            # Qwen-family chat templates reject the pair with HTTP 400
+            # {"code": "conflicting_template_option", "message": "reasoning
+            # effort conflicts with enable_thinking", "param":
+            # "reasoning_effort"}, which broke describe_image and every other
+            # non-reasoning helper (they pass enable_thinking=False). The
+            # merged chat_template_kwargs — call-time override *or* static
+            # model config — are therefore the source of truth: when they turn
+            # thinking off, the effort hint is dropped instead of failing the
+            # request. A static enable_thinking: true (or no key at all) keeps
+            # both, so providers that understand the pair are unaffected.
+            _effective_enable_thinking = (
+                _chat_template_kwargs.get("enable_thinking")
+                if _chat_template_kwargs else None)
+            thinking_off = (
+                _effective_enable_thinking is not None
+                and not _effective_enable_thinking)
             if getattr(self, "reasoning_effort", None):
-                payload["reasoning_effort"] = self.reasoning_effort
+                if thinking_off:
+                    _logger.debug(
+                        "Dropping reasoning_effort=%s: chat_template_kwargs turn "
+                        "thinking off (provider rejects the combination)",
+                        self.reasoning_effort)
+                else:
+                    payload["reasoning_effort"] = self.reasoning_effort
 
         if is_anthropic:
             from backend.provider.claude_code import auth_headers
