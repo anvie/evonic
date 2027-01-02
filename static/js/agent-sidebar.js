@@ -129,26 +129,107 @@ function _navigateToAgentChat(agentId) {
 /** Current tooltip element reference */
 var _currentTooltip = null;
 
-/** Fetch sidebar data and render */
+// Keep live events in arrival order while a sidebar snapshot is in flight.
+var _sidebarActivity = new Set();
+var _sidebarRefreshTimer;
+var _sidebarRequest = null;
+var _sidebarMoves = new WeakMap();
+
+function _promoteAgent(agentId) {
+    var sidebar = document.getElementById('agent-sidebar');
+    if (!sidebar || !agentId) return;
+    var avatar = sidebar.querySelector('.agent-avatar[data-agent-id="' + CSS.escape(agentId) + '"]');
+    if (!avatar || _sidebarRequest || _sidebarRefreshTimer) {
+        _sidebarActivity.delete(agentId);
+        _sidebarActivity.add(agentId);
+    }
+    if (!avatar) {
+        // The agent may have just entered the configured top N.
+        if (!_sidebarRefreshTimer) _sidebarRefreshTimer = setTimeout(fetchSidebarAgents, 150);
+        return;
+    }
+    if (sidebar.firstElementChild === avatar) return;
+    _moveSidebarAvatars(sidebar, function () { sidebar.prepend(avatar); });
+}
+
+function _moveSidebarAvatars(sidebar, reorder) {
+    // Measure the current visual positions, including any unfinished move.
+    var before = new Map();
+    sidebar.querySelectorAll('.agent-avatar').forEach(function (avatar) {
+        before.set(avatar, avatar.getBoundingClientRect().top);
+    });
+    before.forEach(function (_, avatar) {
+        var move = _sidebarMoves.get(avatar);
+        if (move) move.cancel();
+    });
+    hideTooltip();
+    reorder();
+    if (!before.size) return;
+
+    var animate = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    var moves = [];
+    Array.from(sidebar.children).forEach(function (avatar) {
+        var entry = _activeBubbles[avatar.dataset.agentId];
+        if (entry) _positionBubble(entry.element, avatar);
+        if (!animate || !avatar.animate) return;
+        var delta = before.has(avatar)
+            ? before.get(avatar) - avatar.getBoundingClientRect().top
+            : sidebar.clientHeight;
+        if (delta) moves.push([avatar, delta]);
+    });
+    moves.forEach(function ([avatar, delta]) {
+        // Independent translate leaves the hover scale intact.
+        var z = delta > 0 ? 1 : 0;
+        _sidebarMoves.set(avatar, avatar.animate([
+            { translate: '0 ' + delta + 'px', zIndex: z },
+            { translate: '0 0', zIndex: z }
+        ], { duration: 340, easing: 'cubic-bezier(.22,.8,.3,1)' }));
+    });
+}
+
 async function fetchSidebarAgents() {
+    clearTimeout(_sidebarRefreshTimer);
+    _sidebarRefreshTimer = null;
+    var request = fetch('/api/dashboard/sidebar', { credentials: 'same-origin' });
+    _sidebarRequest = request;
     try {
-        var resp = await fetch('/api/dashboard/sidebar', { credentials: 'same-origin' });
+        var resp = await request;
         if (!resp.ok) return;
         var data = await resp.json();
-        renderSidebar(data.agents || []);
+        if (request !== _sidebarRequest) return;
+        var agents = data.agents || [];
+        var recent = Array.from(_sidebarActivity).reverse();
+        var rank = new Map(recent.map(function (id, index) { return [id, index]; }));
+        agents.sort(function (a, b) {
+            return (rank.get(a.id) ?? recent.length) - (rank.get(b.id) ?? recent.length);
+        });
+        renderSidebar(agents);
     } catch (e) {
         console.warn('[agent-sidebar] fetch failed:', e);
+    } finally {
+        if (request === _sidebarRequest) {
+            _sidebarRequest = null;
+            if (!_sidebarRefreshTimer) _sidebarActivity.clear();
+        }
     }
 }
 
-/** Render agent avatars inside #agent-sidebar */
+/** Reuse avatars so live indicators, listeners and pending busy timers survive. */
 function renderSidebar(agents) {
     var sidebar = document.getElementById('agent-sidebar');
     if (!sidebar) return;
 
-    sidebar.innerHTML = '';
+    var existing = new Map();
+    sidebar.querySelectorAll('.agent-avatar').forEach(function (avatar) {
+        existing.set(avatar.dataset.agentId, avatar);
+    });
+    var avatars = agents.map(function (agent) {
+        var current = existing.get(agent.id);
+        if (current) {
+            existing.delete(agent.id);
+            return current;
+        }
 
-    agents.forEach(function (agent) {
         var avatar = document.createElement('div');
         avatar.className = 'agent-avatar';
         avatar.setAttribute('data-agent-id', agent.id);
@@ -222,23 +303,21 @@ function renderSidebar(agents) {
                 _scheduleBubbleDismiss(agent.id, _BUBBLE_HOVER_GRACE);
             }
         });
+        return avatar;
+    });
 
-        sidebar.appendChild(avatar);
+    _moveSidebarAvatars(sidebar, function () {
+        existing.forEach(function (_, id) { dismissBubble(id); });
+        sidebar.replaceChildren(...avatars);
+    });
 
-        // Page-load race: apply any busy event that arrived while this agent's
-        // avatar did not exist yet. The API snapshot (agent.busy above) is
-        // newer than buffered events, so only promote a buffered busy:true —
-        // i.e. show the spinning ring when the agent was working during load
-        // even if it has since gone idle (BUSY_HOLD_MS / resyncBusyState then
-        // reconcile it with the authoritative server state).
-        if (_pendingBusyState[agent.id] && _pendingBusyState[agent.id].busy &&
-                avatar.getAttribute('data-busy') !== 'true') {
-            updateBusyAvatar({ agent_id: agent.id, busy: true });
+    agents.forEach(function (agent) {
+        var pending = _pendingBusyState[agent.id];
+        if (pending && pending.busy !== !!agent.busy) {
+            updateBusyAvatar({ agent_id: agent.id, busy: pending.busy });
         }
         delete _pendingBusyState[agent.id];
     });
-
-    // Apply saved sidebar state after all elements (including burger) are rendered
     _applySidebarState();
     _updateSelectedAvatar();
 }
@@ -473,23 +552,7 @@ function showBubblePopup(agentId, agentName, response, sessionId, externalUserId
 
     document.body.appendChild(bubble);
 
-    // Position the bubble to the right of the avatar
-    var avatarRect = avatar.getBoundingClientRect();
-    var bubbleLeft = avatarRect.right + 12;
-    var bubbleTop = avatarRect.top + avatarRect.height / 2 - 30;
-
-    // Keep within viewport
-    if (bubbleLeft + 280 > window.innerWidth - 12) {
-        bubbleLeft = avatarRect.left - 280 - 12;
-        bubble.classList.add('bubble-left');
-    }
-    if (bubbleTop < 8) bubbleTop = 8;
-    if (bubbleTop + 80 > window.innerHeight - 8) {
-        bubbleTop = window.innerHeight - 88;
-    }
-
-    bubble.style.left = bubbleLeft + 'px';
-    bubble.style.top = bubbleTop + 'px';
+    _positionBubble(bubble, avatar);
 
     // Fade in
     requestAnimationFrame(function () {
@@ -516,6 +579,29 @@ function showBubblePopup(agentId, agentName, response, sessionId, externalUserId
     }
 }
 
+function _positionBubble(bubble, avatar) {
+    // Position the bubble to the right of the avatar
+    var avatarRect = avatar.getBoundingClientRect();
+    var bubbleLeft = avatarRect.right + 12;
+    // Anchor to the destination even while the avatar is moving.
+    var sidebar = avatar.parentElement;
+    var bubbleTop = sidebar.getBoundingClientRect().top + avatar.offsetTop
+        - sidebar.scrollTop + avatar.offsetHeight / 2 - 30;
+
+    // Keep within viewport
+    if (bubbleLeft + 280 > window.innerWidth - 12) {
+        bubbleLeft = avatarRect.left - 280 - 12;
+        bubble.classList.add('bubble-left');
+    }
+    if (bubbleTop < 8) bubbleTop = 8;
+    if (bubbleTop + 80 > window.innerHeight - 8) {
+        bubbleTop = window.innerHeight - 88;
+    }
+
+    bubble.style.left = bubbleLeft + 'px';
+    bubble.style.top = bubbleTop + 'px';
+}
+
 /**
  * Global click handler: dismiss any visible bubble when user clicks outside it.
  */
@@ -533,6 +619,7 @@ document.addEventListener('click', function (e) {
  * show the push bubble — unless the user is already on that agent's page.
  */
 function _onTurnComplete(payload) {
+    _promoteAgent(payload.agent_id);
     if (window.location.pathname === '/agents/' + payload.agent_id) return;
     _markUnread(payload.agent_id);
     _storeUnreadPayload(payload.agent_id, payload);
@@ -590,6 +677,11 @@ function dispatchBusyChanged(payload) {
     document.dispatchEvent(new CustomEvent('evonic:agent-busy-changed', { detail: payload }));
 }
 
+function _onSidebarBusy(payload) {
+    updateBusyAvatar(payload);
+    if (payload && payload.busy) _promoteAgent(payload.agent_id);
+}
+
 function subscribeBusySSE() {
     if (typeof getSharedRealtime === 'undefined') {
         if (_busySSE) return;
@@ -597,7 +689,7 @@ function subscribeBusySSE() {
             _busySSE = new EventSource('/api/agents/status/stream');
             _busySSE.addEventListener('agent_busy_changed', function (e) {
                 try {
-                    updateBusyAvatar(JSON.parse(e.data));
+                    _onSidebarBusy(JSON.parse(e.data));
                 } catch (_) {}
             });
             _busySSE.addEventListener('agent_turn_complete', function (e) {
@@ -626,7 +718,7 @@ function subscribeBusySSE() {
     // Backward compat: pages that poll for window._evRealtime (e.g. agent_detail.html)
     window._evRealtime = rt;
     rt.on('status', 'agent_busy_changed', function (payload) {
-        updateBusyAvatar(payload);
+        _onSidebarBusy(payload);
         dispatchBusyChanged(payload);
     });
     rt.on('status', 'agent_turn_complete', _onTurnComplete);
