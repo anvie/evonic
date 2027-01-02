@@ -24,7 +24,7 @@
 
 - **Group channel behaviour is configurable and cheaper to reason about.** The mention-or-reply requirement is now a per-channel setting, group reply rules can be scoped to individual agents, member salutations are recognised, and unnamed follow-ups are answered with ten messages of context. A burst of buffered messages is decided once instead of once per message.
 
-- **Inbound attachment protection is centralised across WhatsApp, Telegram and Discord.** Media downloads are bounded and subject to configurable storage limits, with the same protections regardless of channel.
+- **Inbound attachment protection is centralised across WhatsApp, Telegram and Discord.** Media downloads are bounded and subject to configurable storage limits, with the same protections regardless of channel. Documents may now be up to 100 MiB while the other media kinds keep their lower ceiling, and a rejected bridge callback is logged with its HTTP status, byte size and document flag.
 
 - **MCP servers support per-agent settings and isolated connections.** Global defaults are kept, and an agent can override them without affecting the others.
 
