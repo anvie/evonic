@@ -1,5 +1,99 @@
 # Changelog
 
+## [1.9.85] - 2027-01-02
+
+### Features
+
+- **HTTP destinations can be trusted per credential and approvals explain themselves.** Global credential-scoped trust rules let a verified destination skip repeated web approvals, with an enrollment flow and guarded HTTP analysis that still defers to HMADS when a low-confidence review of verified authentication finds no other risk. Decisions now record their risk indicators, confidence and reasons, and the Decision Playground shows the local checks that ran.
+
+- **Command risk is evaluated in one model call with local safeguards.** Three command risks are scored together instead of one at a time, and Base64-encoded destructive SQL is detected locally before the model is asked anything.
+
+- **Credentials are redacted from tool output before it reaches the model, the database or the UI.** A shared redaction pass covers password assignments, `--password` arguments, Bearer and Basic headers, PEM keys, `user:pass@` URLs, JWTs and provider tokens, reusing the same patterns the safety telemetry already used.
+
+- **Mermaid diagrams render in chat, with SVG and PNG download.** A vendored renderer and sanitizer load only when a message contains a mermaid block; the rendered SVG drops scripts, styles, foreign object content and external references, untagged blocks that start with mermaid keywords are detected too, and a source toggle with an error fallback sits next to the diagram. Diagrams download as vector or as a 2x PNG on a white background, named after the diagram title.
+
+- **Agents can find and label the files uploaded in the current chat.** Uploads are discoverable from within a turn and can be labelled, so an agent refers to a specific attachment instead of guessing at the file order.
+
+- **Personal activity times are visible and channel replies are marked.** Conversation lists show when the work happened and replies that came in from a channel are labelled, instead of blending into web turns.
+
+- **Run details show the evaluation summary card.** A completed evaluation is no longer a line of text: the run detail view renders the summary alongside the individual checks.
+
+- **Learned skills can be deleted straight from the list.** No edit round-trip is needed to retire a skill an agent no longer uses.
+
+- **Photo references and local banners.** A validated photo reference can be sent to Gemini for image generation, and a local banner can be composed from a session photo plus literal text without a provider call, recovering unfinished promises in the process and verifying that the original photo was delivered.
+
+- **Group channel behaviour is configurable and cheaper to reason about.** The mention-or-reply requirement is now a per-channel setting, group reply rules can be scoped to individual agents, member salutations are recognised, and unnamed follow-ups are answered with ten messages of context. A burst of buffered messages is decided once instead of once per message.
+
+- **Inbound attachment protection is centralised across WhatsApp, Telegram and Discord.** Media downloads are bounded and subject to configurable storage limits, with the same protections regardless of channel. Documents may now be up to 100 MiB while the other media kinds keep their lower ceiling, and a rejected bridge callback is logged with its HTTP status, byte size and document flag.
+
+- **MCP servers support per-agent settings and isolated connections.** Global defaults are kept, and an agent can override them without affecting the others.
+
+- **Shared channel routes are reassigned through a searchable agent picker.** Agent IDs are shown alongside names in selectors and routes, so similar names are distinguishable.
+
+- **A plugin reloads in place, without a server restart.** A reload following install, update, enable, disable or a settings save replaces the plugin's routes, views and blueprint hooks in the running application, drops its cached helper modules, and hands the plugin a place to keep objects that must outlive a reload. A request in flight keeps the function it started with, and uninstall or disable removes the routes rather than leaving them behind.
+
+- **The command palette and a mobile docked composer.** Cmd/Ctrl+Shift+P opens a palette with pages, agents, create and import actions and theme or sidebar toggles; a floating keyboard button opens the shortcuts sheet; the WhatsApp disconnect banner stays closed for an hour after dismissal. On mobile the chat composer docks to the bottom as a sheet, follows the visual viewport when the on-screen keyboard opens, and messages stay pinned to the bottom.
+
+- **The Models settings page paints sooner.** A skeleton replaces the empty list on first paint and in the fetch dialog, model and provider data is prefetched as soon as the page opens, CLI providers show a checking pill while their status resolves, and a failed load says so.
+
+### Improvements
+
+- **Redundant model calls are skipped.** Fixed execution modes bypass classification, exhausted goals are retired instead of having completion inferred, context overflows route to recovery, compaction that would only add tokens is skipped, and an exhausted image generation is not replayed.
+
+- **Verified results and over-budget reads are reused.** A complete read that exceeded the budget is replaced by a budgeted verification step instead of being repeated, and results already verified are reused with the pre-adjustment values stated.
+
+- **Tool results are compressed and large outputs paged.** Turn-scoped references keep large output retrievable under context pressure, session epochs are validated and JSON escapes survive blob filtering.
+
+- **Turn prefixes are stable and tool schemas are exposed selectively.** Agent state is kept session-scoped, prefetched context is reused safely, tool payloads are compacted, and provider cache reads and writes are tracked.
+
+- **Memory summaries are steadier.** Summary prefixes no longer churn, empty or repeated deltas are skipped, and private notification turns and plugin deliveries are excluded from summaries.
+
+- **Long active skill instructions are sent once.** Instructions already in context are deduplicated in model requests instead of being resent in full.
+
+- **Poll detection recognises the polls agents actually write, and counts them per target.** Scripts are split on real separators with command substitutions handled recursively, the read vocabulary matches the probes used on a running process while write forms stay excluded, the budget is keyed per watched target instead of per session with a session-wide ceiling behind it, and the refusal names the target so a monitor can be attached to exactly that.
+
+### Bug Fixes
+
+- **Restart no longer kills the server or drops running sessions.** Non-inheritable file descriptors replace closing every descriptor, so the listening socket survives the handover, and boot recovery resumes the turns the previous process cut off while skipping the session that requested the restart.
+
+- **A monitor refuses bash reads of the target it is already watching.** Instead of guessing whether a command looks like a poll, read-only inspection of a monitored log, job or pid is answered with the monitor's id, interval, remaining time and read count plus an explicit directive to end the turn, with an escape hatch to detach the monitor.
+
+- **Dangling monitors are resolved at attach time.** Attaching evaluates the condition once, so a condition that already matched or a target that is already gone delivers its outcome immediately instead of leaving a schedule behind; unparseable probes fall back to a normal monitor with a warning.
+
+- **Monitor notifications reach the session that started them.** The notification carries the originating session id explicitly, so an agent on a shared channel no longer has its live channel misread as inactive and its notification delivered to a different session.
+
+- **Only credential-shaped values count as credentials.** The credential gate matched any value after a keyword, so ordinary group chatter mentioning a token refused a whole group reply decision and stored the message silently; a value must now look like a credential, while keys named after credentials are still refused and the tool command gate is untouched. A gate refusal is also worded as a gate refusal, instead of blaming provider connectivity.
+
+- **Git force-push detection is scoped to a single command.** A greedy pattern matched across `;` and `&&`, so a plain `git push -u` followed by a file removal read as a force push.
+
+- **Codex model discovery reaches the GPT-6 catalog and Fast mode is gated for it.** The client version reported to the backend is 0.177.1, so GPT-6 models appear in discovery and in `/fast`, with a strict slug check that keeps unrelated names out.
+
+- **The WhatsApp session recovers instead of waiting forever.** A rejected session is discarded once consecutive 401s cross the threshold so the next socket emits a scannable QR, a 401 that follows a connection replacement is forgiven once, and credential writes are generation-guarded so a dead socket cannot resurrect the session. A stale auth lock is reaped by reading procfs instead of depending on `ps`, and an owner that cannot be identified is reported rather than silently ignored.
+
+- **Approval dialogs and confirmations appear above app modals.** The confirmation layer sits above modals so confirms triggered from inside one are clickable, and importing a model configuration closes the add dialog before confirming.
+
+- **The Bash command is visible where it is approved.** The approval dialog and the chat timeline both show the command being approved.
+
+- **Every command result offers an agent hand-off.** A successful run now has an ask-agent link in the bubble footer, while a failed one keeps it next to the exit code.
+
+- **Wide Markdown tables scroll and mobile artifact previews are fullscreen.**
+
+- **Documents are extracted in the agent backend.** Host conversion is the fallback rather than the assumed path, and photo transfers are verified through the session backend.
+
+- **Skill drafts and agent writes are verified before success is reported.** An instruction-only skill draft is completed rather than saved empty, and an agent write is validated before it is announced as done.
+
+- **Recall tracks agent scratch and skill directories and ranks path matches,** so stored locations are found instead of being outvoted by unrelated directories.
+
+- **Model ping errors are shown in full, with a copy button.**
+
+- **A GitHub clone URL no longer loses characters.** `rstrip(".git")` stripped a character set rather than the suffix, truncating URLs that ended in those letters.
+
+- **Shared channel routes show agent IDs alongside names,** and inference reports are sanitized before they are stored.
+
+- **Plugin route reload works on Python 3.11.** The rebuilt URL map's lock is created through werkzeug's lock class instead of assuming the running interpreter's lock can be constructed.
+
+- **The admin-password refresh guard is testable.** The host check that decides whether `.env` is encrypted is a named helper, so a test can pin it and the encrypted-host path is covered rather than depending on the machine the suite runs on.
+
 ## [1.9.0] - 2026-12-11
 
 ### Features

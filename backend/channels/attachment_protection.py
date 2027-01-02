@@ -37,12 +37,14 @@ class Limit(NamedTuple):
         return value
 
 
-# Keep the existing 20 MiB per-agent ceiling.
+# Keep the existing 20 MiB per-agent ceiling. Documents may opt in to a higher
+# ceiling because WhatsApp requests them in the bridge with a 100 MiB cap.
 MEDIA_LIMITS = {
     'attachment_image_mb': Limit('Images (MB)', 10, 1, 20, 'Includes photos processed by Vision.'),
     'attachment_video_mb': Limit('Videos (MB)', 20, 1, 20, 'Includes video notes and animations.'),
     'attachment_audio_mb': Limit('Audio (MB)', 20, 1, 20, 'Includes voice messages.'),
-    'attachment_document_mb': Limit('Documents (MB)', 20, 1, 20, 'Includes videos sent as files.'),
+    'attachment_document_mb': Limit('Documents (MB)', 20, 1, 100,
+        'Includes videos sent as files. Raise the per-message allowance to match.'),
     'attachment_message_mb': Limit('Total per message (MB)', 40, 1, 200,
         'Skip files that exceed the remaining allowance for this message.'),
     'attachment_concurrency': Limit('Downloads per channel', 2, 1, 4,

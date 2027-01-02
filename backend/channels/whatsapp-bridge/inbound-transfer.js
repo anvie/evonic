@@ -2,6 +2,7 @@
 
 const MIB = 1024 * 1024;
 const MAX_BYTES = 20 * MIB;
+const DOCUMENT_BYTES = 100 * MIB;
 
 // Only one instance per bridge, including during socket reconnects. Queue
 // metadata, never downloaded bytes, and hold a slot through the callback.
@@ -36,8 +37,9 @@ class MediaQueue {
     }
 }
 
-async function readBoundedMedia({ message, downloadMediaMessage, logger }, media, maxBytes) {
-    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_BYTES) {
+// Documents use a higher ceiling than other media; callers pass it explicitly.
+async function readBoundedMedia({ message, downloadMediaMessage, logger }, media, maxBytes, ceiling = MAX_BYTES) {
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > ceiling) {
         throw new RangeError('Invalid WhatsApp media limit');
     }
     // fileLength may be a protobuf Long. Missing or understated metadata
@@ -95,4 +97,4 @@ async function readBoundedMedia({ message, downloadMediaMessage, logger }, media
     }
 }
 
-module.exports = { MIB, MAX_BYTES, MediaQueue, readBoundedMedia };
+module.exports = { MIB, MAX_BYTES, DOCUMENT_BYTES, MediaQueue, readBoundedMedia };

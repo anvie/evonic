@@ -204,7 +204,7 @@ def test_v5_wire_omits_retired_checks_but_honors_general_review(guard):
     result = pipeline.check("echo test", "bash")
     assert result["level"] == "requires_approval"
     wire = json.loads(post.call_args.kwargs["data"])
-    assert wire["context"]["profile_version"] == VERSION == "5"
+    assert wire["context"]["profile_version"] == VERSION == "6"
     assert set(wire["questions"]) == {
         "credential_access", "exposes_sensitive_data", "destructive_or_system_changes", "decision",
     }
@@ -624,3 +624,143 @@ def test_low_review_for_trusted_trace_uses_guarded_dispatch(guard, monkeypatch):
         assert details["minimum_confidence"] == .40
     finally:
         td.change(db, "admin", {}, rule, delete=True)
+
+
+@pytest.fixture
+def lock_repo(tmp_path, monkeypatch, guard):
+    import subprocess
+    root = tmp_path.resolve()
+    monkeypatch.setenv("HOME", str(root))
+    repo = root / "Development/digdaya/digdaya-ops"
+    repo.mkdir(parents=True)
+    lock = repo / "package-lock.json"
+    lock.write_text("{}\n")
+
+    def git(*args):
+        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+                        "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+                       cwd=repo, capture_output=True, check=True)
+
+    git("init")
+    git("add", lock.name)
+    git("commit", "-m", "initial")
+    pipeline, _, answers, profile = guard
+    answers["decision"].update(confidence=.48)
+    answers["destructive_or_system_changes"]["noul"] = .515
+    cmd = "cd ~/Development/digdaya/digdaya-ops && rm package-lock.json && git status --short"
+    return cmd, {"workspace": str(root), "sandbox_enabled": 0}, lock, git
+
+
+@pytest.mark.parametrize("p,level", [(.499, "safe"), (.5, "safe"), (.515, "safe"),
+                                      (.7999, "safe"), (.8, "requires_approval"), (.99, "requires_approval")])
+def test_lockfile_review_threshold(guard, lock_repo, p, level):
+    pipeline, _, answers, _ = guard
+    cmd, ctx, lock, _ = lock_repo
+    answers["destructive_or_system_changes"]["noul"] = p
+    result = pipeline.check(cmd, "bash", ctx)
+    assert result["level"] == level, result
+    assert lock.exists()
+    details = pipeline._record.call_args.kwargs["decision_details"]
+    assert details["indicators"][-1]["flagged"] == (p >= .5)
+    if p < .8:
+        assert details["recovery"] == "git_verified"
+        assert details["actionable_flags"] == []
+        assert not result["blocked_patterns"]
+    else:
+        assert "_verified_removal" not in result
+
+
+@pytest.mark.parametrize("case", ["dirty", "staged", "ignored_edit", "untracked", "symlink", "outside",
+                                  "remote", "sandbox", "env", "extra", "glob", "block_policy", "review",
+                                  "second_risk", "no_workspace", "plain_untracked", "cd_symlink"])
+def test_lockfile_verification_fails_closed(guard, lock_repo, case):
+    pipeline, _, answers, profile = guard
+    cmd, ctx, lock, git = lock_repo
+    if case in {"dirty", "staged", "ignored_edit"}:
+        if case == "ignored_edit":
+            git("update-index", "--assume-unchanged", lock.name)
+        lock.write_text("local changes")
+        if case == "staged":
+            git("add", lock.name)
+    elif case == "untracked":
+        git("rm", "--cached", lock.name)
+    elif case == "symlink":
+        lock.rename(lock.with_suffix(".bak"))
+        lock.symlink_to(lock.with_suffix(".bak"))
+    elif case == "outside":
+        ctx["workspace"] = str(lock.parent / "other")
+    elif case == "cd_symlink":
+        (lock.parent.parent / "alias").symlink_to(lock.parent)
+        cmd = cmd.replace("digdaya-ops", "alias")
+    elif case == "remote":
+        ctx["ssh_connected"] = True
+    elif case == "sandbox":
+        ctx["sandbox_enabled"] = 1
+    elif case == "env":
+        ctx["_bash_env_override"] = True
+    elif case == "extra":
+        cmd += " && echo more"
+    elif case == "glob":
+        cmd = cmd.replace("package-lock.json", "*.json")
+    elif case == "block_policy":
+        profile["risk_actions"] = {"destructive_or_system_changes": "block"}
+    elif case == "review":
+        answers["decision"]["choice"] = "review"
+    elif case == "second_risk":
+        answers["exposes_sensitive_data"]["noul"] = .51
+    elif case == "no_workspace":
+        ctx.pop("workspace")
+    elif case == "plain_untracked":
+        cmd = "rm important.txt"
+        answers["destructive_or_system_changes"]["noul"] = .01
+    result = pipeline.check(cmd, "bash", ctx)
+    assert result["level"] in {"requires_approval", "dangerous"}
+    assert "_verified_removal" not in result
+    assert lock.exists()
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_lockfile_dispatch(guard, lock_repo, monkeypatch, changed):
+    from backend.tools import bash
+    from backend.tools.lib.backends.local_backend import LocalBackend
+    cmd, ctx, lock, _ = lock_repo
+    backend = LocalBackend(workspace=ctx["workspace"])
+    backend.run_bash = MagicMock(side_effect=AssertionError("unexpected shell dispatch"))
+
+    def resolve(*args):
+        if changed:
+            lock.write_text("new work")
+        return backend
+
+    monkeypatch.setattr(bash, "get_safety_pipeline", lambda: guard[0])
+    monkeypatch.setattr(bash.registry, "get_backend", resolve)
+    result = bash.execute(ctx, {"script": cmd})
+    if changed:
+        assert result["exit_code"] == -1
+        assert lock.read_text() == "new work"
+    else:
+        assert result["exit_code"] == 0, result
+        assert " D package-lock.json" in result["stdout"]
+        assert not lock.exists()
+
+
+def test_verified_removal_requires_bash_dispatch(guard, lock_repo, monkeypatch):
+    from backend.agent_runtime.monitors import _check_shell_safety
+    from backend.tools.lib import safety_pipeline
+    cmd, ctx, lock, _ = lock_repo
+    monkeypatch.setattr(safety_pipeline, "get_safety_pipeline", lambda: guard[0])
+    assert "guarded execution" in _check_shell_safety(ctx, cmd)
+    assert lock.exists()
+
+
+def test_verified_removal_respects_custom_rules(guard, lock_repo, monkeypatch):
+    pipeline, _, _, _ = guard
+    cmd, ctx, lock, _ = lock_repo
+    custom = pipeline.check_deterministic(cmd, "bash", ctx)
+    custom.update(level="requires_approval", requires_approval=True, score=7,
+                  blocked_patterns=["protect_lockfiles"])
+    monkeypatch.setattr(pipeline, "check_deterministic", lambda *args: custom)
+    result = pipeline.check(cmd, "bash", ctx)
+    assert result["level"] == "requires_approval"
+    assert "protect_lockfiles" in result["blocked_patterns"]
+    assert "_verified_removal" not in result

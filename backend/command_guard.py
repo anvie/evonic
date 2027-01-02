@@ -9,7 +9,9 @@ from backend.tools.lib.decision_runtime import DecisionRuntime, RuntimeRequest, 
 
 KEY = "safety.command_guard"
 CREDENTIALS = "credential_access"
-VERSION = "5"
+VERSION = "6"
+DESTRUCTIVE = "destructive_or_system_changes"
+REVIEW_THRESHOLDS = {CREDENTIALS: .50, "exposes_sensitive_data": .50, DESTRUCTIVE: .80}
 RISKS = {
     CREDENTIALS: ("READ THE CONTENTS of, write, delete, copy or upload SSH files, .env, credentials or token values "
                   "(including >>, globs, getenv, $API_TOKEN). Merely naming a path does NOT count."),
@@ -49,8 +51,17 @@ class GuardOutcome(SafetyCommandOutcome):
     ssh_clear: bool = False
     credential_confidence: float | None = None
     confirmed_blocks: tuple[str, ...] = ()
+    destructive_block_policy: bool = False
     credential_block_policy: bool = False
     indicators: tuple[tuple[str, bool, float | None], ...] = ()
+
+    @property
+    def weak_destructive_flag(self):
+        if self.flagged != (DESTRUCTIVE,) or self.destructive_block_policy:
+            return False
+        return any(key == DESTRUCTIVE and value and confidence is not None
+                   and .5 <= confidence < REVIEW_THRESHOLDS[key]
+                   for key, value, confidence in self.indicators)
 
 
 def command_context(command, tool_type, boundary):
@@ -98,6 +109,7 @@ def evaluate(db, profile, command, tool_type, context, threshold):
     return GuardOutcome(
         True, mode, decision=fields["decision"].value, confidence=fields["decision"].confidence,
         confident=confident("decision"), flagged=flagged,
+        destructive_block_policy=actions[DESTRUCTIVE] == "block",
         credential_block_policy=actions[CREDENTIALS] == "block",
         indicators=tuple((k, fields[k].value, fields[k].confidence) for k in INDICATORS),
         credential_confidence=fields[CREDENTIALS].confidence,

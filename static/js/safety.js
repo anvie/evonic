@@ -1772,7 +1772,8 @@
 
             const auth = details.authentication;
             const approval = e.final_level === "requires_approval";
-            qs("#dmss-reason-label").hidden = qs("#dmss-reason").hidden = !approval;
+            qs("#dmss-reason-label").hidden = qs("#dmss-reason").hidden = !approval && !details.reason;
+            setText("dmss-reason-label", approval ? "Approval reason" : "Decision reason");
             setText("dmss-reason", details.reason || "Approval reason was not recorded for this event.");
             qs("#dmss-auth-label").hidden = qs("#dmss-auth").hidden = !auth;
             if (auth) {
@@ -1785,10 +1786,14 @@
             }
             const indicators = details.indicators || [];
             setHtml("dmss-risks", indicators.map(function (risk) {
+                const threshold = (details.review_thresholds || {})[risk.key];
+                const note = threshold == null || !risk.flagged ? "" :
+                    " · " + (risk.confidence != null && risk.confidence < threshold ? "Below " : "") +
+                    fmtPct(threshold) + " review threshold";
                 return "<dt>" + esc(humanize(risk.key)) + "</dt><dd>" +
                     '<span class="sf-badge sf-badge-' + (risk.flagged ? "warn" : "muted") + '">' +
                     (risk.flagged ? "Flagged" : "Clear") + "</span>" +
-                    (risk.confidence == null ? "—" : fmtPct(risk.confidence)) + "</dd>";
+                    (risk.confidence == null ? "—" : fmtPct(risk.confidence)) + esc(note) + "</dd>";
             }).join("") || "<dd>Risk indicators were not recorded for this event.</dd>");
 
             /* --- HMADS --- */

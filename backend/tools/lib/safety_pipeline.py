@@ -289,7 +289,7 @@ class SafetyPipeline:
         if voters.profile and voters.profile.get("profile_key") == KEY:
             outcome = voters.cmd or GuardOutcome(True, voters.profile["mode"], fallback_reason="runtime_error")
             result = _command_guard_verdict(
-                code, tool_type, hmads, outcome, getattr(voters.settings, "minimum_confidence", 0.0))
+                code, tool_type, hmads, outcome, getattr(voters.settings, "minimum_confidence", 0.0), agent_context)
 
             def record(final):
                 self._record_profile_outcome(code, tool_type, agent_context, hmads, outcome,
@@ -479,6 +479,7 @@ class SafetyPipeline:
             return
         from dataclasses import replace
         from backend.tools.lib.decim_safety import DecimSettings
+        from backend.command_guard import GuardOutcome, VERSION
 
         settings = settings or self._load_settings() or DecimSettings()
         settings = replace(settings, enabled=True, mode=outcome.mode)
@@ -490,6 +491,7 @@ class SafetyPipeline:
                                 correlation_id=outcome.correlation_id,
                                 provider_key=outcome.provider_key, model_id=outcome.model_id,
                                 final_level=result["level"],
+                                policy_version=VERSION if isinstance(outcome, GuardOutcome) else None,
                                 decision_details=result.get("decision_details"))
         if event_id:
             result["decim_safety"]["event_id"] = event_id
@@ -723,9 +725,10 @@ def _clean_read_only(code: str, tool_type: str, hmads: dict) -> bool:
                for i, part in enumerate(parts))
 
 
-def _command_guard_verdict(code, tool_type, hmads, outcome, minimum_confidence=0.0):
+def _command_guard_verdict(code, tool_type, hmads, outcome, minimum_confidence=0.0, agent_context=None):
     """A guard may escalate any verdict. Only the credential indicator can clear SSH rules."""
-    from backend.command_guard import KEY, CREDENTIALS
+    from backend.command_guard import KEY, CREDENTIALS, DESTRUCTIVE, REVIEW_THRESHOLDS
+    from backend.tools.lib import verified_removal
     meta = {"profile_key": KEY, "profile_mode": outcome.mode, "attempted": outcome.attempted,
             "accepted": outcome.decision is not None, "fallback_reason": outcome.fallback_reason,
             "model_decision": outcome.decision, "model_confidence": outcome.confidence,
@@ -764,6 +767,27 @@ def _command_guard_verdict(code, tool_type, hmads, outcome, minimum_confidence=0
                 hmads = {**hmads, **user_rules}
         source = "guard_floor" if hmads["level"] != "safe" else "command_guard"
         flags = outcome.flagged
+        # A weak destructive signal is still actionable unless we can prove
+        # the complete operation recoverable. Never override an explicit block,
+        # another risk, a custom rule or a model request for review.
+        match = verified_removal.COMMAND.fullmatch(code) if tool_type == "bash" else None
+        if flags:
+            details["review_thresholds"] = dict(REVIEW_THRESHOLDS)
+            if outcome.destructive_block_policy:
+                details["review_thresholds"][DESTRUCTIVE] = .5
+        if (match and not manual and not outcome.confirmed_blocks and outcome.decision == "allow"
+                and (outcome.weak_destructive_flag or not flags) and hmads["level"] == "safe"
+                and hmads.get("score") == 0 and not hmads.get("matched_patterns")
+                and not hmads.get("blocked_patterns")):
+            plan = verified_removal.verify(match, agent_context or {})
+            if plan:
+                flags = ()
+                hmads = {**hmads, "_verified_removal": plan}
+                details["reason"] = "Verified local lockfile matches the Git index and HEAD. Recovery is available."
+                details["recovery"] = "git_verified"
+            else:
+                manual = "Only a clean local project lockfile verified against Git can be removed automatically."
+                details["recovery"] = "unverified"
         candidate = None
         if (detected and flags in ((), (CREDENTIALS,)) and not outcome.confirmed_blocks
                 and not manual and (outcome.decision == "allow" or low_review)
@@ -777,6 +801,8 @@ def _command_guard_verdict(code, tool_type, hmads, outcome, minimum_confidence=0
                     flags = ()
                     if guarded_code:
                         hmads = {**hmads, "_guarded_code": guarded_code}
+        details["actionable_flags"] = list(flags)
+        meta["command_guard"] = list(flags)
         if CREDENTIALS in flags:
             hmads = _raise_for_credential_guard(hmads, _GuardVote([CREDENTIALS], outcome.credential_confidence))
             if hmads.get("decision_source") == "command_guard":
@@ -804,7 +830,7 @@ def _command_guard_verdict(code, tool_type, hmads, outcome, minimum_confidence=0
             for key in ("blocked_patterns", "reasons"):
                 verdict[key] = list(hmads.get(key) or []) + verdict[key]
             hmads = {**hmads, **verdict}
-        extra = [k for k in outcome.flagged if k != CREDENTIALS]
+        extra = [k for k in flags if k != CREDENTIALS]
         if extra or manual:
             reason = (manual or
                       "Command Guard detected " + ", ".join(k.replace("_", " ") for k in extra) + ".")
