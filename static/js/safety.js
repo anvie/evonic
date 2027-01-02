@@ -1796,6 +1796,19 @@
                     (risk.confidence == null ? "—" : fmtPct(risk.confidence)) + esc(note) + "</dd>";
             }).join("") || "<dd>Risk indicators were not recorded for this event.</dd>");
 
+            const candidate = details.maximum_risk_shadow;
+            const panel = qs("#dmss-shadow");
+            if (panel) panel.hidden = !candidate;
+            if (candidate) {
+                setHtml("dmss-shadow-verdict", verdictPill(candidate.level) +
+                    sub(candidate.differs ? "Different from active verdict" : "Matches active verdict"));
+                setText("dmss-shadow-score", fmtPct(candidate.maximum) +
+                    " · Review threshold " + fmtPct(candidate.threshold));
+                setText("dmss-shadow-execution", candidate.scores.untrusted_code_execution
+                    ? "Detected by local rule" : "No local rule matched");
+                setText("dmss-shadow-rule", humanize(candidate.reason));
+            }
+
             /* --- HMADS --- */
             setHtml("dmss-rule-verdict", pill(e.deterministic_level));
             setHtml("dmss-rule-categories", categoryChips(e.deterministic_categories));

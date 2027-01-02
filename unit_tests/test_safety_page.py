@@ -132,7 +132,7 @@ def test_dmss_tester_offers_ready_to_submit_samples():
         assert f'data-sample="{sample}"' in html
     assert html.count('class="sf-tester-sample"') >= 4
     # Bumped asset versions so the new wiring/CSS is not served stale.
-    assert "js/safety.js?v=19" in html
+    assert "js/safety.js?v=20" in html
     assert "css/safety.css?v=17" in html
 
 
@@ -285,12 +285,19 @@ window.safetyActivityModal.render({
     ]}
 });
 assert.equal(elements['#dmss-reason'].textContent, 'Credential review');
+assert.equal(elements['#dmss-shadow'].hidden, true);
 assert.equal(elements['#dmss-model-confidence'].textContent, '44.4%');
 assert.match(elements['#dmss-risks'].innerHTML, /Credential access.*Flagged.*87.5%.*Clear.*95%/);
 window.safetyActivityModal.render({final_level:'safe', model_decision:'allow', model_confidence:.48,
     decision_details:{reason:'Verified local lockfile matches the Git index and HEAD.',
+      maximum_risk_shadow:{maximum:1, threshold:.5, level:'requires_approval', differs:true,
+        scores:{untrusted_code_execution:1}, reason:'untrusted_code_execution'},
       review_thresholds:{destructive_or_system_changes:.8},
       indicators:[{key:'destructive_or_system_changes',flagged:true,confidence:.515}]}});
+assert.equal(elements['#dmss-shadow'].hidden, false);
+assert.match(elements['#dmss-shadow-verdict'].innerHTML, /Needs approval.*Different from active verdict/);
+assert.match(elements['#dmss-shadow-score'].textContent, /100%.*50%/);
+assert.match(elements['#dmss-shadow-execution'].textContent, /Detected/);
 assert.equal(elements['#dmss-reason-label'].textContent, 'Decision reason');
 assert.equal(elements['#dmss-reason'].hidden, false);
 assert.match(elements['#dmss-reason'].textContent, /Git index and HEAD/);
@@ -300,6 +307,7 @@ window.safetyActivityModal.render({final_level:'safe', model_decision:'review', 
 assert.match(elements['#dmss-decided-by'].textContent, /HMADS.*40%.*trusted authentication/);
 assert.equal(elements['#dmss-model-confidence'].textContent, '17.9%');
 assert.equal(elements['#dmss-reason'].hidden, true);
+assert.equal(elements['#dmss-shadow'].hidden, true);
 assert.match(elements['#dmss-risks'].innerHTML, /not recorded/);
 window.safetyActivityModal.render({decision_details:{authentication:{trusted:false,targets:[
     {method:'GET',origin:'https://api.example.com',credential:'READ_KEY'},

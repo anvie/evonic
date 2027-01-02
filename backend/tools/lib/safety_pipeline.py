@@ -739,6 +739,7 @@ def _command_guard_verdict(code, tool_type, hmads, outcome, minimum_confidence=0
         for k, value, confidence in outcome.indicators
     ]}
     shadow = outcome.mode == "shadow"
+    comparison_floor = hmads["level"]
     withheld = {"payload_too_large": "Command exceeds the inspection limit.",
                 "secret_detected": "Command contains credential-like text withheld from the model."}
     manual = withheld.get(outcome.fallback_reason)
@@ -807,6 +808,7 @@ def _command_guard_verdict(code, tool_type, hmads, outcome, minimum_confidence=0
             hmads = _raise_for_credential_guard(hmads, _GuardVote([CREDENTIALS], outcome.credential_confidence))
             if hmads.get("decision_source") == "command_guard":
                 source = "command_guard"
+        comparison_floor = hmads["level"]
         block = outcome.confirmed_blocks or (outcome.decision == "block" and outcome.confident)
         review = manual or flags or outcome.decision in {"review", "block"}
         # Use the Safety page threshold for standalone reviews. The profile
@@ -875,6 +877,16 @@ def _command_guard_verdict(code, tool_type, hmads, outcome, minimum_confidence=0
                 if candidate:
                     hmads["reasons"] = reasons
                     hmads["approval_info"]["description"] = details["reason"]
+    # Compute only after the active verdict is final. Shadow failures must
+    # never affect dispatch, approval, or fallback handling.
+    try:
+        from backend.tools.lib.command_guard_shadow import compare
+        comparison = compare(code, tool_type, outcome, comparison_floor, hmads["level"],
+                             manual=bool(manual), verified=verified or "_verified_removal" in hmads)
+        if comparison is not None:
+            details["maximum_risk_shadow"] = comparison
+    except Exception:
+        logger.warning("Command Guard shadow comparison unavailable")
     return {**hmads, "decision_details": details, "decision_source": source,
             "decim_safety": {**(hmads.get("decim_safety") or {}), **meta, "decision_source": source}}
 
