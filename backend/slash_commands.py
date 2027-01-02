@@ -673,10 +673,17 @@ def _register_builtins():
         no_archive = not archive_requested
 
         db.clear_session(session_id, agent_id, no_archive=no_archive)
-        # Clear in-memory loaded skill state so skill badges disappear from session state UI
+        # Drop the runtime's live context: loaded-skill caches (so skill badges
+        # disappear from session state UI), the turn prefetcher (it may still
+        # hold a pre-clear prompt) and the context epoch (a still-running LLM
+        # loop then discards its in-memory message history instead of
+        # continuing with the cleared conversation).
         from backend.agent_runtime import agent_runtime
-        agent_runtime._session_skill_mds.pop(session_id, None)
-        agent_runtime._session_skill_tools.pop(session_id, None)
+        try:
+            agent_runtime.reset_session_context(session_id)
+        except Exception:
+            agent_runtime._session_skill_mds.pop(session_id, None)
+            agent_runtime._session_skill_tools.pop(session_id, None)
 
         # Reset agent state so next turn starts fresh in plan mode (no stale execute state).
         from backend.agent_state import AgentState

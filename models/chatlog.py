@@ -43,6 +43,10 @@ _SUMMARY_COUNT_TYPES = frozenset({'user', 'final', 'intermediate'})
 _CHUNK = 8192  # bytes to read per reverse-scan chunk
 # Above this size a session is not held parsed in memory (see _indexed_entries).
 _INDEX_MAX_BYTES = 512 * 1024 * 1024
+# Head fingerprint kept by the parsed-entry index. A rewrite that leaves the file
+# at least as large as the previous offset cannot be detected by the size check
+# alone (live: /clear followed by a message embedding a 199 KB image attachment).
+_INDEX_HEAD_BYTES = 256
 
 
 def _now_ms() -> int:
@@ -98,6 +102,7 @@ class ChatLog:
         self._idx_entries: Optional[list] = None
         self._idx_offset = 0
         self._idx_sig = None
+        self._idx_head: Optional[bytes] = None
 
     def __enter__(self):
         self.open()
@@ -195,13 +200,25 @@ class ChatLog:
     # Parsed-entry index
     # ------------------------------------------------------------------
 
+    def _read_head(self, size: int) -> Optional[bytes]:
+        '''First bytes of the file — fingerprint used to detect a rewrite.'''
+        n = min(_INDEX_HEAD_BYTES, size)
+        if n <= 0:
+            return b''
+        try:
+            with open(self._path, 'rb') as f:
+                return f.read(n)
+        except OSError:
+            return None
+
     def _indexed_entries(self) -> Optional[list]:
         '''Parsed entries for the current file state, or None if not indexable.
 
         The log is append-only, so the index is extended incrementally: only the
         bytes appended since the last read are parsed. Rewrites/truncations
-        (``clear``) reset it. Returned dicts are shared read-only views — callers
-        must not mutate them.
+        reset it (``clear`` drops the index outright; a rewrite that keeps or
+        grows the size is caught by the head fingerprint). Returned dicts are
+        shared read-only views — callers must not mutate them.
         '''
         try:
             st = os.stat(self._path)
@@ -215,7 +232,13 @@ class ChatLog:
                 return self._idx_entries
             entries = self._idx_entries if self._idx_entries is not None else []
             offset = self._idx_offset
-            if offset > st.st_size:          # truncated or rewritten
+            head = self._read_head(st.st_size)
+            prev_head = self._idx_head
+            # A rewrite whose new size is >= the old offset survives the size
+            # check above, so compare the file prefix as well.
+            rewritten = (head is not None and prev_head is not None
+                         and head[:len(prev_head)] != prev_head)
+            if offset > st.st_size or rewritten:   # truncated or rewritten
                 entries, offset = [], 0
             if offset < st.st_size:
                 try:
@@ -236,6 +259,8 @@ class ChatLog:
             self._idx_entries = entries
             self._idx_offset = offset
             self._idx_sig = sig
+            if head is not None:
+                self._idx_head = head
             return entries
 
     def _iter_entries_forward(self):
@@ -560,6 +585,15 @@ class ChatLog:
                 open(self._path, 'w', encoding='utf-8').close()
             except FileNotFoundError:
                 pass  # No file to clear — nothing to do
+        # The parsed-entry index still describes the pre-clear file. Drop it:
+        # otherwise the self-heal (offset > size) misses a rewrite that is at
+        # least as large as the old offset and get_last_entry() keeps serving
+        # cleared history to the prompt builder and the CMP detector.
+        with self._idx_lock:
+            self._idx_entries = None
+            self._idx_offset = 0
+            self._idx_sig = None
+            self._idx_head = None
 
 
 # ------------------------------------------------------------------

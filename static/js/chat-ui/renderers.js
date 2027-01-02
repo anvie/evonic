@@ -8,7 +8,7 @@
 
 import { Lightbox } from './lightbox.js';
 import { setupImageForLazy, createLazyImage, retrofitImageForLazy } from './lazy-image.js';
-import { buildAttachmentCard } from './artifacts.js';
+import { buildAttachmentCard, buildUserAttachmentChip } from './artifacts.js';
 import { uiIcon } from './icons.js';
 
 // ── Sanitizer ─────────────────────────────────────────────────────────────────
@@ -1423,13 +1423,13 @@ export function buildMessageBubble(role, content, opts = {}, cfg = {}) {
         for (let slot = 1; slot <= imageUrls.length; slot++) {
             if (!referenced.has(slot)) addImage(slot);
         }
-        // Render non-image file badges
-        attachmentInfos.filter(info => info && !info.is_image).forEach(info => {
-            const $badge = $('<div class="flex items-center gap-1.5 mb-1 px-2 py-1 bg-white/20 rounded text-xs">')
-                .append($('<svg class="w-3.5 h-3.5 flex-shrink-0" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor"><path d="M3 3.5A1.5 1.5 0 0 1 4.5 2h6.879a1.5 1.5 0 0 1 1.06.44l4.122 4.12A1.5 1.5 0 0 1 17 7.622V16.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 16.5v-13Z"/></svg>'))
-                .append($('<span class="truncate">').text(info.filename));
-            $bubble.prepend($badge);
-        });
+        // Render non-image file chips — clickable previews when the attachment id is known
+        const fileInfos = attachmentInfos.filter(info => info && !info.is_image);
+        if (fileInfos.length) {
+            const $fileWrap = $('<div class="space-y-1 mb-1">');
+            fileInfos.forEach(info => $fileWrap.append(buildUserAttachmentChip(info)));
+            $bubble.prepend($fileWrap);
+        }
 
     } else if (isError) {
         const $icon = $('<svg class="w-4 h-4 text-red-500 flex-shrink-0 mt-0.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Zm-8-5a.75.75 0 0 1 .75.75v4.5a.75.75 0 0 1-1.5 0v-4.5A.75.75 0 0 1 10 5Zm0 10a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z" clip-rule="evenodd"/></svg>');

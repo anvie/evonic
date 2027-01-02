@@ -48,6 +48,15 @@ function _formatSize(size) {
         : (size / 1048576).toFixed(1) + ' MB';
 }
 
+// Attachment ids come from the server DB (int), but optimistic pre-send chips and
+// history payloads may carry other shapes. Only allow URL-safe ids so the viewer
+// URL can never be steered with quotes/slashes into another endpoint.
+function _safeAttachmentId(id) {
+    if (typeof id === 'number') return Number.isInteger(id) ? String(id) : null;
+    if (typeof id !== 'string') return null;
+    return /^[A-Za-z0-9_-]{1,64}$/.test(id) ? id : null;
+}
+
 // Derive the owning agent id from the artifact filepath
 // (shared/agents/<id>/artifacts/<filename>); fall back to the chat agent.
 function _agentIdFor(item, agentIdFallback) {
@@ -240,6 +249,57 @@ export function buildAttachmentCard(info) {
     $card.append($dl);
 
     return $card;
+}
+
+// Icon + accent color per file type for user attachment chips (dark bubble context).
+function _fileChipStyle(ext) {
+    const doc = '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z"></path>';
+    const text = '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path>';
+    const code = '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4"></path>';
+    const table = '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 10h18M9 4v16M4 4h16a1 1 0 011 1v14a1 1 0 01-1 1H4a1 1 0 01-1-1V5a1 1 0 011-1z"></path>';
+    const archive = '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4"></path>';
+    if (ext === 'md') return { color: 'text-sky-300', path: doc };
+    if (ext === 'pdf') return { color: 'text-red-300', path: doc };
+    if (ext === 'txt' || ext === 'log') return { color: 'text-slate-300', path: text };
+    if (['csv', 'xls', 'xlsx', 'ods'].includes(ext)) return { color: 'text-emerald-300', path: table };
+    if (['zip', 'rar', '7z', 'tar', 'gz', 'bz2'].includes(ext)) return { color: 'text-amber-300', path: archive };
+    if (_TEXT_EXTS.includes(ext)) return { color: 'text-violet-300', path: code };
+    return { color: 'text-white/70', path: doc };
+}
+
+/**
+ * Compact chip for user-uploaded files inside the (dark) user bubble. Clicking it
+ * opens the shared viewer modal (md/pdf/text preview, download fallback). Without
+ * an attachment_id (optimistic pre-server chips) it renders identically but inert.
+ * @param {{attachment_id, filename, size_bytes, is_image}} info
+ * @returns {jQuery}
+ */
+export function buildUserAttachmentChip(info) {
+    const filename = (info && info.filename) || 'file';
+    const safeId = info ? _safeAttachmentId(info.attachment_id) : null;
+    const hasId = safeId !== null;
+    const style = _fileChipStyle(_ext(filename));
+    const sizeStr = _formatSize(info && info.size_bytes);
+    const $chip = $('<div class="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white/10 border border-white/15 max-w-full group transition-colors">')
+        .attr('title', hasId ? 'Click to preview' : filename);
+    if (hasId) $chip.addClass('cursor-pointer hover:bg-white/20 hover:border-white/30');
+    $chip.append(
+        $('<div class="w-7 h-7 rounded-md bg-white/10 flex items-center justify-center flex-shrink-0">')
+            .html('<svg class="w-4 h-4 ' + style.color + '" fill="none" stroke="currentColor" viewBox="0 0 24 24">' + style.path + '</svg>')
+    );
+    const $meta = $('<div class="flex-1 min-w-0 leading-tight">')
+        .append($('<p class="text-xs font-medium text-white truncate">').attr('title', filename).text(filename));
+    if (sizeStr) $meta.append($('<p class="text-[10px] text-white/60">').text(sizeStr));
+    $chip.append($meta);
+    if (hasId) {
+        $chip.append('<svg class="w-3.5 h-3.5 text-white/40 group-hover:text-white/90 flex-shrink-0 transition-colors" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"></path></svg>');
+        $chip.on('click', () => {
+            const viewUrl = `/api/attachments/${encodeURIComponent(safeId)}/view`;
+            const downloadUrl = `/api/attachments/${encodeURIComponent(safeId)}/download`;
+            openSavedArtifact(viewUrl, filename, categorizeArtifact(filename), null, { downloadUrl, allowDelete: false });
+        });
+    }
+    return $chip;
 }
 
 let _escHandler = null;
