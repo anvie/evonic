@@ -235,7 +235,7 @@ export class ChatUI {
             if (entry.type === 'user' || entry.type === 'final' || entry.type === 'error') this.forgetIntermediate();
             if (entry.type === 'user') {
                 if (thinkingTurn) { thinkingTurn.dispose('replay_user'); thinkingTurn = null; }
-                this.appendMessage('user', entry.content || '', { timestamp: entry.ts ? new Date(entry.ts).toISOString() : null });
+                this.appendMessage('user', entry.content || '', { timestamp: entry.ts ? new Date(entry.ts).toISOString() : null, metadata: entry.metadata });
                 continue;
             }
             if (entry.type === 'thinking') {
