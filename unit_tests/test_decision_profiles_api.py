@@ -542,7 +542,7 @@ def test_guard_risk_actions_round_trip_and_cannot_allow(client):
     assert client.put(route, json=dict(payload, risk_actions={"destructive_or_system_changes": "review"})).status_code == 409
 
 
-def test_guard_v5_upgrades_merged_controls_with_strictest_action(client):
+def test_guard_v6_upgrades_merged_controls_with_strictest_action(client):
     _model()
     with sqlite3.connect(db.db_path) as conn:
         conn.execute("""UPDATE decision_profiles SET policy_version='1',
@@ -552,7 +552,7 @@ def test_guard_v5_upgrades_merged_controls_with_strictest_action(client):
                      WHERE profile_key='safety.command_guard'""")
     db._init_tables()
     profile = db.get_decision_profile("safety.command_guard")
-    assert profile["policy_version"] == "5"
+    assert profile["policy_version"] == "6"
     assert "3 risks" in profile["description"]
     assert len(profile["schema"]["fields"]) == 4
     actions = profile["risk_actions"]
@@ -567,7 +567,7 @@ def test_guard_v5_upgrades_merged_controls_with_strictest_action(client):
     assert updated["revision"] == profile["revision"] + 1
     assert updated["risk_actions"]["destructive_or_system_changes"] == "review"
 
-def test_guard_v5_migrates_v2_without_reassigning_retired_risks():
+def test_guard_v6_migrates_v2_without_reassigning_retired_risks():
     import json
     old = {"reads_ssh": "review", "overwrite_ssh": "block", "destructive_workspace": "review",
            "destructive_database": "block", "disables_security": "block", "unsafe_execution": "block",
@@ -577,7 +577,7 @@ def test_guard_v5_migrates_v2_without_reassigning_retired_risks():
                      "WHERE profile_key='safety.command_guard'", (json.dumps(old),))
     db._init_tables()
     profile = db.get_decision_profile("safety.command_guard")
-    assert profile["policy_version"] == "5"
+    assert profile["policy_version"] == "6"
     assert profile["risk_actions"] == {
         "destructive_or_system_changes": "block", "credential_access": "block",
         "exposes_sensitive_data": "block",

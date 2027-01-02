@@ -390,7 +390,8 @@ def execute(agent: dict, args: dict) -> dict:
     # HMADS safety check (pipeline: system rules + custom user rules)
     # ------------------------------------------------------------------
     if get_safety_pipeline is not None and not should_skip_safety(agent) and agent.get('safety_checker_enabled', 1) and not agent.get('is_super'):
-        safety = get_safety_pipeline().check(script, tool_type='bash', agent_context=agent)
+        context = {**agent, '_bash_env_override': True} if args.get('env') else agent
+        safety = get_safety_pipeline().check(script, tool_type='bash', agent_context=context)
     else:
         safety = {'level': 'safe', 'score': 0, 'reasons': [], 'blocked_patterns': [], 'approval_info': {}}
 
@@ -462,7 +463,11 @@ def execute(agent: dict, args: dict) -> dict:
     # SSH/Evonet backends run `bash -s`, which never sources ~/.profile or
     # ~/.bashrc: resolve the host's real PATH once (see lib/shell_path.py).
     env = ensure_path_env(agent, backend, env)
-    result = backend.run_bash(safety.get("_guarded_code", script), timeout, env)
+    if safety.get("_verified_removal"):
+        from backend.tools.lib.verified_removal import execute as execute_removal
+        result = execute_removal(safety["_verified_removal"], backend, script, context, timeout)
+    else:
+        result = backend.run_bash(safety.get("_guarded_code", script), timeout, env)
 
     # Best-effort lifecycle disposition for Decim telemetry (internal only).
     _update_decim_disposition(_decim_event_id, result)
