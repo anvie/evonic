@@ -48,6 +48,15 @@ function _formatSize(size) {
         : (size / 1048576).toFixed(1) + ' MB';
 }
 
+// Attachment ids come from the server DB (int), but optimistic pre-send chips and
+// history payloads may carry other shapes. Only allow URL-safe ids so the viewer
+// URL can never be steered with quotes/slashes into another endpoint.
+function _safeAttachmentId(id) {
+    if (typeof id === 'number') return Number.isInteger(id) ? String(id) : null;
+    if (typeof id !== 'string') return null;
+    return /^[A-Za-z0-9_-]{1,64}$/.test(id) ? id : null;
+}
+
 // Derive the owning agent id from the artifact filepath
 // (shared/agents/<id>/artifacts/<filename>); fall back to the chat agent.
 function _agentIdFor(item, agentIdFallback) {
@@ -267,7 +276,8 @@ function _fileChipStyle(ext) {
  */
 export function buildUserAttachmentChip(info) {
     const filename = (info && info.filename) || 'file';
-    const hasId = !!(info && info.attachment_id != null && info.attachment_id !== '');
+    const safeId = info ? _safeAttachmentId(info.attachment_id) : null;
+    const hasId = safeId !== null;
     const style = _fileChipStyle(_ext(filename));
     const sizeStr = _formatSize(info && info.size_bytes);
     const $chip = $('<div class="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white/10 border border-white/15 max-w-full group transition-colors">')
@@ -284,8 +294,8 @@ export function buildUserAttachmentChip(info) {
     if (hasId) {
         $chip.append('<svg class="w-3.5 h-3.5 text-white/40 group-hover:text-white/90 flex-shrink-0 transition-colors" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"></path></svg>');
         $chip.on('click', () => {
-            const viewUrl = `/api/attachments/${encodeURIComponent(info.attachment_id)}/view`;
-            const downloadUrl = `/api/attachments/${encodeURIComponent(info.attachment_id)}/download`;
+            const viewUrl = `/api/attachments/${encodeURIComponent(safeId)}/view`;
+            const downloadUrl = `/api/attachments/${encodeURIComponent(safeId)}/download`;
             openSavedArtifact(viewUrl, filename, categorizeArtifact(filename), null, { downloadUrl, allowDelete: false });
         });
     }
