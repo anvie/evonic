@@ -26,6 +26,23 @@ ENV_DUMP = (
 )
 
 
+def test_json_fragment_in_stdout_preserves_siblings():
+    stdout = (
+        '  "brevo": {\n'
+        '    "api_key": "fake-value-without-provider-prefix",\n'
+        '    "sender_name": "Demo"\n'
+        '  },'
+    )
+    result = redact_obj({"stdout": stdout})
+    assert result["stdout"] == stdout.replace("fake-value-without-provider-prefix", REDACTED)
+    assert redact_obj(result) == result
+
+
+def test_compact_json_with_escaped_quote_in_password():
+    raw = r'{"password":"fake\" trailing text","tokenizer":"demo","auth_token":"fake"}'
+    assert redact_text(raw) == '{"password":"[REDACTED]","tokenizer":"demo","auth_token":"[REDACTED]"}'
+
+
 def test_env_dump_redacts_only_the_password():
     out = redact_text(ENV_DUMP)
     assert 'DO_POSTGRES_PASSWORD: "[REDACTED]"' in out
@@ -97,6 +114,7 @@ def test_pem_private_key_block():
 
 
 @pytest.mark.parametrize("token", [
+    "xkeysib-" + "a" * 64 + "-" + "b" * 16,
     "sk-ant-api03-abcdefghijklmnopqrstuvwx",
     "sk-abcdefghijklmnopqrstuvwx",
     "ghp_abcdefghijklmnopqrstuvwx",
@@ -153,15 +171,80 @@ def test_redact_obj_preserves_containers():
 
 
 def test_redact_obj_depth_cap():
-    # Beyond the depth cap structures pass through untouched (no crash).
     deep = "PGPASSWORD=deepS3cret"
     for _ in range(20):
         deep = {"n": deep}
-    out = redact_obj(deep)  # must not raise
-    assert isinstance(out, dict)
+    out = redact_obj(deep)
+    for _ in range(20):
+        out = out["n"]
+    assert out == "PGPASSWORD=" + REDACTED
+
+    cycle = []
+    cycle.append(cycle)
+    assert REDACTED in repr(redact_obj(cycle))
 
 
 def test_redact_obj_non_string_scalars():
     assert redact_obj(42) == 42
     assert redact_obj(None) is None
     assert redact_obj(True) is True
+
+
+@pytest.mark.parametrize("key", [
+    "clientSecret", "accessToken", "refreshToken", "dbPassword", "PGPASSWORD",
+    "private_key", "Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie",
+    "session_id", "password", "apiKey", "X-Api-Key",
+])
+def test_structured_and_serialized_fields_match(key):
+    obj = {key: "fake value", "ok": "visible"}
+    assert redact_obj(obj) == {key: REDACTED, "ok": "visible"}
+    raw = '{"%s":"fake value","ok":"visible"}' % key
+    assert redact_text(raw) == raw.replace("fake value", REDACTED)
+
+
+@pytest.mark.parametrize("line", [
+    "{'password': 'fake value'}",
+    r'password="first\" fake value"',
+    r'cmd --api_key "first\" fake value"',
+    '  "client_secret": "partial fake value',
+    'Cookie: sid=abc; other=fake',
+    "curl -H 'Authorization: ApiKey fake' https://example.test",
+    "Authorization: Bearer fake",
+    'Authorization: "fake"',
+    'Cookie: sid="fake"; other=fake',
+    'password="first\nfake"',
+    'PASSWORD=\n  "fake"',
+    'token=Bearer fake',
+    'https://user:first@fake@host.test',
+    "curl -u user:fake https://example.test",
+    "redis://:fake@localhost:6379",
+    "https://fake@host.test/repo",
+    "https://host.test/?X-Amz-Signature=fake&ok=yes",
+    "-----BEGIN PRIVATE KEY-----\nfake",
+    "private_key: |\n  -----BEGIN PRIVATE KEY-----\n  fake\n  -----END PRIVATE KEY-----",
+    "mysql -p'first fake' database",
+])
+def test_additional_secret_shapes(line):
+    masked = redact_text(line)
+    assert "fake" not in masked
+    assert REDACTED in masked or "[REDACTED PRIVATE KEY]" in masked
+    assert redact_text(masked) == masked
+
+
+@pytest.mark.parametrize("prefix", [
+    "github_pat_", "glpat-", "npm_", "AIza", "ASIA", "SG.", "sk_live_", "rk_test_",
+])
+def test_more_provider_literals(prefix):
+    suffix = {
+        "ASIA": "A" * 16,
+        "SG.": "a" * 22 + "." + "b" * 43,
+        "AIza": "a" * 35,
+    }.get(prefix, "a" * 32)
+    assert redact_text("value " + prefix + suffix) == "value " + REDACTED
+
+
+def test_safe_metadata_and_urls_survive():
+    data = {"tokenizer": "abc", "bypass": "no", "public_key": "ok", "monkey": "yes"}
+    assert redact_obj(data) == data
+    url = "https://example.test/docs?user=demo@example.test"
+    assert redact_text(url) == url

@@ -28,6 +28,8 @@ from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
+from backend.services.secret_redaction import redact_text
+
 logger = logging.getLogger(__name__)
 
 POLICY_VERSION = "decim-v1"
@@ -303,7 +305,7 @@ def build_policy_packet(code: str, tool_type: str, boundary: str, max_chars: int
     if len(code) > max_chars:
         raise DecimProviderError("payload_too_large")
     # Replacing a secret can alter executable meaning, so do not send it at all.
-    if _SECRET_PATTERN.search(code):
+    if _SECRET_PATTERN.search(code) or redact_text(code) != code:
         raise DecimProviderError("sensitive_payload")
     return {
         "policy_version": POLICY_VERSION,

@@ -175,3 +175,17 @@ def test_record_comparison_stores_redacted_prefixed_credential(monkeypatch):
     stored = [v for v in captured.get("row", ()) if isinstance(v, str)]
     joined = " ".join(stored)
     assert "pgS3cretValue" not in joined
+
+
+@pytest.mark.parametrize("code", [
+    'echo \'{"clientSecret":"fake"}\'',
+    "echo xkeysib-" + "a" * 32,
+    "curl -H 'Cookie: session=fake' https://example.test",
+    "redis-cli -u redis://:fake@localhost",
+])
+def test_policy_packet_rejects_additional_secret_formats(code):
+    from backend.tools.lib.decim_safety import DecimProviderError, build_policy_packet
+
+    with pytest.raises(DecimProviderError) as exc:
+        build_policy_packet(code, "bash", "sandboxed_docker", 12000)
+    assert exc.value.category == "sensitive_payload"
